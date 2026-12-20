@@ -1171,7 +1171,9 @@ func (c *Catalog) storedRootSearchPage(ctx context.Context, query string, types 
 					return core.CanonicalSearchPage{}, true, err
 				}
 				ctx := context.WithValue(ctx, titleMatchesKey{}, people)
-				page, err := c.readSearchRootPage(ctx, query, joined, append(tail, pluginLive...), filters, pluginRanks, order, offset, limit, nil)
+				page, err := c.viewerSearchPage(ctx, query, order, offset, limit, func(offset, limit int) (core.CanonicalSearchPage, error) {
+					return c.readSearchRootPage(ctx, query, joined, append(tail, pluginLive...), filters, pluginRanks, order, offset, limit, nil)
+				})
 				return page, true, err
 			}
 			matches, err := c.matchTitles(ctx, parseSearchQuery(query), types, false, false)
@@ -1200,7 +1202,16 @@ func (c *Catalog) storedRootSearchPage(ctx context.Context, query string, types 
 	if personID {
 		limit = min(limit, max(0, PersonSearchLimit-offset))
 	}
-	page, err = c.readSearchRootPage(ctx, query, nil, live, filters, pluginRanks, order, offset, limit, leading)
+	read := func(ctx context.Context) (core.CanonicalSearchPage, error) {
+		page := func(offset, limit int) (core.CanonicalSearchPage, error) {
+			return c.readSearchRootPage(ctx, query, nil, live, filters, pluginRanks, order, offset, limit, leading)
+		}
+		if personID {
+			return page(offset, limit)
+		}
+		return c.viewerSearchPage(ctx, query, order, offset, limit, page)
+	}
+	page, err = read(ctx)
 	if m := titleMatchesFrom(ctx); err == nil && m != nil && len(m.arms) > 0 && page.Total == 0 && len(page.Items) == 0 && core.CatalogViewerRestricted(ctx) {
 		// What the query means as it was typed is hidden from this viewer. It may
 		// still be a misspelt title that they may see.
@@ -1208,7 +1219,7 @@ func (c *Catalog) storedRootSearchPage(ctx context.Context, query string, types 
 		if err != nil {
 			return page, true, err
 		}
-		page, err = c.readSearchRootPage(context.WithValue(ctx, titleMatchesKey{}, m), query, nil, live, filters, pluginRanks, order, offset, limit, leading)
+		page, err = read(context.WithValue(ctx, titleMatchesKey{}, m))
 		return page, true, err
 	}
 	if personID {

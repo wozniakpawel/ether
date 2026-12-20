@@ -404,6 +404,9 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		if named {
 			RankTitleNames(query, items)
 		}
+		if !unfiltered && !personID && core.ViewerSearch(ctx) {
+			items = c.keepViewerSearch(ctx, query, items)
+		}
 		items = limitTitles(items, limit)
 		if (deferredLocal || hydrateLocalLate) && cand != nil {
 			// The caller's candidate window: library rows stay partial,
@@ -805,6 +808,10 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			if core.ExplicitSearch(ctx) {
 				// Titles from outside the library move down after this cut.
 				candidateWindow = max(3*limit, 30)
+			}
+			if core.ViewerSearch(ctx) && !unfiltered && limit <= searchCutMaxPage {
+				// Room for the weaker matches the page leaves out.
+				candidateWindow = max(candidateWindow, limit+searchCutWindow)
 			}
 			keys, indexScores, exactNames, requiresTitleRows := c.searchIx.searchKeyRanks(sq, wantMovie, wantTV, candidateWindow,
 				localLibrary || core.ScopedSearch(ctx), names)
