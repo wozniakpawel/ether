@@ -2358,15 +2358,20 @@ func (s *surfaceExperience) Search(ctx context.Context, viewer *core.Viewer, dev
 	case "silo":
 		ctx = core.WithSearchCardFacts(ctx)
 	}
-	page, err := s.Service.Search(ctx, viewer, device, query, options)
+	page, err := s.Service.Search(core.WithViewerSearch(ctx), viewer, device, query, options)
 	if err == nil {
 		s.warmArtwork(page.Page.Items, device)
 	}
 	return page, err
 }
 
+// SearchTypeAhead is the client's search-as-you-type, a viewer search too.
+func (s *surfaceExperience) SearchTypeAhead(ctx context.Context, viewer *core.Viewer, device core.Device, query string, options frontend.ItemQuery) (frontend.TypeAheadPage, error) {
+	return s.Service.SearchTypeAhead(core.WithViewerSearch(ctx), viewer, device, query, options)
+}
+
 func (s *surfaceExperience) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device core.Device, query string, options frontend.ItemQuery) (frontend.UnifiedSearchPage, error) {
-	page, err := s.Service.UnifiedSearch(ctx, viewer, device, query, options)
+	page, err := s.Service.UnifiedSearch(core.WithViewerSearch(ctx), viewer, device, query, options)
 	if err == nil {
 		s.warmArtwork(page.Page.Items, device)
 	}

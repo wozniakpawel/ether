@@ -138,6 +138,28 @@ func ExplicitSearch(ctx context.Context) bool {
 	return v
 }
 
+type viewerSearchKey struct{}
+
+// WithViewerSearch marks a search a viewer typed in a client app (the
+// frontends' search screens), as opposed to the owner's console, imports
+// and matching. The catalogue then lists only titles whose names hold the
+// typed words (see catalog.titleTier).
+func WithViewerSearch(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, viewerSearchKey{}, true)
+}
+
+// ViewerSearch reports that ctx belongs to a viewer's search in a client.
+func ViewerSearch(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(viewerSearchKey{}).(bool)
+	return v
+}
+
 type directLookupKey struct{}
 
 // WithDirectLookup marks a request that opens one known title by key (its

@@ -842,7 +842,9 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 				return core.CanonicalSearchPage{}, true, err
 			}
 			if handled {
-				page, err := c.readSearchRootPage(ctx, query, joined, append(tail, pluginLive...), filters, pluginRanks, order, offset, limit, nil)
+				page, err := c.viewerSearchPage(ctx, query, order, offset, limit, func(offset, limit int) (core.CanonicalSearchPage, error) {
+					return c.readSearchRootPage(ctx, query, joined, append(tail, pluginLive...), filters, pluginRanks, order, offset, limit, nil)
+				})
 				return page, true, err
 			}
 			rankSource, err := c.storedPostingArms(ctx, parseSearchQuery(query), types, core.ScopedSearch(ctx), false)
@@ -870,7 +872,14 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 	if personID {
 		limit = min(limit, max(0, PersonSearchLimit-offset))
 	}
-	page, err := c.readSearchRootPage(ctx, query, nil, live, filters, pluginRanks, order, offset, limit, leading)
+	var page core.CanonicalSearchPage
+	if personID {
+		page, err = c.readSearchRootPage(ctx, query, nil, live, filters, pluginRanks, order, offset, limit, leading)
+	} else {
+		page, err = c.viewerSearchPage(ctx, query, order, offset, limit, func(offset, limit int) (core.CanonicalSearchPage, error) {
+			return c.readSearchRootPage(ctx, query, nil, live, filters, pluginRanks, order, offset, limit, leading)
+		})
+	}
 	if personID {
 		page.Total = min(page.Total, PersonSearchLimit)
 		page.ExactTitlePrefix = min(page.ExactTitlePrefix, page.Total)
