@@ -242,9 +242,11 @@ func TestPlexRSSFeedImportLifecycle(t *testing.T) {
 		Plex:              true,
 		PlexFriendsRSSURL: friendsURL,
 		PlexOwnerRSSURL:   ownerURL,
-		Notify:            true,
-		Prewarm:           true,
-		CheckHours:        6,
+		// The owner's feed reaches Trakt only while Trakt watchlists are on.
+		Trakt:      true,
+		Notify:     true,
+		Prewarm:    true,
+		CheckHours: 6,
 	})
 	rec := httptest.NewRecorder()
 	s.Router().ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/settings", bytes.NewReader(putBody)))

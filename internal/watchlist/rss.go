@@ -831,6 +831,17 @@ func (s *Service) replaceFeedSnapshot(ctx context.Context, source string, owner 
 	if err := requireUsableSnapshot(snapshot); err != nil {
 		return 0, err
 	}
+	// The owner's own feed is written to their Trakt watchlist only while
+	// Trakt watchlists are on. While their Trakt watchlist is full the new
+	// titles wait (traktQueueRoom) and are sent once a write succeeds.
+	pushOwner := false
+	if _, canPush := s.o.Trakt.(traktWriter); owner != nil && source == sourcePlexOwnerRSS && canPush {
+		on, err := s.traktWritesOn(ctx)
+		if err != nil {
+			return 0, err
+		}
+		pushOwner = on
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -873,9 +884,14 @@ func (s *Service) replaceFeedSnapshot(ctx context.Context, source string, owner 
 	if err != nil {
 		return 0, err
 	}
-	if _, canPush := s.o.Trakt.(traktWriter); owner != nil && source == sourcePlexOwnerRSS && canPush {
+	if pushOwner {
 		for _, title := range diff.newTitles {
 			if !traktTitle(&title) {
+				continue
+			}
+			if room, err := traktQueueRoom(ctx, tx, owner.ID, title.Key); err != nil {
+				return 0, err
+			} else if !room {
 				continue
 			}
 			raw, err := json.Marshal(title)

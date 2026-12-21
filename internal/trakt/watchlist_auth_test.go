@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -97,5 +98,38 @@ func TestRefreshNonInvalidGrantDoesNotRevokeTokens(t *testing.T) {
 				t.Fatalf("tokens kept in DB = %v, want %v", stillThere, tc.wantKeptInDB)
 			}
 		})
+	}
+}
+
+func TestSetWatchlistReportsAccountLimit(t *testing.T) {
+	db, err := store.OpenMemory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	status := 420
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+	}))
+	defer srv.Close()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	c := New(Options{
+		Config:          config.Trakt{Enabled: true, ClientID: "cid", ClientSecret: "sec"},
+		DB:              db,
+		BaseURL:         srv.URL,
+		HTTPClient:      srv.Client(),
+		Now:             func() time.Time { return now },
+		MinPostInterval: -1,
+	})
+	if err := c.saveTokens(context.Background(), Tokens{UserID: 7, AccessToken: "a", RefreshToken: "r", ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	title := core.Title{Key: core.MovieKey(10), Type: core.TypeMovie, Title: "Heat"}
+	if _, err := c.SetWatchlist(context.Background(), 7, title, true); !errors.Is(err, core.ErrTraktWatchlistFull) {
+		t.Fatalf("HTTP 420: err = %v, want ErrTraktWatchlistFull", err)
+	}
+	status = http.StatusInternalServerError
+	if _, err := c.SetWatchlist(context.Background(), 7, title, true); err == nil || errors.Is(err, core.ErrTraktWatchlistFull) {
+		t.Fatalf("HTTP 500: err = %v, want a plain failure", err)
 	}
 }

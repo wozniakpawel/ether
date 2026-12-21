@@ -23,6 +23,13 @@ type availabilityJob struct {
 	Total     int       `json:"total"`
 	Enabled   bool      `json:"enabled"`
 	NextCheck time.Time `json:"nextCheck"`
+	// TraktFull is set while the viewer's Trakt watchlist is at its limit:
+	// their changes are kept in Ether and not sent to Trakt.
+	TraktFull bool `json:"traktFull,omitempty"`
+	// TraktWriteError is the last Trakt watchlist write that failed, kept
+	// until a later write succeeds.
+	TraktWriteError   string     `json:"traktWriteError,omitempty"`
+	TraktWriteErrorAt *time.Time `json:"traktWriteErrorAt,omitempty"`
 }
 
 func (s *Service) availabilityStatus(ctx context.Context, uid int64) (availabilityJob, error) {
@@ -45,6 +52,14 @@ func (s *Service) availabilityStatus(ctx context.Context, uid int64) (availabili
 		done,total FROM watchlist_availability_jobs WHERE user_id=?`, s.o.Now().Add(-5*time.Minute).Unix(), uid).Scan(&j.State, &j.Done, &j.Total)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
+	}
+	if err != nil {
+		return j, err
+	}
+	trakt, err := s.traktStatus(ctx, uid)
+	j.TraktFull, j.TraktWriteError = trakt.Full, trakt.WriteError
+	if !trakt.WriteErrorAt.IsZero() {
+		j.TraktWriteErrorAt = &trakt.WriteErrorAt
 	}
 	return j, err
 }

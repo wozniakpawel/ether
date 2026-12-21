@@ -189,6 +189,10 @@ type Service struct {
 	nextCheck          time.Time
 	gen                atomic.Uint64
 	friendsSyncRunning atomic.Bool
+	// traktFlushing holds the viewers whose waiting Trakt changes are being
+	// sent after their full mark cleared; traktFlushes counts those runs.
+	traktFlushing sync.Map
+	traktFlushes  sync.WaitGroup
 }
 
 // Generation changes when watchlist membership changes.
@@ -820,6 +824,12 @@ func (s *Service) syncSource(ctx context.Context, viewer *core.User, name string
 	if err != nil {
 		return err
 	}
+	var waiting map[core.RatingKey]traktWait
+	if name == "trakt" {
+		if waiting, err = s.waitingTraktWrites(ctx, viewer.ID); err != nil {
+			return err
+		}
+	}
 	var snapshot core.WatchlistSnapshot
 	if src, ok := source.(snapshotSource); ok {
 		snapshot, err = src.WatchlistSnapshot(ctx, viewer.ID)
@@ -839,6 +849,11 @@ func (s *Service) syncSource(ctx context.Context, viewer *core.User, name string
 		return err
 	}
 	if name == "trakt" {
+		if snapshot.Complete {
+			if err := s.dropSettledTraktWrites(ctx, viewer.ID, waiting, snapshot.Titles); err != nil {
+				return err
+			}
+		}
 		pending, err := s.pendingTraktRemovals(ctx, viewer.ID)
 		if err != nil {
 			return err

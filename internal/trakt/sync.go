@@ -339,6 +339,10 @@ func (c *Client) SetWatchlist(ctx context.Context, userID int64, title core.Titl
 	if err != nil {
 		return true, err
 	}
+	if status == 420 {
+		// Trakt's Account Limit Exceeded: the list is full for this account.
+		return true, fmt.Errorf("%w (HTTP 420)", core.ErrTraktWatchlistFull)
+	}
 	if status != http.StatusOK && status != http.StatusCreated {
 		return true, fmt.Errorf("trakt watchlist: HTTP %d", status)
 	}

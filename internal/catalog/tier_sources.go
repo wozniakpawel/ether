@@ -387,7 +387,7 @@ var tierUntouchedTables = []string{
 	// An impression does not keep the titles it displayed in the catalogue.
 	"personalize_home_impressions", "personalize_home_rank_labels",
 	"personalize_recommendation_days", "personalize_recommendation_deliveries", "personalize_recommendation_starts", "personalize_recommendation_upgrades", "personalize_row_impressions", "personalize_serves", "personalize_pages", "trackprefs_rules",
-	"episodeorder_groups", "watchlist_meta", "watchlist_settings", "watchlist_community_jobs", "watchlist_community_locks", "watchlist_availability_jobs", "migrate_plans",
+	"episodeorder_groups", "watchlist_meta", "watchlist_settings", "watchlist_trakt_status", "watchlist_community_jobs", "watchlist_community_locks", "watchlist_availability_jobs", "migrate_plans",
 	"episodeorder_positions", // Episode-group coordinates derived from episodeorder_groups; preferences already keep chosen shows.
 	// Cluster, placement, playback plumbing (titles only through the
 	// scanned sources above).
