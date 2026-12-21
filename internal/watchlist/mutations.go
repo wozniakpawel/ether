@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -16,6 +17,7 @@ import (
 const (
 	traktWritesTable = "watchlist_trakt_writes"
 	manualWrite      = "manual"
+	sourceTrakt      = "trakt"
 )
 
 func init() {
@@ -54,6 +56,7 @@ type MutationResult struct {
 var (
 	errInvalidWatchlistTitle = errors.New("invalid title")
 	errWatchlistLookup       = errors.New("title lookup failed")
+	errTraktWritesOff        = errors.New("Trakt watchlists are off")
 )
 
 // Mutate changes local membership first and attempts delivery of this title
@@ -111,7 +114,7 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 	}
 	push := canPush && traktTitle(title)
 	if push && !add {
-		push, err = traktRemovalWaits(ctx, tx, u.ID, key)
+		push, err = traktRemovalWaits(ctx, tx, u.ID, key, s.o.Now())
 		if err != nil {
 			return result, err
 		}
@@ -134,6 +137,11 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 		return result, err
 	}
 	if push && add {
+		// The add replaces or cancels a waiting removal, the only record
+		// that the title is on Trakt.
+		if err := recordOnTrakt(ctx, tx, u.ID, key, true); err != nil {
+			return result, err
+		}
 		room, err := traktQueueRoom(ctx, tx, u.ID, key)
 		if err != nil {
 			return result, err
@@ -207,12 +215,13 @@ func removalTitle(ctx context.Context, tx *sql.Tx, uid int64, key core.RatingKey
 
 // traktRemovalWaits reports whether a removal of key is sent to the
 // viewer's Trakt watchlist. While the list is full, it is sent only for a
-// title the last Trakt import listed or one whose removal already waits;
-// a waiting add of key is cancelled instead, and a title that is only in
-// Ether has nothing to remove on Trakt. Removals take no slot, so this
+// title Ether knows is on Trakt (imported or accepted there), one whose
+// removal already waits, or one whose add is on its way. Another waiting add
+// of key is cancelled instead, and a title that is only in Ether has nothing
+// to remove on Trakt. Removals take no slot, so this
 // keeps them bounded by the viewer's Trakt list. Call it before the
 // membership is removed.
-func traktRemovalWaits(ctx context.Context, tx *sql.Tx, uid int64, key core.RatingKey) (bool, error) {
+func traktRemovalWaits(ctx context.Context, tx *sql.Tx, uid int64, key core.RatingKey, now time.Time) (bool, error) {
 	var full bool
 	err := tx.QueryRowContext(ctx, `SELECT list_full FROM watchlist_trakt_status WHERE user_id=?`, uid).Scan(&full)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !full) {
@@ -221,16 +230,32 @@ func traktRemovalWaits(ctx context.Context, tx *sql.Tx, uid int64, key core.Rati
 	if err != nil {
 		return false, err
 	}
-	var imported, removal bool
+	var onTrakt, sent bool
 	err = tx.QueryRowContext(ctx, `SELECT
 		EXISTS(SELECT 1 FROM watchlist_items WHERE user_id=? AND item_key=? AND source='trakt'),
-		EXISTS(SELECT 1 FROM watchlist_trakt_writes WHERE user_id=? AND item_key=? AND add_title=0)`,
-		uid, key, uid, key).Scan(&imported, &removal)
-	if err != nil || imported || removal {
+		EXISTS(SELECT 1 FROM watchlist_trakt_writes WHERE user_id=? AND item_key=? AND (add_title=0 OR lease_until>?))`,
+		uid, key, uid, key, now.Unix()).Scan(&onTrakt, &sent)
+	if err != nil || onTrakt || sent {
 		return err == nil, err
 	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM watchlist_trakt_writes WHERE user_id=? AND item_key=?`, uid, key)
 	return false, err
+}
+
+// recordOnTrakt lists a title still on the viewer's Ether watchlist under the
+// Trakt source, as the next import would, so that a later removal is known to
+// concern Trakt. It has no source_ordinal until an import lists it. With
+// ifRemovalWaits it does so only while a removal of the title waits.
+func recordOnTrakt(ctx context.Context, tx *sql.Tx, uid int64, key core.RatingKey, ifRemovalWaits bool) error {
+	query := `INSERT INTO watchlist_items(user_id,item_key,source,title,added)
+		SELECT user_id,item_key,'trakt',title,added FROM watchlist_items WHERE user_id=? AND item_key=?`
+	args := []any{uid, key}
+	if ifRemovalWaits {
+		query += ` AND EXISTS(SELECT 1 FROM watchlist_trakt_writes WHERE user_id=? AND item_key=? AND add_title=0)`
+		args = append(args, uid, key)
+	}
+	_, err := tx.ExecContext(ctx, query+` ORDER BY source LIMIT 1 ON CONFLICT(user_id,item_key,source) DO NOTHING`, args...)
+	return err
 }
 
 func traktTitle(title *core.Title) bool {
@@ -256,8 +281,15 @@ func queueTraktWrite(ctx context.Context, tx *sql.Tx, uid int64, key core.Rating
 // While the viewer's Trakt watchlist is full (Trakt answered HTTP 420), a
 // change that fails stays waiting, add or removal, and is not retried. The
 // first write Trakt takes for the viewer clears the mark and sends what
-// waits (flushTraktWrites).
+// waits (flushTraktWritesLater). Nothing is sent while Trakt watchlists are
+// off for the household.
 func (s *Service) deliverTraktWrite(ctx context.Context, writer traktWriter, uid int64, key core.RatingKey, revision string) (linked, pending bool, err error) {
+	if on, err := s.traktWritesOn(ctx); err != nil || !on {
+		if err == nil {
+			err = errTraktWritesOff
+		}
+		return false, true, err
+	}
 	lease := rand.Text()
 	now := s.o.Now()
 	var raw string
@@ -283,22 +315,25 @@ func (s *Service) deliverTraktWrite(ctx context.Context, writer traktWriter, uid
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if err == nil {
-		// Trakt took the write: the list is no longer full.
-		_, cleared := s.recordTraktWrite(finishCtx, uid, nil)
-		res, deleteErr := s.db.ExecContext(finishCtx, `DELETE FROM watchlist_trakt_writes WHERE user_id=? AND item_key=? AND revision=? AND lease=?`,
-			uid, key, revision, lease)
-		if cleared {
-			s.flushTraktWritesLater(writer, uid)
+		var done bool
+		done, err = s.finishTraktWrite(finishCtx, uid, key, revision, lease, linked && add)
+		// Trakt took the write: the list is no longer full. The waiting
+		// changes go out once this one's lease is released below.
+		if _, cleared := s.recordTraktWrite(finishCtx, uid, nil); cleared {
+			defer s.flushTraktWritesLater(writer, uid)
 		}
-		if deleteErr != nil {
-			err = deleteErr
-		} else if n, countErr := res.RowsAffected(); countErr != nil {
-			err = countErr
-		} else if n == 1 {
+		if done {
 			return linked, false, nil
 		}
 	} else {
 		s.recordTraktWrite(finishCtx, uid, err)
+		if add && errors.Is(err, core.ErrTraktWatchlistFull) {
+			dropped, dropErr := s.dropTraktAddPastBound(finishCtx, uid, key, revision, lease)
+			if dropped {
+				return linked, false, err
+			}
+			err = errors.Join(err, dropErr)
+		}
 	}
 	_, releaseErr := s.db.ExecContext(finishCtx, `UPDATE watchlist_trakt_writes SET lease='',lease_until=0 WHERE user_id=? AND item_key=? AND lease=?`,
 		uid, key, lease)
@@ -337,6 +372,52 @@ func (s *Service) retryDueTraktWrites(ctx context.Context) {
 	}
 }
 
+// finishTraktWrite removes a change Trakt took from the queue and, for an
+// add, records that the title is on Trakt. It reports false when a newer
+// change replaced it.
+func (s *Service) finishTraktWrite(ctx context.Context, uid int64, key core.RatingKey, revision, lease string, added bool) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `DELETE FROM watchlist_trakt_writes WHERE user_id=? AND item_key=? AND revision=? AND lease=?`,
+		uid, key, revision, lease)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	if added {
+		if err := recordOnTrakt(ctx, tx, uid, key, false); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	s.gen.Add(1)
+	return true, nil
+}
+
+// dropTraktAddPastBound keeps an add Trakt refused at its limit in Ether only
+// when more than traktPendingMax adds wait. An add can enter the queue past
+// the bound while the full mark is briefly clear.
+func (s *Service) dropTraktAddPastBound(ctx context.Context, uid int64, key core.RatingKey, revision, lease string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM watchlist_trakt_writes WHERE user_id=? AND item_key=? AND revision=? AND lease=?
+		AND (SELECT COUNT(*) FROM watchlist_trakt_writes WHERE user_id=? AND add_title=1)>?`,
+		uid, key, revision, lease, uid, traktPendingMax)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if n > 0 {
+		s.o.Logger.Warn("watchlist Trakt list full and too many changes waiting, change kept in Ether only", "user", uid, "item", key)
+	}
+	return n > 0, err
+}
+
 func (s *Service) retryTraktWrites(ctx context.Context, uid int64, source string) {
 	writer, ok := s.o.Trakt.(traktWriter)
 	if !ok {
@@ -360,9 +441,8 @@ func (s *Service) retryTraktWrites(ctx context.Context, uid int64, source string
 }
 
 // flushTraktWritesLater sends, in the background, every change waiting for
-// the viewer's Trakt watchlist once a write has cleared its full mark, batch
-// after batch until none is left or a write fails. One flush runs per viewer
-// at a time.
+// the viewer's Trakt watchlist once a write has cleared its full mark. One
+// flush runs per viewer at a time.
 func (s *Service) flushTraktWritesLater(writer traktWriter, uid int64) {
 	if _, running := s.traktFlushing.LoadOrStore(uid, true); running {
 		return
@@ -373,23 +453,22 @@ func (s *Service) flushTraktWritesLater(writer traktWriter, uid int64) {
 		defer s.traktFlushing.Delete(uid)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		for s.sendTraktWrites(ctx, writer, uid, "", 100) {
-		}
+		s.sendTraktWrites(ctx, writer, uid, "", math.MaxInt32)
 	}()
 }
 
 // sendTraktWrites sends up to limit of the viewer's waiting changes from
 // source (every source when empty), oldest attempt first, each once. It
-// stops when Trakt says the list is full again: that write and the rest
-// keep waiting. It reports whether more may wait: a full batch went out
-// without a failure.
-func (s *Service) sendTraktWrites(ctx context.Context, writer traktWriter, uid int64, source string, limit int) (more bool) {
+// stops when Trakt says the list is full again or Trakt watchlists are
+// switched off: the rest keep waiting. After any other failure it goes on
+// with the next change.
+func (s *Service) sendTraktWrites(ctx context.Context, writer traktWriter, uid int64, source string, limit int) {
 	rows, err := s.db.QueryContext(ctx, `SELECT item_key,revision FROM watchlist_trakt_writes
 		WHERE user_id=? AND (?='' OR source=?) AND lease_until<=? ORDER BY last_attempt,item_key LIMIT ?`,
 		uid, source, source, s.o.Now().Unix(), limit)
 	if err != nil {
 		s.o.Logger.Warn("watchlist could not read pending Trakt writes", "err", err)
-		return false
+		return
 	}
 	type write struct {
 		key      core.RatingKey
@@ -406,82 +485,20 @@ func (s *Service) sendTraktWrites(ctx context.Context, writer traktWriter, uid i
 	err = errors.Join(err, rows.Err(), rows.Close())
 	if err != nil {
 		s.o.Logger.Warn("watchlist could not read pending Trakt writes", "err", err)
-		return false
+		return
 	}
-	more = len(writes) == limit
 	for _, w := range writes {
 		if ctx.Err() != nil {
-			return false
+			return
 		}
 		if _, _, err := s.deliverTraktWrite(ctx, writer, uid, w.key, w.revision); err != nil {
+			if errors.Is(err, errTraktWritesOff) {
+				return
+			}
 			s.o.Logger.Warn("watchlist Trakt write pending", "user", uid, "item", w.key, "err", err)
 			if errors.Is(err, core.ErrTraktWatchlistFull) {
-				return false
+				return
 			}
-			more = false
 		}
 	}
-	return more
-}
-
-// traktWait is a change waiting for the viewer's Trakt watchlist.
-type traktWait struct {
-	revision string
-	add      bool
-}
-
-func (s *Service) waitingTraktWrites(ctx context.Context, uid int64) (map[core.RatingKey]traktWait, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT item_key,revision,add_title FROM watchlist_trakt_writes WHERE user_id=?`, uid)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	waiting := make(map[core.RatingKey]traktWait)
-	for rows.Next() {
-		var key core.RatingKey
-		var w traktWait
-		if err := rows.Scan(&key, &w.revision, &w.add); err != nil {
-			return nil, err
-		}
-		waiting[key] = w
-	}
-	return waiting, rows.Err()
-}
-
-// dropSettledTraktWrites drops the waiting changes a complete Trakt import
-// has settled: a removal of a title no longer on Trakt and an add of a title
-// already there. Only changes that waited unchanged since before the import
-// was read are dropped, and none that is being sent.
-func (s *Service) dropSettledTraktWrites(ctx context.Context, uid int64, waiting map[core.RatingKey]traktWait, onTrakt []core.Title) error {
-	listed := make(map[core.RatingKey]bool, len(onTrakt))
-	for _, title := range onTrakt {
-		listed[title.Key] = true
-	}
-	for key, w := range waiting {
-		if w.add != listed[key] {
-			continue
-		}
-		if _, err := s.db.ExecContext(ctx, `DELETE FROM watchlist_trakt_writes WHERE user_id=? AND item_key=? AND revision=? AND lease_until<=?`,
-			uid, key, w.revision, s.o.Now().Unix()); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (s *Service) pendingTraktRemovals(ctx context.Context, uid int64) (map[core.RatingKey]bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT item_key FROM watchlist_trakt_writes WHERE user_id=? AND add_title=0`, uid)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	keys := make(map[core.RatingKey]bool)
-	for rows.Next() {
-		var key core.RatingKey
-		if err := rows.Scan(&key); err != nil {
-			return nil, err
-		}
-		keys[key] = true
-	}
-	return keys, rows.Err()
 }

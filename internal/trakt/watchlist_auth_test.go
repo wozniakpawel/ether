@@ -133,3 +133,36 @@ func TestSetWatchlistReportsAccountLimit(t *testing.T) {
 		t.Fatalf("HTTP 500: err = %v, want a plain failure", err)
 	}
 }
+
+// Trakt can list a title without a TMDB ID. Ether cannot import it, and the
+// snapshot says so instead of passing for a list without it.
+func TestWatchlistSnapshotReportsEntriesWithoutTMDB(t *testing.T) {
+	db, err := store.OpenMemory(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`[{"type":"movie","movie":{"title":"Heat","ids":{"trakt":5,"imdb":"tt0113277"}}},{"type":"show","show":{"title":"Lost","ids":{"trakt":6,"tvdb":73739}}}]`))
+	}))
+	defer srv.Close()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	c := New(Options{
+		Config:     config.Trakt{Enabled: true, ClientID: "cid", ClientSecret: "sec"},
+		DB:         db,
+		BaseURL:    srv.URL,
+		HTTPClient: srv.Client(),
+		Now:        func() time.Time { return now },
+	})
+	if err := c.saveTokens(context.Background(), Tokens{UserID: 7, AccessToken: "a", RefreshToken: "r", ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := c.WatchlistSnapshot(context.Background(), 7)
+	if err != nil || !snapshot.Complete || snapshot.Observed != 2 || len(snapshot.Titles) != 0 {
+		t.Fatalf("snapshot = %+v, %v", snapshot, err)
+	}
+	if got := snapshot.Unidentified; len(got) != 2 || got[0].Type != core.TypeMovie || got[0].IDs != (core.IDs{IMDB: "tt0113277"}) ||
+		got[1].Type != core.TypeShow || got[1].IDs != (core.IDs{TVDB: 73739}) {
+		t.Fatalf("unidentified = %+v", got)
+	}
+}

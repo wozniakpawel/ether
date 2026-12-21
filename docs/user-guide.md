@@ -801,11 +801,15 @@ same title replaces the waiting one, so removing a title cancels its waiting
 add, and re-adding a title past the 1,000 adds cancels its waiting removal and
 leaves it as it is on Trakt. A removal that waits keeps the next import from
 bringing the title back. A complete import drops waiting removals of titles
-no longer on Trakt and waiting adds of titles already there. The first change
+no longer on Trakt and waiting adds of titles already there. When Trakt lists
+a title without a TMDB ID that could be the removed one, the removal keeps
+waiting. The first change
 Trakt accepts, often a removal, clears the message at once, and Ether then
 sends every waiting change in order, with no restart or setting needed. If
 Trakt refuses one of those again, the message returns and the rest keep
-waiting.
+waiting. A change that fails for another reason waits for the next sync and
+does not hold back the others. Turning **Trakt watchlists** off stops the
+sending after the change in progress.
 
 ### Hearts as the watchlist in Jellyfin and Emby apps
 

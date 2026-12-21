@@ -1207,6 +1207,12 @@ func (c *Client) WatchlistSnapshot(ctx context.Context, userID int64) (core.Watc
 	var err error
 	snapshot.Titles, err = c.watchlistTitles(ctx, items, len(items), true)
 	snapshot.Complete = err == nil
+	for _, it := range items {
+		if title, typ := it.title(); title != nil && title.IDs.TMDB == 0 {
+			snapshot.Unidentified = append(snapshot.Unidentified, core.Title{Type: typ, Title: title.Title, Year: title.Year,
+				IDs: core.IDs{IMDB: title.IDs.IMDB, TVDB: title.IDs.TVDB}})
+		}
+	}
 	return snapshot, err
 }
 
