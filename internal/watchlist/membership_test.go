@@ -48,3 +48,28 @@ func TestMembershipSelectsLatestCurrentSourceAndUnknownTime(t *testing.T) {
 		t.Fatal("unknown timestamp", p, ts, e)
 	}
 }
+
+func TestTitleKeysListsMoviesAndShowsNewestFirst(t *testing.T) {
+	s, _ := traktSyncSetup(t, Settings{Enabled: true, CheckHours: 6})
+	ctx := context.Background()
+	u := &core.User{ID: 1}
+	clock := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	s.o.Now = func() time.Time { return clock }
+	for _, key := range []core.RatingKey{core.MovieKey(10), core.MovieKey(11)} {
+		if _, err := s.Mutate(ctx, u, key, true, MembershipWrite); err != nil {
+			t.Fatal(err)
+		}
+		clock = clock.Add(time.Minute)
+	}
+	keys, all, err := s.TitleKeys(ctx, u.ID, 10)
+	if err != nil || !all || len(keys) != 2 || keys[0] != core.MovieKey(11) || keys[1] != core.MovieKey(10) {
+		t.Fatalf("keys = %v all=%v err=%v", keys, all, err)
+	}
+	keys, all, err = s.TitleKeys(ctx, u.ID, 1)
+	if err != nil || all || len(keys) != 1 || keys[0] != core.MovieKey(11) {
+		t.Fatalf("bounded keys = %v all=%v err=%v", keys, all, err)
+	}
+	if keys, _, _ := s.TitleKeys(ctx, 2, 10); len(keys) != 0 {
+		t.Fatalf("other viewer keys = %v", keys)
+	}
+}

@@ -216,6 +216,7 @@ func (a *App) experienceLibraryDeps(protocol core.Protocol) experience.ServiceDe
 // situation is inserted by surfaceExperience.Rows before ranking and receipt issuance.
 func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.Artwork) (frontend.Experience, error) {
 	policy := frontendHostPolicy(protocol)
+	heart := heartWatchlist{a: a, protocol: protocol}
 	if a.spikeLibrary != nil && policy.SpikeExperience {
 		return a.spikeLibrary.Experience(), nil
 	}
@@ -472,7 +473,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			return false, nil
 		}
 		return a.episodeorder.Customized(ctx, u)
-	}}, AddedTimes: a.catalog.CachedAddedTimes, PlayedEpisodes: experience.PlayedEpisodeDeps{Page: a.catalog.PlayedEpisodesByLastViewed, Count: a.catalog.CountPlayedEpisodes}, FavoriteEpisodes: experience.FavoriteEpisodeDeps{Page: a.catalog.FavoriteEpisodesByKey, Count: a.catalog.CountFavoriteEpisodes}, LatestGroupedBrowse: a.catalog.LatestGroupedBrowse, CountUnplayedAired: a.catalog.CountUnplayedAired, SimilarSource: a.catalog.Similar, FilterRecommendations: a.personalize.FilterRecommendations, Collections: a.collections, Franchises: a.catalog, CollectionMemberCounts: a.catalog.CollectionMemberCounts, CollectionMemberPresence: a.catalog.CollectionMemberPresence, Playlists: a.playlists, StoredPlaylistPage: a.catalog.StoredPlaylistPage, Scheduled: a.scheduledEpisodes, ScheduledSeasonBatch: a.catalog.ScheduledSeasonBatch, UpcomingEpisodesEnabled: func() bool { return a.cfg.Read().Catalog.ShowUpcomingEpisodes }, Grouped: a.groupedShows, Search: a.experienceSearch(vis, stepAside), CachedGet: a.catalog.CachedGet, CachedGetMany: a.catalog.CachedGetMany, ArtworkGet: a.catalog.ArtworkTitle, ArtworkGetMany: a.catalog.ArtworkTitles, ArtworkRows: a.studioArtworkRows, VisibilityRows: a.catalog.CachedVisibilityRows, PlaylistVisibilityRows: a.catalog.CachedPlaylistVisibilityRows, ParentTitles: a.catalog.ResolveStoredShowParents, Get: func(ctx context.Context, u *core.User, k core.RatingKey) (*core.Title, error) {
+	}}, AddedTimes: a.catalog.CachedAddedTimes, PlayedEpisodes: experience.PlayedEpisodeDeps{Page: a.catalog.PlayedEpisodesByLastViewed, Count: a.catalog.CountPlayedEpisodes}, FavoriteEpisodes: heart.episodes(experience.FavoriteEpisodeDeps{Page: a.catalog.FavoriteEpisodesByKey, Count: a.catalog.CountFavoriteEpisodes}), LatestGroupedBrowse: a.catalog.LatestGroupedBrowse, CountUnplayedAired: a.catalog.CountUnplayedAired, SimilarSource: a.catalog.Similar, FilterRecommendations: a.personalize.FilterRecommendations, Collections: a.collections, Franchises: a.catalog, CollectionMemberCounts: a.catalog.CollectionMemberCounts, CollectionMemberPresence: a.catalog.CollectionMemberPresence, Playlists: a.playlists, StoredPlaylistPage: a.catalog.StoredPlaylistPage, Scheduled: a.scheduledEpisodes, ScheduledSeasonBatch: a.catalog.ScheduledSeasonBatch, UpcomingEpisodesEnabled: func() bool { return a.cfg.Read().Catalog.ShowUpcomingEpisodes }, Grouped: a.groupedShows, Search: a.experienceSearch(vis, stepAside), CachedGet: a.catalog.CachedGet, CachedGetMany: a.catalog.CachedGetMany, ArtworkGet: a.catalog.ArtworkTitle, ArtworkGetMany: a.catalog.ArtworkTitles, ArtworkRows: a.studioArtworkRows, VisibilityRows: a.catalog.CachedVisibilityRows, PlaylistVisibilityRows: a.catalog.CachedPlaylistVisibilityRows, ParentTitles: a.catalog.ResolveStoredShowParents, Get: func(ctx context.Context, u *core.User, k core.RatingKey) (*core.Title, error) {
 		if a.episodeorder != nil {
 			return a.episodeorder.Get(ctx, u, k)
 		}
@@ -713,18 +714,36 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		}
 		return result, nil
 	}, Favorites: func(ctx context.Context, u *core.User, k core.RatingKey, on bool) (bool, error) {
-		return a.favorites.Set(titleContext(ctx), u, favorites.Subject{Kind: favorites.KindTitle, ID: k.String()}, on)
+		ctx = titleContext(ctx)
+		if handled, err := heart.set(ctx, u, k, on); handled {
+			return on, err
+		}
+		return a.favorites.Set(ctx, u, favorites.Subject{Kind: favorites.KindTitle, ID: k.String()}, on)
 	}, AdmittedTitleFlags: func(ctx context.Context, viewerID int64, key core.RatingKey) (bool, bool, error) {
-		favorite, err := a.favorites.HasAdmittedTitle(ctx, viewerID, key)
+		ctx = titleContext(ctx)
+		var favorite bool
+		var err error
+		if handled, yes, herr := heart.has(ctx, &core.User{ID: viewerID}, key); handled {
+			favorite, err = yes, herr
+		} else {
+			favorite, err = a.favorites.HasAdmittedTitle(ctx, viewerID, key)
+		}
 		if err != nil {
 			return false, false, err
 		}
 		notInterested, err := a.notInterested.HasAdmittedTitle(ctx, viewerID, key)
 		return favorite, notInterested, err
 	}, IsFavorite: func(ctx context.Context, u *core.User, k core.RatingKey) (bool, error) {
-		return a.favorites.Has(titleContext(ctx), u, favorites.Subject{Kind: favorites.KindTitle, ID: k.String()})
+		ctx = titleContext(ctx)
+		if handled, yes, err := heart.has(ctx, u, k); handled {
+			return yes, err
+		}
+		return a.favorites.Has(ctx, u, favorites.Subject{Kind: favorites.KindTitle, ID: k.String()})
 	}, IsFavoriteMany: func(ctx context.Context, u *core.User, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
-		return a.favorites.HasTitles(titleContext(ctx), u, keys)
+		ctx = titleContext(ctx)
+		return heart.hasMany(ctx, u, keys, func(keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+			return a.favorites.HasTitles(ctx, u, keys)
+		})
 	}, HistoryPlays: a.historyPlays(), RecordingPreferences: a.recordingPrefs().get, SetRecordingPreference: a.recordingPrefs().set, HiddenRecordingCopies: a.recordingPrefs().hidden, FavoritePage: func(ctx context.Context, u *core.User, role, cursor string, limit int) ([]core.RatingKey, []time.Time, string, int, error) {
 		page, err := a.favorites.Page(titleContext(ctx), u, favorites.PageQuery{Role: role, Cursor: cursor, Limit: limit})
 		if errors.Is(err, favorites.ErrBadCursor) {
@@ -741,8 +760,13 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			}
 		}
 		return keys, at, page.Next, page.Total, nil
+	}, FavoritesElsewhere: func(ctx context.Context, u *core.User) bool {
+		return heart.active(titleContext(ctx), u)
 	}, FavoriteTitleKeys: func(ctx context.Context, u *core.User, n int) ([]core.RatingKey, bool, error) {
-		return a.favorites.TitleKeys(titleContext(ctx), u, n)
+		ctx = titleContext(ctx)
+		return heart.titleKeys(ctx, u, n, func(n int) ([]core.RatingKey, bool, error) {
+			return a.favorites.TitleKeys(ctx, u, n)
+		})
 	}, IsNotInterestedMany: func(ctx context.Context, u *core.User, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
 		return a.notInterested.HasMany(titleContext(ctx), u, keys)
 	}, IsWatchlistedMany: func(ctx context.Context, userID int64, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
@@ -751,7 +775,11 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		}
 		return a.watchlist.ContainsMany(ctx, userID, keys)
 	}, FavoriteMembership: func(ctx context.Context, u *core.User, key core.RatingKey) (frontend.Membership, error) {
-		return a.favoriteMembership(titleContext(ctx), u, key)
+		ctx = titleContext(ctx)
+		if m, handled, err := heart.membership(ctx, u, key); handled {
+			return m, err
+		}
+		return a.favoriteMembership(ctx, u, key)
 	}, IsNotInterested: func(ctx context.Context, u *core.User, k core.RatingKey) (bool, error) {
 		return a.notInterested.Has(titleContext(ctx), u, k)
 	}, SetNotInterestedSource: func(ctx context.Context, u *core.User, k core.RatingKey, on bool) error {
@@ -767,14 +795,8 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			return core.ErrNotAvailable
 		}
 		result, err := a.watchlist.Mutate(ctx, u, k, on, watchlist.MembershipWrite)
-		if err == nil && a.sessionEvents != nil {
-			event := frontend.Event{Type: "UserDataChanged", Cause: frontend.EventCauseWatchlist, ViewerID: u.ID, Item: k, OriginProtocol: protocol}
-			if origin := frontend.WatchOriginFrom(ctx); origin.Surface == protocol {
-				event.OriginClientID = origin.ClientID
-			}
-			if e := a.sessionEvents.Publish(ctx, event); e != nil && a.log != nil {
-				a.log.Warn("watchlist event publication failed", "err", e)
-			}
+		if err == nil {
+			a.publishSurfaceWatchlistChange(ctx, protocol, u, k)
 		}
 		if result.TraktPending {
 			return frontend.ErrWatchlistTraktPending
@@ -852,7 +874,9 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	}
 	deps.VibeSearch = a.collections
 	deps.SearchSources = a.searchSourcesFor(stepAside)
-	deps.FavoriteShowsFor = a.favoriteShowsFor
+	deps.FavoriteShowsFor = func(ctx context.Context, viewer *core.User, shows []core.RatingKey) (map[core.RatingKey]bool, error) {
+		return heart.showsFor(ctx, viewer, shows, a.favoriteShowsFor)
+	}
 	deps.PrioritizeAvailable = func(ctx context.Context, items []core.Title) []core.Title {
 		if a.availability == nil {
 			return items

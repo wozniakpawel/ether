@@ -276,6 +276,11 @@ type ServiceDeps struct {
 	// whether that is all of them, so a favorites filter seeks those titles
 	// instead of walking the library. Optional.
 	FavoriteTitleKeys func(context.Context, *core.User, int) ([]core.RatingKey, bool, error)
+	// FavoritesElsewhere reports that a viewer's favourites are not the
+	// stored set (Jellyfin and Emby "My heart is my watchlist"), so user data
+	// reads them through IsFavoriteMany instead of the batched stored read.
+	// Optional.
+	FavoritesElsewhere func(context.Context, *core.User) bool
 	// FavoritePage reads one page of a viewer's liked titles of one role:
 	// keys in order, when each was liked, the next cursor and the total.
 	// Optional; without it FavoriteTitles is unavailable.
@@ -3469,6 +3474,11 @@ func (s *Service) UserData(ctx context.Context, viewer *core.Viewer, keys []core
 		return nil, err
 	}
 	facts, batched := s.d.State.(pageUserData)
+	// The batched read takes favourites from the stored set; a viewer whose
+	// favourites are answered elsewhere reads them through IsFavoriteMany.
+	if batched && s.d.FavoritesElsewhere != nil && s.d.FavoritesElsewhere(ctx, v) {
+		batched = false
+	}
 	if batched && frontend.RankedLibraryCards(ctx, v.ID, keys) {
 		return s.rankedLibraryCardUserData(ctx, v, facts, keys)
 	}

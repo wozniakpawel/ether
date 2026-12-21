@@ -519,7 +519,10 @@ func (s *Service) pageStateHolds(ctx context.Context, v *core.User, items []core
 		for i := range items {
 			keys[i] = items[i].Key
 		}
-		if facts, ok := s.d.State.(pageUserData); ok {
+		// The batched read takes favourites from the stored set; a viewer
+		// whose favourites are answered elsewhere reads them through
+		// IsFavoriteMany.
+		if facts, ok := s.d.State.(pageUserData); ok && (s.d.FavoritesElsewhere == nil || !s.d.FavoritesElsewhere(ctx, v)) {
 			data, err := facts.PageUserData(ctx, v.ID, keys)
 			if err != nil {
 				return false

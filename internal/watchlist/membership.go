@@ -169,3 +169,34 @@ func (s *Service) MembershipTitles(ctx context.Context, viewer *core.User, keys 
 	}
 	return s.membershipPage(ctx, viewer, read, ""), nil
 }
+
+// TitleKeys lists up to n of a viewer's watchlisted movies and shows, newest
+// first, and whether that is all of them.
+func (s *Service) TitleKeys(ctx context.Context, userID int64, n int) ([]core.RatingKey, bool, error) {
+	if n <= 0 {
+		return nil, false, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT item_key FROM watchlist_items WHERE user_id=?
+		GROUP BY item_key ORDER BY MAX(added) DESC, item_key LIMIT ?`, userID, n+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	keys := make([]core.RatingKey, 0, min(n, 64))
+	more := false
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, false, err
+		}
+		if kind := key.Kind(); kind != core.KindMovie && kind != core.KindShow {
+			continue
+		}
+		if len(keys) == n {
+			more = true
+			break
+		}
+		keys = append(keys, key)
+	}
+	return keys, !more, rows.Err()
+}
