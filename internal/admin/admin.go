@@ -165,6 +165,7 @@ type Deps struct {
 	PeerWebPlayers     func(context.Context) map[string]string
 	FrontendAPIKeys    FrontendAPIKeys
 	FavoritesMirror    FavoritesMirror
+	HeartWatchlist     HeartWatchlist
 	ViewerReports      ViewerReports
 	NotInterested      NotInterestedPortal
 	ViewerContacts     ViewerContacts
@@ -690,6 +691,8 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("POST /api/me/reports", h.viewerReports)
 	mux.HandleFunc("GET /api/me/favorites-mirror", h.portalFavoritesMirror)
 	mux.HandleFunc("POST /api/me/favorites-mirror", h.portalFavoritesMirror)
+	mux.HandleFunc("GET /api/me/heart-watchlist", h.portalHeartWatchlist)
+	mux.HandleFunc("POST /api/me/heart-watchlist", h.portalHeartWatchlist)
 	mux.HandleFunc("GET /api/me/apps", h.portalConnectApps)
 	mux.HandleFunc("GET /api/me/apps/{surface}/logo", h.portalConnectAppLogo)
 	mux.HandleFunc("GET /api/me/kids", h.handleMyKids)
@@ -742,6 +745,8 @@ func (h *Handler) routes() *route.Mux {
 	api("POST /api/viewers/{id}/favorites-mirror", h.ownerFavoritesMirror)
 	api("GET /api/viewers/{id}/default-vela-skin", h.handleViewerSkin)
 	api("PUT /api/viewers/{id}/default-vela-skin", h.handleViewerSkin)
+	api("GET /api/viewers/{id}/heart-watchlist", h.ownerHeartWatchlist)
+	api("POST /api/viewers/{id}/heart-watchlist", h.ownerHeartWatchlist)
 	api("GET /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
 	api("PUT /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
 	api("GET /api/viewers/{id}/apps", h.ownerConnectApps)

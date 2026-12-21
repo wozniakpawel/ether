@@ -39,6 +39,7 @@ admin/admin.go routes GET /api/me/content-guide | read
 admin/admin.go routes GET /api/me/devices | read
 admin/admin.go routes GET /api/me/favorite-episode-alert | read
 admin/admin.go routes GET /api/me/favorites-mirror | read
+admin/admin.go routes GET /api/me/heart-watchlist | read
 admin/admin.go routes GET /api/me/identities | read
 admin/admin.go routes GET /api/me/kids | read
 admin/admin.go routes GET /api/me/kids/{id}/policy | read
@@ -81,6 +82,7 @@ admin/admin.go routes GET /api/viewers/{id}/contact-info | read
 admin/admin.go routes GET /api/viewers/{id}/default-vela-skin | read
 admin/admin.go routes GET /api/viewers/{id}/favorite-episode-alert | read
 admin/admin.go routes GET /api/viewers/{id}/favorites-mirror | read
+admin/admin.go routes GET /api/viewers/{id}/heart-watchlist | read
 admin/admin.go routes GET /api/viewers/{id}/not-interested | read
 admin/admin.go routes GET /api/web-player | read
 admin/admin.go routes POST /api/me/trakt | action

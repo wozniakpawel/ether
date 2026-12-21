@@ -376,7 +376,7 @@ var tierUntouchedTables = []string{
 	"live_event_reveals", "viewer_push_liveevent_claims",
 	"sessions_devices", "sessions_play_caps", "sessions_lazy_", "sessions_sample_receipts", "sessions_delivery_tokens", "sessions_version_revocations",
 	"sessions_xtream_connections", "viewer_alert_preferences", "viewer_episode_scan", "viewer_policy_",
-	"viewer_contact_info", "viewer_push_subscriptions", "favorites_mirror", "notinterested_revisions", "state_playlist_markers",
+	"viewer_contact_info", "viewer_push_subscriptions", "favorites_mirror", "favorites_heart", "notinterested_revisions", "state_playlist_markers",
 	"favorites_plex_channels", // Last imported Plex guide snapshot, keyed by channel ID.
 	"state_playlist_posters",  // Custom playlist artwork, keyed by playlist; never names a title.
 	"state_source_sequence", "simkl_devices", "simkl_post_pacing", "simkl_tokens", "trakt_tokens", "trakt_progress_cursor", "trakt_progress_echo",

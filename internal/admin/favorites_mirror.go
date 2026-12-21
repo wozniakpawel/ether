@@ -14,13 +14,34 @@ type FavoritesMirror interface {
 	SetMirror(context.Context, *core.User, bool) error
 }
 
+// HeartWatchlist is the viewer's "My heart is my watchlist" choice for
+// Jellyfin and Emby clients; it never changes favourites or the watchlist.
+type HeartWatchlist interface {
+	HeartIsWatchlist(context.Context, *core.User) (bool, error)
+	SetHeartIsWatchlist(context.Context, *core.User, bool) error
+}
+
 func (h *Handler) favoritesMirror(w http.ResponseWriter, r *http.Request, viewer *core.Viewer) {
 	if h.deps.FavoritesMirror == nil {
 		writeError(w, 503, "unavailable", "favourites unavailable")
 		return
 	}
+	viewerSwitch(w, r, viewer, h.deps.FavoritesMirror.MirrorEnabled, h.deps.FavoritesMirror.SetMirror)
+}
+
+func (h *Handler) heartWatchlist(w http.ResponseWriter, r *http.Request, viewer *core.Viewer) {
+	if h.deps.HeartWatchlist == nil {
+		writeError(w, 503, "unavailable", "favourites unavailable")
+		return
+	}
+	viewerSwitch(w, r, viewer, h.deps.HeartWatchlist.HeartIsWatchlist, h.deps.HeartWatchlist.SetHeartIsWatchlist)
+}
+
+// viewerSwitch reads (GET) or sets (POST {"enabled":bool}) one per-viewer
+// on/off choice.
+func viewerSwitch(w http.ResponseWriter, r *http.Request, viewer *core.Viewer, get func(context.Context, *core.User) (bool, error), set func(context.Context, *core.User, bool) error) {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		enabled, err := h.deps.FavoritesMirror.MirrorEnabled(r.Context(), viewer)
+		enabled, err := get(r.Context(), viewer)
 		if err != nil {
 			writeError(w, 404, "not_found", "viewer unavailable")
 			return
@@ -39,7 +60,7 @@ func (h *Handler) favoritesMirror(w http.ResponseWriter, r *http.Request, viewer
 		writeError(w, 400, "invalid", "invalid request")
 		return
 	}
-	if err := h.deps.FavoritesMirror.SetMirror(r.Context(), viewer, *body.Enabled); err != nil {
+	if err := set(r.Context(), viewer, *body.Enabled); err != nil {
 		writeError(w, 400, "unavailable", "could not update favourites")
 		return
 	}
@@ -53,21 +74,41 @@ func (h *Handler) portalFavoritesMirror(w http.ResponseWriter, r *http.Request) 
 	}
 	h.favoritesMirror(w, r, viewer)
 }
+func (h *Handler) portalHeartWatchlist(w http.ResponseWriter, r *http.Request) {
+	viewer, err := h.portalViewer(r)
+	if err != nil {
+		writeError(w, 401, "unauthorized", "sign in required")
+		return
+	}
+	h.heartWatchlist(w, r, viewer)
+}
+func (h *Handler) ownerHeartWatchlist(w http.ResponseWriter, r *http.Request) {
+	if viewer, ok := h.ownerTargetViewer(w, r); ok {
+		h.heartWatchlist(w, r, viewer)
+	}
+}
 func (h *Handler) ownerFavoritesMirror(w http.ResponseWriter, r *http.Request) {
+	if viewer, ok := h.ownerTargetViewer(w, r); ok {
+		h.favoritesMirror(w, r, viewer)
+	}
+}
+
+// ownerTargetViewer is the active viewer named by {id} on an owner route.
+func (h *Handler) ownerTargetViewer(w http.ResponseWriter, r *http.Request) (*core.Viewer, bool) {
 	access, _ := RequestAccess(r.Context())
 	if !access.Owner || h.deps.ActiveViewer == nil {
 		writeError(w, 403, "forbidden", "owner required")
-		return
+		return nil, false
 	}
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, 400, "invalid", "invalid viewer")
-		return
+		return nil, false
 	}
 	viewer, err := h.deps.ActiveViewer(r.Context(), id)
 	if err != nil || viewer == nil {
 		writeError(w, 404, "not_found", "viewer unavailable")
-		return
+		return nil, false
 	}
-	h.favoritesMirror(w, r, viewer)
+	return viewer, true
 }
