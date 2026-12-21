@@ -32,6 +32,7 @@ import { RowBody } from "../recommendations/RowVisuals";
 import type { HubFrontendInfo } from "../apps/ConnectionHub";
 import { XtreamLogins } from "../apps/XtreamLogins";
 import { ViewerWatchlist } from "./sections/ViewerWatchlist";
+import { HeartWatchlist } from "../me/HeartWatchlist";
 import { TasteView } from "./TasteView";
 import { ViewerDashboard } from "./ViewerDashboard";
 import { CreateOwnerAPITokenButton, OwnerAPITokens } from "./OwnerAPITokens";
@@ -110,6 +111,18 @@ export default function ViewerProfile() {
   const saveFavorites = useCallback(
     (enabled: boolean) =>
       apiFetch(`/viewers/${id}/favorites-mirror`, {
+        method: "POST",
+        body: JSON.stringify({ enabled }),
+      }),
+    [id],
+  );
+  const loadHeart = useCallback(
+    () => apiFetch<{ enabled: boolean }>(`/viewers/${id}/heart-watchlist`),
+    [id],
+  );
+  const saveHeart = useCallback(
+    (enabled: boolean) =>
+      apiFetch(`/viewers/${id}/heart-watchlist`, {
         method: "POST",
         body: JSON.stringify({ enabled }),
       }),
@@ -431,6 +444,7 @@ export default function ViewerProfile() {
                 <>
                   <ViewerWatchlist viewerId={id} />
                   <FavoritesMirror load={loadFavorites} save={saveFavorites} />
+                  <HeartWatchlist load={loadHeart} save={saveHeart} />
                 </>
               ) : listTab === "alerts" ? (
                 <FavoriteEpisodeAlerts load={loadAlerts} />

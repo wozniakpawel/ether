@@ -551,7 +551,8 @@ remove action removes it for all. These titles use Ether's watchlist monitoring,
 including the Watchlist and Now available rows and availability alerts when
 those features are enabled under **Viewers › Watchlists**.
 
-Ether also sends the change to an enabled, linked Trakt account. If that write
+Ether also sends the change to an enabled, linked Trakt account while
+**Trakt watchlists** is on in **Viewers › Watchlists › Sources**. If that write
 fails, the console reports it and the change remains in Ether; update Trakt
 separately. Plex watchlist changes stay in Ether: Ether does not write to
 plex.tv, and a subsequent Plex watchlist sync can restore an item removed in
@@ -785,6 +786,39 @@ Plex watchlist access covers the owner and supported Plex Home members.
 Sharing a server with a friend does not grant access to that friend's Plex
 Watchlist. Trakt watchlist monitoring is a separate option and requires that
 viewer's linked account.
+
+With **Trakt watchlists** off in **Viewers › Watchlists › Sources**, Ether
+neither imports Trakt watchlists nor writes to them, and the owner's Plex
+watchlist feed is not copied to Trakt. When Trakt refuses a write, Ether keeps
+the change, tries again on the next sync and shows the error on the viewer's
+profile under **Lists › Watchlist**. When Trakt refuses because the viewer's account is at
+its list limit, that tab says **Your Trakt watchlist is full. Changes are kept
+in Ether.** Ether then stops retrying that viewer's changes: each new change
+is sent once and, if Trakt refuses it, waits. Up to 1,000 adds wait; a
+removal of a title on Trakt always waits, since it can only free room, and
+removing a title that is only in Ether sends nothing. A later change to the
+same title replaces the waiting one, so removing a title cancels its waiting
+add, and re-adding a title past the 1,000 adds cancels its waiting removal and
+leaves it as it is on Trakt. A removal that waits keeps the next import from
+bringing the title back. A complete import drops waiting removals of titles
+no longer on Trakt and waiting adds of titles already there. The first change
+Trakt accepts, often a removal, clears the message at once, and Ether then
+sends every waiting change in order, with no restart or setting needed. If
+Trakt refuses one of those again, the message returns and the rest keep
+waiting.
+
+### Hearts as the watchlist in Jellyfin and Emby apps
+
+**My heart is my watchlist** is a per-viewer switch, off by default. Viewers
+turn it on at **/ether/me**; the owner sets it on the viewer's profile under
+**Lists › Watchlist**. While it is on, in Infuse, Jellyfin Web, Jellyfin for
+Android TV and other Jellyfin or Emby apps, the heart on a film or series adds
+it to or removes it from that viewer's Ether watchlist, and the heart on a
+season or episode does the same for its series. Hearts and favourites lists in
+those apps show the watchlist; a season or episode shows its series' state.
+People, music, plugin items and collections keep real favourites, and Plex,
+Vela and Silo are unchanged. Turning the switch on or off deletes neither
+favourites nor watchlist items.
 
 When **Watchlist monitoring** is on, Ether also syncs MDBList watchlists for
 linked viewers. Turn on MDBList in **Integrations**, then link each viewer's
