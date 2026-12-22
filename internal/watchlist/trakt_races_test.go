@@ -460,3 +460,61 @@ func TestTraktSecondRemovalOfAnImportedTitle(t *testing.T) {
 		})
 	}
 }
+
+// A change made while Trakt watchlists are off for the household replaces the
+// one already waiting for the same title, so the outdated one is not sent
+// once they are on again. A title with nothing waiting stays in Ether only.
+func TestTraktChangeWhileSwitchedOffReplacesTheWaitingOne(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		listed []int64
+		refuse error
+		add    bool // the change that waits; the opposite one follows
+	}{
+		{"add then remove", nil, errors.New("trakt down"), true},
+		{"remove then add", []int64{10}, errors.New("trakt down"), false},
+		{"add then remove, list full", nil, traktFull, true},
+		{"remove then add, list full", []int64{10}, traktFull, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, trakt := liveSetup(t, 5, tc.listed...)
+			toggle := func(on bool) {
+				t.Helper()
+				if err := s.SaveSettings(context.Background(), Settings{Enabled: true, Trakt: on, CheckHours: 6}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mustSync(t, s)
+			trakt.setRefuse(tc.refuse)
+			mustMutate(t, s, 10, tc.add)
+			if n := pendingTraktWrites(t, s, 1); n != 1 {
+				t.Fatalf("%d changes waiting, want 1", n)
+			}
+			toggle(false)
+			outdated, all := trakt.sent(core.MovieKey(10), tc.add), len(trakt.writes)
+			mustMutate(t, s, 10, !tc.add)
+			mustMutate(t, s, 12, true)
+			if n := len(trakt.writes) - all; n != 0 {
+				t.Fatalf("%d writes sent while switched off", n)
+			}
+			trakt.setRefuse(nil)
+			toggle(true)
+			mustMutate(t, s, 13, true) // clears a full mark
+			s.traktFlushes.Wait()
+			mustSync(t, s)
+			if n := trakt.sent(core.MovieKey(10), tc.add) - outdated; n != 0 {
+				t.Errorf("the outdated change was sent %d times", n)
+			}
+			mustContain(t, s, 10, !tc.add)
+			if trakt.lists(core.MovieKey(10)) == tc.add {
+				t.Errorf("film 10 on Trakt = %t, want %t", tc.add, !tc.add)
+			}
+			if trakt.lists(core.MovieKey(12)) {
+				t.Error("an add made while switched off was sent")
+			}
+			if n := pendingTraktWrites(t, s, 1); n != 0 {
+				t.Errorf("%d changes still waiting", n)
+			}
+		})
+	}
+}

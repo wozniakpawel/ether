@@ -809,7 +809,8 @@ sends every waiting change in order, with no restart or setting needed. If
 Trakt refuses one of those again, the message returns and the rest keep
 waiting. A change that fails for another reason waits for the next sync and
 does not hold back the others. Turning **Trakt watchlists** off stops the
-sending after the change in progress.
+sending after the change in progress. While it is off, a change to a title
+replaces one that already waits, and no other change is kept for Trakt.
 
 ### Hearts as the watchlist in Jellyfin and Emby apps
 

@@ -72,12 +72,12 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 	}
 
 	writer, canPush := s.o.Trakt.(traktWriter)
+	var writesOn bool
 	if canPush {
-		on, err := s.traktWritesOn(ctx)
-		if err != nil {
+		var err error
+		if writesOn, err = s.traktWritesOn(ctx); err != nil {
 			return result, err
 		}
-		canPush = on
 	}
 	var title *core.Title
 	if add || source == CatalogWrite {
@@ -106,6 +106,14 @@ func (s *Service) Mutate(ctx context.Context, u *core.User, key core.RatingKey, 
 	}
 	defer tx.Rollback()
 
+	if canPush && !writesOn {
+		// Only a change that already waits is replaced while Trakt watchlists
+		// are off: it would be sent, outdated, once they are on again.
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM watchlist_trakt_writes WHERE user_id=? AND item_key=?)`,
+			u.ID, key).Scan(&canPush); err != nil {
+			return result, err
+		}
+	}
 	if !add && source == MembershipWrite && canPush {
 		title, err = removalTitle(ctx, tx, u.ID, key)
 		if err != nil {
