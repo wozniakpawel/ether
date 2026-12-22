@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/namematch"
 )
 
 // A search a viewer types in a client app (core.ViewerSearch) answers with
@@ -28,7 +29,8 @@ import (
 // (titleTier). When any of them holds every typed word as a word of its
 // name, those that do not are left out: the ones reached only through
 // people, other fields or a foreign title's first letters. Spelling
-// corrections the index kept stay. How well known a title is never leaves
+// corrections the index kept stay, and so do the credits of the person the
+// query names in full or by surname (viewerSearchCredits). How well known a title is never leaves
 // it out: "matrix" lists every film called Matrix or The Matrix, however
 // few votes it has; within each tier the best-known titles come first. A
 // query no name holds keeps every result: the credits or corrections are
@@ -54,15 +56,22 @@ const (
 	tierExact
 )
 
-// searchCutWindow is how many titles past the requested page a viewer's
-// stored search reads, so the titles it leaves out do not shorten the page.
-const searchCutWindow = 48
+// searchCutTitles is how many of the best-ranked titles of a viewer's stored
+// search the cut judges and orders. Every page uses the same ones, whatever
+// its offset and size: a window that grew with the page would order the
+// titles anew for each, and pages would skip and repeat titles. The titles
+// ranked after them follow as the index ranks them. Every page pays for
+// ranking and reading these, so they are few.
+const searchCutTitles = 120
 
-// searchCutMaxPage bounds the pages the cut reads from the start
-// (offset plus limit, as the experience's pluginSearchWindow bounds plugin
-// search): a deeper or larger page is read as asked, without it, so a
-// client cannot make every page rank a huge window from the first title.
-const searchCutMaxPage = 500
+// searchCutWindow is how many titles past the requested limit a viewer's
+// search of the title index in memory reads, so the titles it leaves out do
+// not shorten the answer, and searchCutMaxPage the largest limit it does
+// that for.
+const (
+	searchCutWindow  = 48
+	searchCutMaxPage = 500
+)
 
 // relevanceQuery is a query's words for titleTier, without a leading
 // article, and without a trailing year when it has more words.
@@ -125,12 +134,12 @@ func dropLeadingArticle(words []string) []string {
 }
 
 // titleTier is how well t's names hold q. Its display and English titles
-// count in full. An alternative title, and an original title in another
-// language, count when they are the query, or, for a query of two words or
-// more, when they begin with it: one common word of another language is
-// not the title a viewer typed ("her" is Turkish for "every", so Her Şey
-// Çok Güzel Olacak is no answer to it). A collection name counts as at
-// most tierWords. An episode's names include its show's.
+// count in full. An alternative title counts when it is the query, or, for a
+// query of two words or more, when it begins with it: one common word of
+// another language is not the title a viewer typed. An original title in
+// another language counts as far as it has been typed (originalTier). A
+// collection name, and the name of an episode's show, count as at most
+// tierWords.
 func titleTier(q relevanceQuery, t *core.Title) relevanceTier {
 	tier := namesTier(q.words, t)
 	if q.year != 0 && t.Year == q.year {
@@ -165,10 +174,10 @@ func namesTier(q []string, t *core.Title) relevanceTier {
 	if t.Type == core.TypeEpisode {
 		// The search matches episodes through their show's name too
 		// (Plezy's "loudermilk" lists the series, then its episodes).
-		display(t.ShowTitle)
+		best = max(best, min(tierWords, nameTier(q, relevanceWords(t.ShowTitle), true)))
 	}
-	if !slices.Equal(relevanceWords(t.OriginalTitle), relevanceWords(t.Title)) {
-		other(t.OriginalTitle)
+	if original := relevanceWords(t.OriginalTitle); !slices.Equal(original, relevanceWords(t.Title)) {
+		best = max(best, originalTier(q, original))
 	}
 	if (t.Type == core.TypeMovie || t.Type == core.TypeShow) && best < tierWords {
 		collection := strings.TrimSuffix(strings.TrimSpace(t.CollectionName), " Collection")
@@ -180,6 +189,23 @@ func namesTier(q []string, t *core.Title) relevanceTier {
 		other(alt)
 	}
 	return best
+}
+
+// originalTier compares the typed words q with the words of an original title
+// in another language, which counts when it begins with them: as tierLeading,
+// or as tierPrefix while its last typed word is unfinished ("cidade de d")
+// and for a single short word ("her" is Turkish for "every", so Her Şey Çok
+// Güzel Olacak gives way to the films named Her).
+func originalTier(q, name []string) relevanceTier {
+	switch tier := nameTier(q, name, false); {
+	case tier == tierExact, tier == tierLeading && (len(q) > 1 || utf8.RuneCountInString(q[0]) >= 4):
+		return tier
+	}
+	name, last := dropLeadingArticle(name), len(q)-1
+	if len(name) >= len(q) && slices.Equal(name[:last], q[:last]) && strings.HasPrefix(name[last], q[last]) {
+		return tierPrefix
+	}
+	return tierOther
 }
 
 // nameTier compares the typed words q with one name's words. display names
@@ -301,7 +327,89 @@ func (c *Catalog) viewerSearchCut(ctx context.Context, query string, items []cor
 			drop[i] = true
 		}
 	}
+	if drop != nil {
+		for i, credited := range c.viewerSearchCredits(ctx, query, items, drop, floor) {
+			drop[i] = drop[i] && !credited
+		}
+	}
 	return drop, tiers
+}
+
+// viewerSearchCredits marks the items the cut would leave out that credit the
+// person the query names: "james dean" is East of Eden as well as the film
+// called James Dean, and "spielberg" is Jaws as well as the documentary. A
+// surname still being typed counts while no title holds every typed word, as
+// a title's own unfinished word does. A first name alone names nobody ("troy"
+// is not what Troy Miller directed).
+func (c *Catalog) viewerSearchCredits(ctx context.Context, query string, items []core.Title, drop []bool, floor relevanceTier) []bool {
+	if c == nil || c.db == nil {
+		return nil
+	}
+	sq := parseSearchQuery(query)
+	matches, err := c.peopleSearchMatches(ctx, sq, false)
+	if err == nil && len(matches) == 0 && sq.yearless != nil {
+		sq = *sq.yearless
+		matches, err = c.peopleSearchMatches(ctx, sq, false)
+	}
+	if err != nil {
+		return nil
+	}
+	typed := namematch.Parse(sq.personText).Split
+	var people []any
+	for i, m := range matches {
+		// The people whose credits the search ranks (searchCreditRanks).
+		if i == maxPeopleForTitles || i != 0 && !m.exactOrNear() {
+			break
+		}
+		if m.exactOrNear() || surnameTier(typed, namematch.Parse(m.Name).Split) >= floor {
+			people = append(people, m.TMDB)
+		}
+	}
+	at := map[core.RatingKey]int{}
+	args := slices.Clone(people)
+	for i := range items {
+		if drop[i] {
+			at[items[i].Key] = i
+			args = append(args, int64(items[i].Key))
+		}
+	}
+	if len(people) == 0 || len(at) == 0 {
+		return nil
+	}
+	rows, err := c.metadataReader(ctx).QueryContext(ctx, `SELECT DISTINCT key FROM catalog_credits WHERE person_tmdb IN (`+placeholders(len(people))+`) AND key IN (`+placeholders(len(at))+`)`, args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	credited := make([]bool, len(items))
+	for rows.Next() {
+		var key int64
+		if rows.Scan(&key) != nil {
+			return credited
+		}
+		credited[at[core.RatingKey(key)]] = true
+	}
+	return credited
+}
+
+// surnameTier is tierWords when a person's name ends with the typed words,
+// give or take a suffix such as Jr, and tierPrefix when the last of them only
+// begins the surname.
+func surnameTier(typed, name []string) relevanceTier {
+	if len(name) > 1 && isPersonSuffix(name[len(name)-1]) {
+		name = name[:len(name)-1]
+	}
+	if len(typed) == 0 || len(name) < len(typed) {
+		return tierOther
+	}
+	name, last := name[len(name)-len(typed):], len(typed)-1
+	switch {
+	case !slices.Equal(name[:last], typed[:last]) || !strings.HasPrefix(name[last], typed[last]):
+		return tierOther
+	case name[last] == typed[last]:
+		return tierWords
+	}
+	return tierPrefix
 }
 
 // loadSearchAlternatives fills the alternative titles of the catalogue
@@ -340,6 +448,24 @@ func (c *Catalog) loadSearchAlternatives(ctx context.Context, items []core.Title
 			items[i].AlternativeTitles = append(items[i].AlternativeTitles, title)
 		}
 	}
+}
+
+// dropViewerSearch leaves out what viewerSearchCut marks and keeps the order
+// of the rest, for a caller that ranks the window itself: were the window
+// ordered by tier before its limit, each limit would hold other titles, and
+// the caller's pages would skip and repeat them.
+func (c *Catalog) dropViewerSearch(ctx context.Context, query string, items []core.Title) []core.Title {
+	drop, _ := c.viewerSearchCut(ctx, query, items)
+	if drop == nil {
+		return items
+	}
+	kept := items[:0]
+	for i, item := range items {
+		if !drop[i] {
+			kept = append(kept, item)
+		}
+	}
+	return kept
 }
 
 // keepViewerSearch applies viewerSearchCut to items and orders what it
@@ -392,6 +518,10 @@ func (c *Catalog) cutViewerSearch(ctx context.Context, query string, items []cor
 			if a.tier != b.tier {
 				return int(b.tier) - int(a.tier)
 			}
+			if a.tier == tierOther {
+				// A person's credits keep the order of their billing.
+				return 0
+			}
 			if a.t.VoteCount != b.t.VoteCount {
 				return cmp.Compare(b.t.VoteCount, a.t.VoteCount)
 			}
@@ -408,24 +538,33 @@ func (c *Catalog) cutViewerSearch(ctx context.Context, query string, items []cor
 }
 
 // viewerSearchPage reads one page of a stored search through read (offset,
-// limit). A viewer's relevance-ordered search reads the page and
-// searchCutWindow titles past it from the start, applies
-// cutViewerSearch to them, and cuts the page from what remains, with Total
-// less the titles left out.
+// limit). A viewer's relevance-ordered search is one list, whatever pages it
+// is read in: what cutViewerSearch keeps of the first searchCutTitles, in its
+// order, then every later title as ranked. Total counts that list.
 func (c *Catalog) viewerSearchPage(ctx context.Context, query string, order core.SearchPageOrder, offset, limit int,
 	read func(offset, limit int) (core.CanonicalSearchPage, error)) (core.CanonicalSearchPage, error) {
-	if !core.ViewerSearch(ctx) || order.Sort != "" || order.StartAt != 0 || order.AdjacentTo != 0 || limit <= 0 || offset < 0 ||
-		offset > searchCutMaxPage || limit > searchCutMaxPage || offset+limit > searchCutMaxPage {
+	if !core.ViewerSearch(ctx) || order.Sort != "" || order.StartAt != 0 || order.AdjacentTo != 0 {
 		return read(offset, limit)
 	}
-	page, err := read(0, offset+limit+searchCutWindow)
+	page, err := read(0, searchCutTitles)
 	if err != nil {
 		return page, err
 	}
-	before := len(page.Items)
-	page.Items, page.ExactTitlePrefix = c.cutViewerSearch(ctx, query, page.Items, min(page.ExactTitlePrefix, len(page.Items)))
-	page.Total -= before - len(page.Items)
-	start := min(offset, len(page.Items))
-	page.Items = page.Items[start:min(len(page.Items), start+limit)]
+	judged := min(searchCutTitles, page.Total)
+	rest := page.Total - judged
+	exact := min(page.ExactTitlePrefix, len(page.Items))
+	kept, keptExact := c.cutViewerSearch(ctx, query, page.Items, exact)
+	page.ExactTitlePrefix += keptExact - exact
+	page.Total = len(kept) + rest
+	offset, limit = max(0, offset), max(0, limit)
+	start := min(offset, len(kept))
+	page.Items = kept[start : start+min(limit, len(kept)-start)]
+	if limit -= len(page.Items); limit > 0 && rest > 0 && offset < page.Total {
+		more, err := read(judged+max(0, offset-len(kept)), limit)
+		if err != nil {
+			return page, err
+		}
+		page.Items = append(page.Items, more.Items...)
+	}
 	return page, nil
 }

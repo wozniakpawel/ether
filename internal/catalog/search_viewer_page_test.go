@@ -198,8 +198,8 @@ func TestViewerSearchPageCutsAfterLeavingOutUnnamedTitles(t *testing.T) {
 	if want := []string{"Matrix", "The Matrix Reloaded"}; !slices.Equal(got, want) || page.Total != 5 || page.ExactTitlePrefix != 2 {
 		t.Fatalf("page = %v total %d exact %d, want %v total 5 exact 2", got, page.Total, page.ExactTitlePrefix, want)
 	}
-	if reads[0] != [2]int{0, 1 + 2 + searchCutWindow} {
-		t.Fatalf("read %v, want the page and the window from the start", reads[0])
+	if len(reads) != 1 || reads[0] != [2]int{0, searchCutTitles} {
+		t.Fatalf("read %v, want the judged titles once", reads)
 	}
 	// Other searches, and explicit sorts, read the page as asked.
 	reads = nil
@@ -210,18 +210,16 @@ func TestViewerSearchPageCutsAfterLeavingOutUnnamedTitles(t *testing.T) {
 	if _, _ = c.viewerSearchPage(viewer, "matrix", core.SearchPageOrder{Sort: core.SortTitle}, 1, 2, read); reads[0] != [2]int{1, 2} {
 		t.Fatalf("sorted viewer page reads %v, want the page as asked", reads)
 	}
-	// A deep or large page is read as asked: never from the start with a
-	// huge count.
-	for _, tc := range [][2]int{{0, searchCutMaxPage + 1}, {searchCutMaxPage, 1}, {1 << 40, 24}, {0, math.MaxInt}, {math.MaxInt, math.MaxInt}} {
+	// However deep or large the page, the cut judges the same titles: a client
+	// cannot make it rank a huge window, and past the end nothing more is read.
+	for _, tc := range [][2]int{{0, 24}, {0, searchCutTitles}, {searchCutTitles, 1}, {1 << 40, 24}, {0, math.MaxInt}, {math.MaxInt, math.MaxInt}} {
 		reads = nil
-		if _, err := c.viewerSearchPage(viewer, "matrix", core.SearchPageOrder{}, tc[0], tc[1], read); err != nil || len(reads) != 1 || reads[0] != tc {
-			t.Fatalf("viewer page offset %d limit %d reads %v, want the page as asked", tc[0], tc[1], reads)
+		page, err := c.viewerSearchPage(viewer, "matrix", core.SearchPageOrder{}, tc[0], tc[1], read)
+		if err != nil || len(reads) != 1 || reads[0] != [2]int{0, searchCutTitles} || page.Total != 5 {
+			t.Fatalf("viewer page offset %d limit %d reads %v total %d, %v", tc[0], tc[1], reads, page.Total, err)
 		}
-	}
-	// The largest page still under the bound drops the unnamed title.
-	reads = nil
-	page, err = c.viewerSearchPage(viewer, "matrix", core.SearchPageOrder{}, 0, searchCutMaxPage, read)
-	if err != nil || len(page.Items) != 5 || page.Total != 5 || reads[0] != [2]int{0, searchCutMaxPage + searchCutWindow} {
-		t.Fatalf("bounded viewer page %+v total %d reads %v", page.Items, page.Total, reads)
+		if want := max(0, min(5, 5-tc[0])); len(page.Items) != want {
+			t.Fatalf("viewer page offset %d limit %d holds %d titles, want %d", tc[0], tc[1], len(page.Items), want)
+		}
 	}
 }
