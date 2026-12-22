@@ -9,6 +9,7 @@ import { t } from "../../i18n";
 import { apiFetch, errorMessage } from "../../lib/api";
 import type { Viewer } from "../../lib/contract";
 import { useAsync } from "../../lib/hooks";
+import { ViewerMetadataLanguage } from "./MetadataLanguage";
 import { ViewerRecommendationLanguages } from "./ViewerRecommendationLanguages";
 import { FromPlexDefaults } from "./FromPlexDefaults";
 import {
@@ -64,6 +65,7 @@ export function ViewerPlayback({ viewer }: { viewer: Viewer }) {
         <ErrorPanel error={data.error} onRetry={() => void data.reload()} />
         <SettingsSection title={t("Languages")}>
           <ViewerRecommendationLanguages id={id} />
+          <ViewerMetadataLanguage id={id} />
         </SettingsSection>
       </div>
     );
@@ -136,7 +138,12 @@ export function ViewerPlayback({ viewer }: { viewer: Viewer }) {
         value={draft}
         onChange={setDraft}
         disabled={busy}
-        additionalLanguageRow={<ViewerRecommendationLanguages id={id} />}
+        additionalLanguageRow={
+          <>
+            <ViewerRecommendationLanguages id={id} />
+            <ViewerMetadataLanguage id={id} />
+          </>
+        }
       />
 
       <Section title={t("Show memory")}>

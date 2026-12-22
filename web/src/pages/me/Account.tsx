@@ -3,6 +3,7 @@ import {
   Baby,
   Heart,
   KeyRound,
+  Languages,
   Link2,
   ListChecks,
   LogOut,
@@ -17,6 +18,7 @@ import { ViewerContactForm } from "../../components/ViewerContactForm";
 import { t } from "../../i18n";
 import { parseViewerContact } from "../../lib/contact";
 import { useAsync } from "../../lib/hooks";
+import { PortalMetadataLanguage } from "../viewers/MetadataLanguage";
 import { ProfileEditor } from "../viewers/ProfileEditor";
 import { PortalHeartWatchlist } from "./HeartWatchlist";
 import { MyKids, ParentsGuideLimits, useMyKids, useParentsGuide } from "./MyKids";
@@ -98,6 +100,12 @@ export function Account({
           <PortalTrakt token={token} />
         </SettingsSection>
       ),
+    },
+    {
+      key: "language",
+      label: t("Language"),
+      icon: <Languages />,
+      content: <PortalMetadataLanguage token={token} />,
     },
     {
       key: "heart",
