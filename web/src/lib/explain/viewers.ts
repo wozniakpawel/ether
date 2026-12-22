@@ -754,6 +754,26 @@ export const entries: Record<string, Explain> = {
     },
     related: ["viewer-catalogue-rules"],
   },
+  "viewer-metadata-language": {
+    get label() {
+      return t("Titles and descriptions in");
+    },
+    get summary() {
+      return t("The language this viewer reads titles and descriptions in.");
+    },
+    get what() {
+      return t(
+        "Films, shows, seasons and episodes appear with their name and description in this language in Jellyfin and Emby apps. Text without a translation stays in the server's language. Translations are fetched in the background, so a title can change language the next time it is opened. Pictures do not change.",
+      );
+    },
+    get bestFor() {
+      return t("A home where people read different languages.");
+    },
+    get default() {
+      return t("The server's language.");
+    },
+    related: ["viewer-recommendation-languages"],
+  },
   "viewer-catalogue-rules": {
     get label() {
       return t("Catalogue rules");

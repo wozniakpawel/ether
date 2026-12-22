@@ -87,7 +87,7 @@ function displayName(locale: string, type: "language" | "region", code: string) 
   }
 }
 
-function languageName(locale: string, tag: string) {
+export function languageName(locale: string, tag: string) {
   const [lang, region] = tag.split("-");
   const name = lang ? displayName(locale, "language", lang) : tag;
   if (!region) return name;

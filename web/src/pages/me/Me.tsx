@@ -43,6 +43,7 @@ import { ProfileEditor } from "../viewers/ProfileEditor";
 import { MyKids } from "./MyKids";
 import { PortalTrakt } from "./PortalTrakt";
 import { PortalHeartWatchlist } from "./HeartWatchlist";
+import { PortalMetadataLanguage } from "../viewers/MetadataLanguage";
 import { SeasonalThemes } from "./SeasonalThemes";
 import { WatchTogether } from "./WatchTogether";
 import SignInMethods, { MIN_LOCAL_PASSWORD } from "./SignInMethods";
@@ -601,6 +602,7 @@ export default function Me() {
                 </PortalDisclosure>
                 {!viewer.isOwner ? <YourContactInfo key={token} token={token} /> : null}
                 <MyKids token={token} />
+                <PortalMetadataLanguage token={token} />
                 <PortalTrakt token={token} />
                 <PortalHeartWatchlist key={`heart-watchlist:${token}`} token={token} />
                 {viewer.hasSeasons ? <SeasonalThemes token={token} /> : null}

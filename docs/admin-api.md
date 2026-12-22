@@ -158,6 +158,16 @@ result means the existing refresh scheduler accepted the request. Pending
 rebuilds for the same collection are coalesced. A later rebuild request after
 completion schedules another build.
 
+## Viewer metadata language
+
+`GET /ether/api/viewers/{id}/metadata-language` returns the language the viewer
+reads titles and descriptions in as
+`{"language":"pl-PL","serverLanguage":"en-GB"}`. An empty `language` follows
+the server. `PUT` `{"language":"pl-PL"}` to the same path to change it, or
+`{"language":""}` to clear it. Ether fetches the translations in the background
+and shows the server's text where TMDB has none. Jellyfin and Emby apps use it.
+Viewers can change their own at `/ether/api/me/metadata-language`.
+
 ## Viewer recommendation languages
 
 `GET /ether/api/viewers/{id}/recommendation-languages` returns the viewer's

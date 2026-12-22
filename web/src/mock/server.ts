@@ -3508,6 +3508,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
   // ---- Router ------------------------------------------------------------------------
 
   const viewerRecommendationLanguages = new Map<number, string[]>();
+  const viewerMetadataLanguages = new Map<number, string>();
   const viewerCatalogRules = new Map<number, unknown>();
 
   const booksIcon = `data:image/svg+xml,${encodeURIComponent(
@@ -6368,6 +6369,10 @@ export function createFakeServer(opts: FakeOptions = {}) {
     if (p === "/me/heart-watchlist") {
       if (method === "POST") state.heartWatchlist.set(1, (body as { enabled: boolean }).enabled);
       return json({ enabled: state.heartWatchlist.get(1) ?? false });
+    }
+    if (p === "/me/metadata-language") {
+      if (method === "PUT") viewerMetadataLanguages.set(1, (body as { language: string }).language);
+      return json({ language: viewerMetadataLanguages.get(1) ?? "", serverLanguage: "en-US" });
     }
     if (p === "/me/favorites-mirror") {
       if (method === "POST") state.favoritesMirror.set(1, (body as { enabled: boolean }).enabled);
@@ -10695,6 +10700,11 @@ export function createFakeServer(opts: FakeOptions = {}) {
           viewerRecommendationLanguages.set(id, (body as { languages: string[] }).languages);
         }
         return json({ languages: viewerRecommendationLanguages.get(id) ?? [] });
+      }
+      if (seg[2] === "metadata-language") {
+        if (method === "PUT")
+          viewerMetadataLanguages.set(id, (body as { language: string }).language);
+        return json({ language: viewerMetadataLanguages.get(id) ?? "", serverLanguage: "en-US" });
       }
       if (seg[2] === "catalog-rules") {
         if (method === "PUT") viewerCatalogRules.set(id, body);

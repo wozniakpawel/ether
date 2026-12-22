@@ -193,6 +193,8 @@ GET /api/viewers/{id}/favorites-mirror
 POST /api/viewers/{id}/favorites-mirror
 GET /api/viewers/{id}/heart-watchlist
 POST /api/viewers/{id}/heart-watchlist
+GET /api/viewers/{id}/metadata-language
+PUT /api/viewers/{id}/metadata-language
 GET /api/viewers/{id}/not-interested
 POST /api/viewers/{id}/not-interested/restore
 GET /api/viewers/{id}/recommendation-languages
