@@ -378,7 +378,11 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			RankTitleNames(query, items)
 		}
 		if !unfiltered && !personID && core.ViewerSearch(ctx) {
-			items = c.keepViewerSearch(ctx, query, items)
+			if cand != nil {
+				items = c.dropViewerSearch(ctx, query, items)
+			} else {
+				items = c.keepViewerSearch(ctx, query, items)
+			}
 		}
 		items = limitTitles(items, limit)
 		if (deferredLocal || hydrateLocalLate) && cand != nil {
