@@ -198,6 +198,16 @@ func (c *Catalog) searchRootKeySourceSQL() string {
 	return "SELECT value->>0 AS key,value->>1 AS name_rank,value->>2 AS score FROM json_each(?)"
 }
 
+// searchKeyRanks is the rank source of keys whose ranks are already known.
+func (c *Catalog) searchKeyRanks(keys []core.TitleSearchKey) storedLexemeRankSource {
+	input := make([][3]any, len(keys))
+	for i, row := range keys {
+		input[i] = [3]any{row.Key, row.NameRank, row.Score}
+	}
+	raw, _ := json.Marshal(input) // numbers only
+	return storedLexemeRankSource{sql: c.searchRootKeySourceSQL(), args: []any{string(raw)}}
+}
+
 // readSearchRootPage applies admission to ranked keys before reading any
 // display metadata. Native and credited rows share one key and one rank.
 func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []core.TitleSearchKey, live []core.Title, filters []core.Filter, pluginRanks []core.StoredPluginSearchRank, order core.SearchPageOrder, offset, limit int, leading core.SearchLeadingResults) (core.CanonicalSearchPage, error) {
@@ -215,14 +225,6 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	perftrace.CatalogueBranchPhase(ctx, "admission")
 	postgres := store.DialectOf(c.db) == store.Postgres
 	where, policyArgs, err := c.searchRootAdmission(ctx, filters, "r.key")
-	if err != nil {
-		return page, err
-	}
-	input := make([][3]any, len(keys))
-	for i, row := range keys {
-		input[i] = [3]any{row.Key, row.NameRank, row.Score}
-	}
-	raw, err := json.Marshal(input)
 	if err != nil {
 		return page, err
 	}
@@ -275,7 +277,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	rankSQL := func(source storedLexemeRankSource) (string, []any) {
 		if source.sql == "" {
-			source = storedLexemeRankSource{sql: c.searchRootKeySourceSQL(), args: []any{string(raw)}}
+			source = c.searchKeyRanks(keys)
 		}
 		prefix := "WITH native AS (" + source.sql + ")"
 		bind := slices.Clone(source.args)
@@ -305,12 +307,12 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if mixed {
 		pluginName = fmt.Sprintf("CASE WHEN p.name_rank>0 THEN %d ELSE 0 END", core.NearTitleName)
 	}
-	setPageRank := func(bounded bool) {
+	setPageRank := func(bounded bool) error {
 		if mixed {
 			pluginName = "0"
 		}
 		if len(storedArms) == 0 {
-			return
+			return nil
 		}
 		// The index orders default title relevance. Explicit sorts and an
 		// arbitrary anchor need the admitted keys to compare stored sort
@@ -319,8 +321,19 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		if bounded && order.Sort == "" && anchor == 0 {
 			window = postingPagePrefix(offset, limit)
 		}
-		prefix, args = rankSQL(c.renderStoredPostingRanks(ctx, storedArms, postingPolicy, postingPolicyArgs, window, false))
+		var source storedLexemeRankSource
+		if window > 0 && !postgres && c.storedRankReady(ctx) {
+			admitted, err := c.readAdmittedPostingRanks(ctx, storedArms, postingPolicy, postingPolicyArgs, window)
+			if err != nil {
+				return err
+			}
+			source = c.searchKeyRanks(admitted)
+		} else {
+			source = c.renderStoredPostingRanks(ctx, storedArms, postingPolicy, postingPolicyArgs, window, false)
+		}
+		prefix, args = rankSQL(source)
 		nativeAdmitted = episodeParents.sql == "" && len(keys) == 0 && (credits == "" || postgres)
+		return nil
 	}
 	now := c.now()
 	admitted := func(popularity, sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinity string, applyPolicy, postingRelevance bool) string {
@@ -414,7 +427,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	if anchor != 0 && leading == nil {
 		perftrace.CatalogueBranchPhase(ctx, "page_rank")
-		setPageRank(false)
+		if err := setPageRank(false); err != nil {
+			return page, err
+		}
 		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 		if err != nil {
 			return page, err
@@ -514,7 +529,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			if err != nil {
 				return page, err
 			}
-			setPageRank(false)
+			if err := setPageRank(false); err != nil {
+				return page, err
+			}
 			scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 			if err != nil {
 				return page, err
@@ -527,7 +544,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 
 	if anchor != 0 {
 		perftrace.CatalogueBranchPhase(ctx, "page_rank")
-		setPageRank(false)
+		if err := setPageRank(false); err != nil {
+			return page, err
+		}
 		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 		if err != nil {
 			return page, err
@@ -542,7 +561,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if len(liveRanks) > 0 {
 		sqlOffset, sqlLimit = 0, limit+min(max(0, offset), math.MaxInt-limit)
 	}
-	setPageRank(true)
+	if err := setPageRank(true); err != nil {
+		return page, err
+	}
 	scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 	if err != nil {
 		return page, err

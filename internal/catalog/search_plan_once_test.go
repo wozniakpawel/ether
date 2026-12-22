@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -106,6 +107,13 @@ func TestSearchPlannedOnceKeepsEveryViewersPage(t *testing.T) {
 		}
 		return tables
 	}
+	// More titles than a first read takes from a list, all above the rest.
+	ranked := slices.Clone(titles)
+	slices.SortStableFunc(ranked, func(a, b core.Title) int { return cmp.Compare(b.Popularity, a.Popularity) })
+	var best []core.RatingKey
+	for _, title := range ranked[:len(ranked)*4/5] {
+		best = append(best, title.Key)
+	}
 	viewers := []struct {
 		name   string
 		user   *core.User
@@ -117,6 +125,7 @@ func TestSearchPlannedOnceKeepsEveryViewersPage(t *testing.T) {
 		{name: "both", user: &core.User{ID: 9, MaxContentRating: "PG"}, filter: core.Filter{MaxContentRating: "PG", ExcludeGenres: []string{"Horror"}, ExcludeKeywords: []string{"gore"}}},
 		{name: "hidden titles", user: &core.User{ID: 10}, filter: core.Filter{ExcludeKeys: hidden}},
 		{name: "allowed titles", user: &core.User{ID: 11}, filter: core.Filter{IncludeKeys: hidden}},
+		{name: "best titles hidden", user: &core.User{ID: 15}, filter: core.Filter{ExcludeKeys: best}},
 		{name: "person", user: &core.User{ID: 12}, filter: core.Filter{Person: 7}},
 		{name: "own rules", user: &core.User{ID: 13}},
 		{name: "local folder", user: &core.User{ID: 14}, filter: core.Filter{CatalogueSources: []string{local}}},
@@ -151,6 +160,23 @@ func TestSearchPlannedOnceKeepsEveryViewersPage(t *testing.T) {
 					if store.DialectOf(c.db) == store.SQLite {
 						if want, got := scans(written, source.args), scans(once, source.args); !slices.Equal(got, want) {
 							t.Fatalf("%q planned once scans %q, as written %q", text, got, want)
+						}
+					}
+					if store.DialectOf(c.db) != store.SQLite {
+						continue
+					}
+					// The candidates-first read gives the rows of the ranked
+					// statement, whatever the page and the titles above it.
+					for _, prefix := range []int{1, 24, 200, storedPostingCompleteRead + 40} {
+						source := c.renderStoredPostingRanks(viewerCtx, arms, visible, visibleArgs, prefix, false).groupTitles()
+						want := read("SELECT key,name_rank,score FROM ("+source.sql+") AS ranked ORDER BY key", source.args)
+						got, err := c.readAdmittedPostingRanks(viewerCtx, arms, visible, visibleArgs, prefix)
+						if err != nil {
+							t.Fatal(err)
+						}
+						slices.SortFunc(got, func(a, b core.TitleSearchKey) int { return cmp.Compare(a.Key, b.Key) })
+						if !slices.Equal(got, want) {
+							t.Fatalf("%q for %d: candidates first gives %d titles %v, the ranked statement %d %v", text, prefix, len(got), got, len(want), want)
 						}
 					}
 				}
