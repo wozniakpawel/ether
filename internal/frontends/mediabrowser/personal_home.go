@@ -2175,6 +2175,10 @@ func (i *instance) recommendations(w http.ResponseWriter, r *http.Request, want 
 	}
 	r = i.withLibraryCardArtwork(r, v, viewID)
 	i.queuePersonalCredits(r, v, dev, pendingCredits, true)
+	shown := make(map[frontend.RatingKey]frontend.Title, len(allTitles))
+	for _, title := range i.viewerTitles(r, v, allTitles) {
+		shown[title.Key] = title
+	}
 	categories := make([]any, 0, len(selected))
 	for _, category := range selected {
 		shelf, titles := category.shelf, category.titles
@@ -2191,6 +2195,7 @@ func (i *instance) recommendations(w http.ResponseWriter, r *http.Request, want 
 		}
 		rowRequest := withRowCounts(r, shelf.row)
 		for _, title := range titles {
+			title = shown[title.Key]
 			item := i.itemDTO(r, title, states[title.Key])
 			for key, value := range images[title.Key] {
 				item[key] = value

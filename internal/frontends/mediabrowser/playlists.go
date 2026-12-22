@@ -169,7 +169,7 @@ func (i *instance) playlistItems(w http.ResponseWriter, r *http.Request) {
 	items := make([]any, 0, len(page.Items))
 	r = i.primeTitleLibraries(r, viewer, page.Items)
 	r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), page.Items, i.host.BrowseClock()))
-	for idx, title := range page.Items {
+	for idx, title := range i.viewerTitles(r, viewer, page.Items) {
 		item := i.itemDTO(r, title, states[title.Key])
 		i.setVideoCanDownload(viewer, item, title)
 		i.attachTitleLibrary(r, viewer, item, title)
