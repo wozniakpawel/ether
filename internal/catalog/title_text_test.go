@@ -1,0 +1,301 @@
+package catalog
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/tmdb"
+)
+
+// textTMDB answers film and show details with a Polish translation for even
+// ids and none for odd ones, and season 1 of any show in the asked language.
+func textTMDB(t *testing.T) (*tmdb.Client, *atomic.Int64) {
+	t.Helper()
+	var requests atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		var id int64
+		season := strings.Contains(r.URL.Path, "/season/")
+		switch {
+		case season:
+			if r.URL.Query().Get("language") != "pl-PL" {
+				t.Errorf("season asked in %q", r.URL.Query().Get("language"))
+			}
+			fmt.Fprint(w, `{"name":"Sezon 1","season_number":1,"overview":"Pierwszy sezon.","episodes":[
+				{"name":"Początek","overview":"Zaczyna się.","season_number":1,"episode_number":1},
+				{"name":"Odcinek 2","overview":"","season_number":1,"episode_number":2}]}`)
+			return
+		case strings.HasPrefix(r.URL.Path, "/movie/"):
+			fmt.Sscanf(r.URL.Path, "/movie/%d", &id)
+		default:
+			fmt.Sscanf(r.URL.Path, "/tv/%d", &id)
+		}
+		if id == 404 {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		translations := []any{}
+		if id%2 == 0 {
+			translations = append(translations, map[string]any{"iso_639_1": "pl", "iso_3166_1": "PL", "data": map[string]string{
+				"title": fmt.Sprintf("Zażółć %d", id), "overview": "Opis po polsku.", "tagline": "Hasło."}})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "title": fmt.Sprintf("Film %d", id), "name": fmt.Sprintf("Show %d", id),
+			"overview": "In English.", "release_date": "2001-01-01", "translations": map[string]any{"translations": translations}})
+	}))
+	t.Cleanup(srv.Close)
+	client := tmdb.New("key", slog.New(slog.NewTextHandler(io.Discard, nil)), tmdb.WithBaseURL(srv.URL), tmdb.WithCacheTTL(0))
+	t.Cleanup(client.Close)
+	return client, &requests
+}
+
+func textCatalog(t *testing.T, languages ...string) (*Catalog, *atomic.Int64) {
+	t.Helper()
+	client, requests := textTMDB(t)
+	c, err := New(store.OpenTest(t), client, config.Catalog{Language: "en-GB", Region: "GB"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.titleText.gap = time.Microsecond
+	c.SetViewerLanguages(func(context.Context) []string { return languages })
+	return c, requests
+}
+
+func seedTextMovies(t *testing.T, c *Catalog, ids ...int64) {
+	t.Helper()
+	var titles []core.Title
+	for n, id := range ids {
+		titles = append(titles, core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, IDs: core.IDs{TMDB: id}, Title: fmt.Sprintf("Film %d", id),
+			SortTitle: fmt.Sprintf("film %d", id), Summary: "In English.", Year: 2001, Released: time.Unix(1e9, 0), Popularity: float64(1000 - n)})
+	}
+	items := make([]upsertItem, len(titles))
+	for i := range titles {
+		items[i] = upsertItem{t: titles[i], o: upsertOpts{browsable: true}}
+	}
+	if err := c.upsertItems(context.Background(), items); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func textRows(t *testing.T, c *Catalog) int {
+	t.Helper()
+	var n int
+	if err := c.db.QueryRow(`SELECT COUNT(*) FROM title_text`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestTranslatedTextPrefersTheViewersCountry(t *testing.T) {
+	entry := func(language, country, title, overview string) tmdb.Translation {
+		tr := tmdb.Translation{Language: language, Country: country}
+		tr.Data.Title, tr.Data.Overview = title, overview
+		return tr
+	}
+	got := translatedText(&tmdb.Translations{Translations: []tmdb.Translation{
+		entry("en", "US", "City", "x"), entry("pt", "PT", "Cidade", "De Portugal"), entry("pt", "BR", "A Cidade", ""),
+	}}, "pt-BR")
+	if got.Title != "A Cidade" || got.Summary != "De Portugal" {
+		t.Fatalf("%+v", got)
+	}
+	if got := translatedText(&tmdb.Translations{}, "pl-PL"); got.Title != "" || got.Language != "pl-PL" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestNumberedNamesNeverHideARealName(t *testing.T) {
+	for _, c := range []struct{ stored, translated, want string }{
+		{"Pilot", "Odcinek 1", "Pilot"},
+		{"Episode 1", "Odcinek 1", "Odcinek 1"},
+		{"Season 1", "Sezon 1", "Sezon 1"},
+		{"Book One: Water", "Sezon 1", "Book One: Water"},
+		{"Pilot", "第 1 話", "Pilot"},
+		{"Pilot", "Początek", "Początek"},
+		{"Pilot", "", "Pilot"},
+		{"", "Odcinek 1", "Odcinek 1"},
+		{"Ozymandias", "Ulica Sezamkowa 5", "Ulica Sezamkowa 5"},
+	} {
+		if got := translatedPart(c.stored, c.translated); got != c.want {
+			t.Errorf("%q + %q = %q, want %q", c.stored, c.translated, got, c.want)
+		}
+	}
+}
+
+func TestSyncedTitlesBringTheirTranslations(t *testing.T) {
+	ctx := context.Background()
+	c, requests := textCatalog(t, "pl-PL")
+	for _, id := range []int64{2, 3} {
+		title, err := c.fetchSummary(ctx, false, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := c.upsertItems(ctx, []upsertItem{{t: title, o: upsertOpts{browsable: true}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := requests.Load()
+	stored := []core.Title{{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Film 2", OriginalTitle: "Film 2", Summary: "In English."},
+		{Key: core.MovieKey(3), Type: core.TypeMovie, Title: "Film 3", SortTitle: "film 3", Summary: "In English."}}
+	got := c.LocalizeTitles(ctx, "pl-PL", stored)
+	if got[0].Title != "Zażółć 2" || got[0].Summary != "Opis po polsku." || got[0].Tagline != "Hasło." ||
+		got[0].SortTitle != "Film 2" || got[0].OriginalTitle != "Film 2" {
+		t.Fatalf("%+v", got[0])
+	}
+	if got[1].Title != "Film 3" || got[1].Summary != "In English." {
+		t.Fatalf("no translation must keep the server's text: %+v", got[1])
+	}
+	if stored[0].Title != "Film 2" {
+		t.Fatal("the caller's titles were changed")
+	}
+	if len(c.titleText.queue) != 0 || requests.Load() != before {
+		t.Fatal("stored rows, translated or not, need no fetch")
+	}
+	if same := c.LocalizeTitles(ctx, "", stored); &same[0] != &stored[0] {
+		t.Fatal("a viewer on the server's language should cost nothing")
+	}
+}
+
+func TestNoViewerLanguageStoresNothing(t *testing.T) {
+	ctx := context.Background()
+	c, requests := textCatalog(t)
+	title, err := c.fetchSummary(ctx, false, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.upsertItems(ctx, []upsertItem{{t: title, o: upsertOpts{browsable: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	before := requests.Load()
+	if n, err := c.backfillTitleTexts(ctx); n != 0 || err != nil || textRows(t, c) != 0 || requests.Load() != before {
+		t.Fatal(n, err, textRows(t, c))
+	}
+}
+
+func TestOwnerEditedTextWins(t *testing.T) {
+	ctx := context.Background()
+	c, _ := textCatalog(t, "pl-PL")
+	seedTextMovies(t, c, 2)
+	if err := c.fetchTitleText(ctx, titleTextJob{key: core.MovieKey(2)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.db.Exec(`INSERT INTO catalog_title_overrides(key,field,source_value,value) VALUES(?,?,?,?)`, int64(core.MovieKey(2)), "title", "[]", "[]"); err != nil {
+		t.Fatal(err)
+	}
+	got := c.LocalizeTitles(ctx, "pl-PL", []core.Title{{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "The owner's name"}})
+	if got[0].Title != "The owner's name" || got[0].Summary != "Opis po polsku." {
+		t.Fatalf("%+v", got[0])
+	}
+}
+
+func TestBackfillIsBoundedAndFinishes(t *testing.T) {
+	ctx := context.Background()
+	c, requests := textCatalog(t, "pl-PL")
+	seedTextMovies(t, c, 2, 3, 404)
+	keys, err := c.missingTitleTexts(ctx, "pl-PL", 2)
+	if err != nil || len(keys) != 2 || keys[0] != core.MovieKey(2) {
+		t.Fatal(keys, err)
+	}
+	if n, err := c.backfillTitleTexts(ctx); n != 3 || err != nil {
+		t.Fatal(n, err)
+	}
+	if requests.Load() != 3 {
+		t.Fatal("one request a title", requests.Load())
+	}
+	// Untranslated and unknown titles are remembered, so nothing is left.
+	if n, err := c.backfillTitleTexts(ctx); n != 0 || err != nil || requests.Load() != 3 {
+		t.Fatal(n, err, requests.Load())
+	}
+}
+
+func TestShownTitlesQueueOnceAndTheQueueIsBounded(t *testing.T) {
+	ctx := context.Background()
+	c, _ := textCatalog(t, "pl-PL")
+	var titles []core.Title
+	for id := int64(1); id <= titleTextQueue+50; id++ {
+		titles = append(titles, core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, Title: "Film"})
+	}
+	c.LocalizeTitles(ctx, "pl-PL", titles[:10])
+	c.LocalizeTitles(ctx, "pl-PL", titles[:10])
+	if got := len(c.titleText.queue); got != 10 {
+		t.Fatal("queued twice", got)
+	}
+	c.LocalizeTitles(ctx, "pl-PL", titles)
+	if got := len(c.titleText.queue); got != titleTextQueue {
+		t.Fatal(got)
+	}
+}
+
+func TestEpisodesArriveASeasonAtATime(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c, requests := textCatalog(t, "pl-PL")
+	episodes := []core.Title{
+		{Key: core.EpisodeKey(20, 1, 1), Type: core.TypeEpisode, ShowKey: core.ShowKey(20), Title: "Pilot", ShowTitle: "Show 20", SeasonTitle: "Season 1", Season: 1, Episode: 1},
+		{Key: core.EpisodeKey(20, 1, 2), Type: core.TypeEpisode, ShowKey: core.ShowKey(20), Title: "Second", Summary: "In English.", ShowTitle: "Show 20", SeasonTitle: "Season 1", Season: 1, Episode: 2},
+	}
+	if got := c.LocalizeTitles(ctx, "pl-PL", episodes); got[0].Title != "Pilot" {
+		t.Fatal("the first view waits for nothing", got[0].Title)
+	}
+	if got := len(c.titleText.queue); got != 2 {
+		t.Fatal("want the show and one season", got)
+	}
+	go c.RunTitleTexts(ctx)
+	deadline := time.Now().Add(10 * time.Second)
+	for textRows(t, c) < 4 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	got := c.LocalizeTitles(ctx, "pl-PL", episodes)
+	if got[0].Title != "Początek" || got[0].Summary != "Zaczyna się." || got[0].ShowTitle != "Zażółć 20" || got[0].SeasonTitle != "Sezon 1" {
+		t.Fatalf("%+v", got[0])
+	}
+	if got[1].Title != "Second" || got[1].Summary != "In English." {
+		t.Fatalf("a generated name replaced a real one: %+v", got[1])
+	}
+	if requests.Load() != 2 {
+		t.Fatal(requests.Load())
+	}
+}
+
+func TestLocalizingAPageIsOneStatement(t *testing.T) {
+	ctx := context.Background()
+	c, _ := textCatalog(t, "pl-PL")
+	var titles []core.Title
+	for id := int64(1); id <= 100; id++ {
+		titles = append(titles, core.Title{Key: core.EpisodeKey(id, 1, 1), Type: core.TypeEpisode, ShowKey: core.ShowKey(id)})
+	}
+	ctx, stats := store.WithQueryStats(ctx)
+	c.LocalizeTitles(ctx, "pl-PL", titles)
+	if n := stats.Queries(); n != 1 {
+		t.Fatal("statements for one page:", n)
+	}
+}
+
+func TestSearchFindsAFilmByItsTranslatedTitle(t *testing.T) {
+	ctx := context.Background()
+	c, _ := textCatalog(t, "pl-PL")
+	seedTextMovies(t, c, 20, 21)
+	if err := c.fetchTitleText(ctx, titleTextJob{key: core.MovieKey(20)}); err != nil {
+		t.Fatal(err)
+	}
+	waitSearchIndex(t, c, ctx)
+	for _, query := range []string{"Zażółć 20", "zazolc 20"} {
+		if got := searchTitles(t, c, ctx, query); len(got) == 0 || got[0] != "Film 20" {
+			t.Errorf("%q found %v", query, got)
+		}
+	}
+	if got := searchTitles(t, c, ctx, "Film 20"); len(got) == 0 || got[0] != "Film 20" {
+		t.Errorf("the stored title stopped matching: %v", got)
+	}
+}

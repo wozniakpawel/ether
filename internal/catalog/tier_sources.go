@@ -214,6 +214,7 @@ var tierTouchSources = []touchSource{
 // the titles behind them would keep every title an Xtream client ever
 // listed, which is the whole mirror.
 var tierUntouchedTables = []string{
+	"title_text",                                                            // Names and descriptions in viewers' languages, fetched again when missing.
 	"catalog_title_short_", "catalog_alt_short_", "catalog_short_bootstrap", // Derived short-search index and repair state.
 	"catalog_person_search_fold", // Unicode mapping, independent of titles.
 	"arr_downloaded_",            // Rebuilt from arr_titles, which already pins the parent keys.
@@ -389,6 +390,7 @@ var tierUntouchedTables = []string{
 	"collections_search_ascii", "collections_search_ascii_",
 	"provider_speed_results",
 	"state_play_contexts",
+	"viewer_metadata_language", // A viewer and the language they read titles in.
 	// Live sports events are keyed by plugin event ids, never catalogue titles.
 	"live_event_reveals", "viewer_push_liveevent_claims",
 	"sessions_devices", "sessions_play_caps", "sessions_lazy_", "sessions_sample_receipts", "sessions_delivery_tokens", "sessions_version_revocations",

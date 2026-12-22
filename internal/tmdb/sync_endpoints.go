@@ -28,6 +28,14 @@ func (c *Client) TVSummary(ctx context.Context, id int64) (*TVDetails, error) {
 	return &out, err
 }
 
+// SeasonDetailsInLanguage fetches a season's and its episodes' names and
+// overviews in a language other than the client's.
+func (c *Client) SeasonDetailsInLanguage(ctx context.Context, tvID int64, season int, language string) (*SeasonDetails, error) {
+	var out SeasonDetails
+	err := c.getUncachedJSON(ctx, fmt.Sprintf("/tv/%d/season/%d", tvID, season), url.Values{"language": {language}}, &out)
+	return &out, err
+}
+
 // ChangedID is one entry of a /changes page.
 type ChangedID struct {
 	ID    int64 `json:"id"`
