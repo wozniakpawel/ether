@@ -114,6 +114,11 @@ type PosterBrand struct {
 	LogoPath string `json:"logoPath,omitempty"`
 }
 
+// TitleText is a title's name and description in one language.
+type TitleText struct {
+	Language, Title, Summary, Tagline string
+}
+
 // Title is a catalogue item: movie, show, season or episode. Image paths are
 // TMDB paths ("/abc.jpg"); the front end turns them into URLs.
 type Title struct {
@@ -220,7 +225,10 @@ type Title struct {
 	SortTitle    string `json:"sortTitle,omitempty"`
 	Tagline      string `json:"tagline,omitempty"`
 	Summary      string `json:"summary,omitempty"`
-	Year         int    `json:"year,omitempty"`
+	// Texts carries a freshly fetched title's name and description in the
+	// languages viewers chose, on its way to storage. Reads leave it empty.
+	Texts []TitleText `json:"-"`
+	Year  int         `json:"year,omitempty"`
 	// PrimaryReleased is TMDB's primary release_date for a movie. The title
 	// year comes from it. Released stays the date added (theatrical, when
 	// one exists). Empty when the year came from a premiere or the release
