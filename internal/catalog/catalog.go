@@ -476,6 +476,7 @@ type Catalog struct {
 	onSyncEvent     func(SyncEvent)
 	onTitlesAdded   func([]core.Title)
 	onMetadataError func(MetadataErrorEvent)
+	titleText       titleTextState // title_text.go
 }
 
 // SyncEvent describes a catalogue sync lifecycle transition.

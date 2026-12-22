@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -14,6 +15,7 @@ func (c *Catalog) applyTranslatedNames(t *core.Title, translations *tmdb.Transla
 	cfg := c.config()
 	requestedLanguage, wantCountry, _ := strings.Cut(strings.TrimSpace(cfg.Language), "-")
 	wantLanguage := tmdb.MetadataLanguage(requestedLanguage)
+	t.Texts = c.viewerTexts(context.Background(), translations)
 	var preferred []string
 	best, bestScore := "", -1
 	if translations != nil {
@@ -58,6 +60,12 @@ func (c *Catalog) applyTranslatedNames(t *core.Title, translations *tmdb.Transla
 					preferred = append(preferred, alt.Title)
 				}
 			}
+		}
+	}
+	// A viewer finds a title by the name they see.
+	for _, text := range t.Texts {
+		if text.Title != "" {
+			preferred = append(preferred, text.Title)
 		}
 	}
 	t.AlternativeTitles = altTitles(alts, t.Title, t.OriginalTitle, preferred...)

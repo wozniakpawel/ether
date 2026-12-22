@@ -116,6 +116,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/usenet"
 	"github.com/braedonsaunders/ether/internal/vault"
 	"github.com/braedonsaunders/ether/internal/veladist"
+	"github.com/braedonsaunders/ether/internal/viewerlang"
 	"github.com/braedonsaunders/ether/internal/watchlist"
 	"log/slog"
 	"net"
@@ -388,6 +389,7 @@ type App struct {
 	titlePosterOnce     sync.Once
 	titlePosterRenderer *artwork.Renderer
 	favorites           *favorites.Service
+	viewerLanguages     *viewerlang.Store
 	notInterested       *notinterested.Service
 	playlists           core.Playlists
 	state               *state.State
@@ -1471,6 +1473,7 @@ func (a *App) Run(ctx context.Context) error {
 		background.run(ctx, "catalogue sync", func(ctx context.Context) {
 			a.cluster.RunAsLeader(ctx, "catalogue sync", a.afterSnapshot(a.catalog.RunFeatureWorkers))
 		})
+		background.run(ctx, "titles in viewers' languages", func(ctx context.Context) { a.catalog.RunTitleTexts(ctx) })
 	}
 	if a.availability != nil {
 		background.run(ctx, "release availability", func(ctx context.Context) {
