@@ -629,6 +629,10 @@ type Host struct {
 	// MetadataLanguage is the catalog language (config catalog.language).
 	// Empty skips that step of the no-list audio chain.
 	MetadataLanguage func() string
+	// ViewerTitles returns titles with names and descriptions in the language
+	// the viewer chose. The input is not modified. Nil means every viewer
+	// reads the catalogue language.
+	ViewerTitles func(context.Context, *Viewer, []Title) []Title
 	// CatalogRegion is the server's configured country (config catalog.region,
 	// ISO 3166-1 alpha-2). Empty falls back to US.
 	CatalogRegion func() string
@@ -730,6 +734,7 @@ type PersonalHomeStore interface {
 type PageFreshness struct {
 	Catalog, Config, Layout, Watch, Favorite, Hidden, Listed, Images, Grants, Accounts, Safety, Libraries, KindSync, Screens uint64
 	LayoutSettings                                                                                                           uint64 // Saved layout changes, separate from generated row content.
+	TitleText                                                                                                                uint64 // Names and descriptions in viewers' languages.
 	Availability, EpisodeOrder, PlaybackPins                                                                                 uint64
 }
 

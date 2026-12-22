@@ -55,7 +55,7 @@ func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v
 				dto["ItemId"] = dto["Id"]
 			}
 		}
-		titles := i.titleSearchHints(r, page.titles)
+		titles := i.titleSearchHints(r, v, page.titles)
 		items := append([]any{}, page.live...)
 		items = append(items, titles[:page.exact]...)
 		items = append(items, people...)

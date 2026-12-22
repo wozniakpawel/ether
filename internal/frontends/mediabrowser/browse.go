@@ -661,7 +661,7 @@ func (i *instance) browseRoutes() error {
 			i.prefetchParentArtwork(r, page)
 			r = i.primeTitleLibraries(r, v, page)
 			r = i.withListedVersionPage(r, v, page)
-			for index, title := range page {
+			for index, title := range i.viewerTitles(r, v, page) {
 				item := i.itemDTO(r, title, state[title.Key])
 				if p := paths[title.Key]; p != "" {
 					item["Path"] = p
@@ -791,7 +791,7 @@ func (i *instance) browseRoutes() error {
 			i.replyItems(w, r, dto)
 			return
 		}
-		dto := i.itemDTO(r, d.Title, d.UserData)
+		dto := i.itemDTO(r, i.viewerTitle(r, v, d.Title), d.UserData)
 		i.attachTitleLibrary(r, v, dto, d.Title)
 		if mbIsBookItem(d.Title) {
 			if !i.bookReadable(d) {
@@ -1418,6 +1418,7 @@ func (i *instance) renderTitlePage(r *http.Request, v *frontend.Viewer, titles [
 	}
 	perftrace.CataloguePhase(r.Context(), "artwork")
 	images := i.gridListImages(r, titles)
+	titles = i.viewerTitles(r, v, titles)
 	perftrace.CataloguePhase(r.Context(), "render")
 	for idx, title := range titles {
 		if idx == insertAt {
@@ -1586,12 +1587,12 @@ func (i *instance) search(w http.ResponseWriter, r *http.Request) {
 	i.writeSearchSequence(w, r, v, token, terms[0], q, true, false)
 }
 
-func (i *instance) titleSearchHints(r *http.Request, titles []frontend.Title) []any {
+func (i *instance) titleSearchHints(r *http.Request, viewer *frontend.Viewer, titles []frontend.Title) []any {
 	hints := make([]any, 0, len(titles))
 	// Hints carry the poster grant as PrimaryImageTag, as Jellyfin's do;
 	// without it clients draw every result as a blank card.
 	images := i.gridListImages(r, titles)
-	for _, t := range titles {
+	for _, t := range i.viewerTitles(r, viewer, titles) {
 		id := ids.RatingKeyGUID(t.Key)
 		kind := mbItemType(t)
 		hint := map[string]any{"Id": id, "ItemId": id, "Name": t.Title, "Type": kind, "ProductionYear": t.Year, "IsFolder": mbIsFolder(t)}
@@ -2158,7 +2159,7 @@ func (i *instance) ancestors(w http.ResponseWriter, r *http.Request) {
 	paths := i.virtualPaths(r, v, keys)
 	ratingFacts := i.pageRatingFacts(r, v, titles)
 	r = i.primeTitleLibraries(r, v, titles)
-	for _, t := range titles {
+	for _, t := range i.viewerTitles(r, v, titles) {
 		item := i.itemDTO(r, t, state[t.Key])
 		if p := paths[t.Key]; p != "" {
 			item["Path"] = p

@@ -534,7 +534,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 				return ""
 			}
 			return a.cfg.Read().Catalog.Language
-		}, CatalogRegion: func() string {
+		}, ViewerTitles: a.viewerTitles, CatalogRegion: func() string {
 			if a.cfg == nil {
 				return ""
 			}
@@ -1071,6 +1071,7 @@ func (a *App) browseFreshness() frontend.PageFreshness {
 	if a.catalog != nil {
 		f.Catalog = a.catalog.WriteGeneration()
 		f.PlaybackPins = a.catalog.PlaybackPinGeneration()
+		f.TitleText = a.catalog.TitleTextGeneration() + a.viewerLanguages.Generation()
 	}
 	if a.cfg != nil {
 		f.Config = a.cfg.Generation()

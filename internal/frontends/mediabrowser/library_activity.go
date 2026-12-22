@@ -414,7 +414,7 @@ func (i *instance) writeListedTitles(w http.ResponseWriter, r *http.Request, vie
 	}
 	perftrace.CataloguePhase(r.Context(), "activity_render_items")
 	items := make([]any, 0, len(titles))
-	for _, title := range titles {
+	for _, title := range i.viewerTitles(r, viewer, titles) {
 		item, completed := readMediaHomeRow(r, title.Title, func(r *http.Request) map[string]any {
 			item := i.itemDTO(r, title, states[title.Key])
 			if at, ok := added[title.Key]; ok {
