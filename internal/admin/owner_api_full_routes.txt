@@ -191,6 +191,8 @@ PUT /api/viewers/{id}/default-vela-skin
 GET /api/viewers/{id}/favorite-episode-alert
 GET /api/viewers/{id}/favorites-mirror
 POST /api/viewers/{id}/favorites-mirror
+GET /api/viewers/{id}/metadata-language
+PUT /api/viewers/{id}/metadata-language
 GET /api/viewers/{id}/not-interested
 POST /api/viewers/{id}/not-interested/restore
 GET /api/viewers/{id}/recommendation-languages

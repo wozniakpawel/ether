@@ -168,6 +168,7 @@ type Deps struct {
 	ViewerReports      ViewerReports
 	NotInterested      NotInterestedPortal
 	ViewerContacts     ViewerContacts
+	MetadataLanguage   MetadataLanguages
 	ViewerAlerts       ViewerAlertPreferences
 	ActiveViewer       func(context.Context, int64) (*core.User, error)
 	AppAddress         func(context.Context, frontend.Protocol, *http.Request, bool) (string, error)
@@ -682,6 +683,8 @@ func (h *Handler) routes() *route.Mux {
 	mux.HandleFunc("GET /api/me/owner-contact", h.handleOwnerContact)
 	mux.HandleFunc("GET /api/me/contact-info", h.handleMeContactInfo)
 	mux.HandleFunc("PUT /api/me/contact-info", h.handleMeContactInfo)
+	mux.HandleFunc("GET /api/me/metadata-language", h.portalMetadataLanguage)
+	mux.HandleFunc("PUT /api/me/metadata-language", h.portalMetadataLanguage)
 	mux.HandleFunc("GET /api/me/season", h.handleMeSeason)
 	mux.HandleFunc("GET /api/me/season/prefs", h.handleMeSeasonPrefs)
 	mux.HandleFunc("GET /api/me/watch-together", h.handleMeWatchTogether)
@@ -747,6 +750,8 @@ func (h *Handler) routes() *route.Mux {
 	api("PUT /api/viewers/{id}/default-vela-skin", h.handleViewerSkin)
 	api("GET /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
 	api("PUT /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
+	api("GET /api/viewers/{id}/metadata-language", h.ownerMetadataLanguage)
+	api("PUT /api/viewers/{id}/metadata-language", h.ownerMetadataLanguage)
 	api("GET /api/viewers/{id}/apps", h.ownerConnectApps)
 	api("POST /api/viewers/{id}/apps/{surface}", h.ownerConnectApps)
 	api("POST /api/frontends/dlna/guest", h.ownerCreateDLNAGuest)
