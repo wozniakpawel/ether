@@ -32,6 +32,9 @@ func (i *instance) mediaSegments(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if len(detail.Markers) == 0 {
+		detail.Markers = i.pageMarkers(r, key, detail)
+	}
 	filter := map[string]bool{}
 	for _, value := range route.Query(r.URL.Query(), "includeSegmentTypes") {
 		for _, t := range strings.Split(value, ",") {

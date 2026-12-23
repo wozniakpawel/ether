@@ -1,6 +1,9 @@
 package frontend
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // MarkerRange is a source-specific skip range. Final identifies a terminal
 // credits range; adapters decide how to encode that hint on their wire.
@@ -29,6 +32,14 @@ type RemoteMarkerWarmer interface {
 	CachedMarkerRanges
 	CanWarmMarkers(Title) bool
 	WarmMarkers(Title, MediaInfo) []<-chan struct{}
+}
+
+// PageMarkerRanges looks up skip ranges when a viewer opens a title's page,
+// before any release is known. WarmPageMarkers never waits for the lookup, and
+// PageMarkers only reads what it cached. Runtime may be zero in both.
+type PageMarkerRanges interface {
+	WarmPageMarkers(ctx context.Context, title Title, runtime time.Duration) <-chan struct{}
+	PageMarkers(ctx context.Context, key RatingKey, runtime time.Duration) []MarkerRange
 }
 
 // CachedMarkerPageReader loads locally cached skip markers for a page in one batch.
