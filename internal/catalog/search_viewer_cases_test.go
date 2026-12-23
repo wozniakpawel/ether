@@ -89,9 +89,8 @@ func TestViewerSearchFindsOriginalTitles(t *testing.T) {
 	}
 }
 
-// A person's name finds the titles they are credited on, after the titles
-// named with it. A first name does not: "troy" is the film, not whatever
-// Troy Miller directed.
+// A person's name, also a first name alone, finds the titles they are
+// credited on, after the titles named with it.
 func TestViewerSearchFindsPeopleBesideTitles(t *testing.T) {
 	person := func(id int64, name string) []core.Person { return []core.Person{{TMDB: id, Name: name}} }
 	spielberg, dean := person(488, "Steven Spielberg"), person(2749, "James Dean")
@@ -122,7 +121,7 @@ func TestViewerSearchFindsPeopleBesideTitles(t *testing.T) {
 		{"foster", []string{"Contact"}},
 		{"madonna", []string{"Madonna: Truth or Dare", "Evita"}},
 		{"audrey tautou", []string{"Amélie"}},
-		{"troy", []string{"Troy"}},
+		{"troy", []string{"Troy", "Run Ronnie Run"}},
 		{"troy miller", []string{"Run Ronnie Run"}},
 	} {
 		got := viewerStoredTitles(t, c, tc.query)
@@ -131,6 +130,89 @@ func TestViewerSearchFindsPeopleBesideTitles(t *testing.T) {
 		if !named || !slices.Equal(sorted, want) {
 			t.Errorf("search %q = %q, want %q", tc.query, got, tc.want)
 		}
+	}
+}
+
+// A first name lists the titles named with it, then those of the person, the
+// best known first, then spelling corrections. Without such a title the
+// person's films are the answer.
+func TestViewerSearchListsFirstNamesBelowTitles(t *testing.T) {
+	keanu := []core.Person{{TMDB: 6384, Name: "Keanu Reeves"}}
+	herbert := []core.Person{{TMDB: 5506, Name: "Herbert Ross"}}
+	films := []core.Title{
+		{Key: core.MovieKey(1), Title: "Speed", Cast: keanu, VoteCount: 6500, Popularity: 25},
+		{Key: core.MovieKey(2), Title: "The Matrix", Cast: keanu, VoteCount: 29000, Popularity: 50},
+		{Key: core.MovieKey(3), Title: "Point Break", Cast: keanu, VoteCount: 3500, Popularity: 15},
+		{Key: core.MovieKey(4), Title: "Kean", VoteCount: 20000, Popularity: 40},
+		{Key: core.MovieKey(5), Title: "Heat", VoteCount: 7800, Popularity: 30},
+		{Key: core.MovieKey(6), Title: "Her", VoteCount: 14000, Popularity: 30},
+		{Key: core.MovieKey(7), Title: "Footloose", Directors: herbert, VoteCount: 2000, Popularity: 15},
+	}
+	titled := append(slices.Clone(films),
+		core.Title{Key: core.MovieKey(8), Title: "Keanu", VoteCount: 900, Popularity: 8},
+		core.Title{Key: core.MovieKey(9), Title: "Finding Keanu", VoteCount: 2},
+		core.Title{Key: core.MovieKey(10), Title: "Best Friends", AlternativeTitles: []string{"Mr. Keanu"}, VoteCount: 10})
+	credits := []string{"The Matrix", "Speed", "Point Break"}
+	with, without := storeViewerTitles(t, titled), storeViewerTitles(t, films)
+	for _, tc := range []struct {
+		c     *Catalog
+		query string
+		want  []string
+	}{
+		{with, "keanu", append([]string{"Keanu", "Finding Keanu"}, credits...)},
+		{with, "Keanu", append([]string{"Keanu", "Finding Keanu"}, credits...)},
+		{with, "keanu reeves", credits},
+		{without, "keanu", credits},
+		// The start of a first name is not the name.
+		{with, "her", []string{"Her"}},
+	} {
+		got := viewerStoredTitles(t, tc.c, tc.query)
+		// Corrections, where the index returns them, come last.
+		if n := len(got); n > 0 && got[n-1] == "Kean" {
+			got = got[:n-1]
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("search %q = %q, want %q", tc.query, got, tc.want)
+		}
+	}
+	// Pages of two join into the same list.
+	all := viewerStoredPage(t, with, "keanu", 0, 50)
+	var joined []string
+	for at := 0; at < all.Total; at += 2 {
+		joined = append(joined, pageTitles(viewerStoredPage(t, with, "keanu", at, 2))...)
+	}
+	if !slices.Equal(joined, pageTitles(all)) {
+		t.Errorf("pages of two = %q, want %q", joined, pageTitles(all))
+	}
+}
+
+// A person's films come below an alternative title that holds the typed word
+// and above spelling corrections, however well known those are.
+func TestViewerSearchTiersPeopleBetweenAliasesAndCorrections(t *testing.T) {
+	keanu := []core.Person{{TMDB: 6384, Name: "Keanu Reeves"}}
+	c := storeViewerTitles(t, []core.Title{
+		{Key: core.MovieKey(1), Title: "Speed", Cast: keanu, VoteCount: 6500, Popularity: 25},
+		{Key: core.MovieKey(2), Title: "The Matrix", Cast: keanu, VoteCount: 29000, Popularity: 50},
+		{Key: core.MovieKey(3), Title: "Keany", VoteCount: 20000, Popularity: 40},
+		{Key: core.MovieKey(4), Title: "Best Friends", AlternativeTitles: []string{"Mr. Keanu"}, VoteCount: 10},
+	})
+	window := func() []core.Title {
+		var items []core.Title
+		for _, key := range []int64{3, 2, 1, 4} {
+			title, err := c.Get(t.Context(), core.MovieKey(key))
+			if err != nil {
+				t.Fatal(err)
+			}
+			items = append(items, *title)
+		}
+		return items
+	}
+	names := func(items []core.Title) []string { return pageTitles(core.CanonicalSearchPage{Items: items}) }
+	if got, want := names(c.keepViewerSearch(t.Context(), "keanu", window()[:3])), []string{"The Matrix", "Speed", "Keany"}; !slices.Equal(got, want) {
+		t.Errorf("without an alternative title = %q, want %q", got, want)
+	}
+	if got, want := names(c.keepViewerSearch(t.Context(), "keanu", window())), []string{"Best Friends", "The Matrix", "Speed", "Keany"}; !slices.Equal(got, want) {
+		t.Errorf("with an alternative title = %q, want %q", got, want)
 	}
 }
 

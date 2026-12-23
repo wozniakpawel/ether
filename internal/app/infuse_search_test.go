@@ -191,6 +191,7 @@ func TestInfuseSearchFindsOriginalTitlesPeopleAndPages(t *testing.T) {
 		{Key: core.MovieKey(578), Title: "Jaws", Directors: spielberg, Popularity: 30, VoteCount: 10000},
 		{Key: core.MovieKey(612), Title: "Munich", Directors: spielberg, Popularity: 12, VoteCount: 2500},
 		{Key: core.MovieKey(613), Title: "Spielberg", Popularity: 4, VoteCount: 200},
+		{Key: core.MovieKey(614), Title: "Steven", Popularity: 1, VoteCount: 3},
 	}
 	for i := range 200 {
 		title := core.Title{Key: core.MovieKey(int64(5000 + i)), Title: "Story " + strconv.Itoa(i) + " of Dune", VoteCount: i % 4 * 100, Popularity: float64(i % 3)}
@@ -229,6 +230,7 @@ func TestInfuseSearchFindsOriginalTitlesPeopleAndPages(t *testing.T) {
 		"cidade":           {"Cidade Baixa", "City of God"},
 		"spielberg":        {"Jaws", "Munich", "Spielberg"},
 		"steven spielberg": {"Jaws", "Munich"},
+		"steven":           {"Jaws", "Munich", "Steven"},
 	} {
 		got, _ := search(term, 0, 24)
 		slices.Sort(got)
