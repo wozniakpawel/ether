@@ -28,6 +28,7 @@ catalog.posterResolver.workers outside Keep does not fetch artwork.
 catalog.searchIndexState.building outside Local namesake SQL does not rebuild the search index.
 catalog.tailState.loaded outside Indexed year checks bypass long-tail search loading.
 catalog.tierMigrationState.wake outside Keep must not start catalogue background work.
+catalog.titleTextState.wake outside The background fill of titles in viewers' languages waits for this signal; requests only signal it without blocking.
 catalogue.refreshResult.done outside Marketplace index fetches and plugin update refreshes do not run in Keep search or release scoring.
 debrid.Engine.backgroundRange outside No media streaming, acquisition or add claims during matching.
 debrid.Engine.clearingDisk outside No media streaming, acquisition or add claims during matching.
