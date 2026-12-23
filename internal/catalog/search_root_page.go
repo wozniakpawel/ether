@@ -323,11 +323,10 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		}
 		var source storedLexemeRankSource
 		if window > 0 && !postgres && c.storedRankReady(ctx) {
-			admitted, err := c.readAdmittedPostingRanks(ctx, storedArms, postingPolicy, postingPolicyArgs, window)
-			if err != nil {
+			var err error
+			if source, err = c.admittedPostingRanks(ctx, storedArms, postingPolicy, postingPolicyArgs, window); err != nil {
 				return err
 			}
-			source = c.searchKeyRanks(admitted)
 		} else {
 			source = c.renderStoredPostingRanks(ctx, storedArms, postingPolicy, postingPolicyArgs, window, false)
 		}

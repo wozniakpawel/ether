@@ -114,10 +114,18 @@ func TestSearchPlannedOnceKeepsEveryViewersPage(t *testing.T) {
 	for _, title := range ranked[:len(ranked)*4/5] {
 		best = append(best, title.Key)
 	}
+	// The last of a long list, so a first read of it finds none of them.
+	var few []core.RatingKey
+	for _, title := range slices.Backward(ranked) {
+		if title.Type == core.TypeMovie && len(few) < 40 {
+			few = append(few, title.Key)
+		}
+	}
 	viewers := []struct {
 		name   string
 		user   *core.User
 		filter core.Filter
+		short  bool // too few admitted titles in a first read
 	}{
 		{name: "owner", user: &core.User{ID: 1, IsOwner: true}},
 		{name: "rating limit", user: &core.User{ID: 7, MaxContentRating: "PG-13"}, filter: core.Filter{MaxContentRating: "PG-13"}},
@@ -125,13 +133,14 @@ func TestSearchPlannedOnceKeepsEveryViewersPage(t *testing.T) {
 		{name: "both", user: &core.User{ID: 9, MaxContentRating: "PG"}, filter: core.Filter{MaxContentRating: "PG", ExcludeGenres: []string{"Horror"}, ExcludeKeywords: []string{"gore"}}},
 		{name: "hidden titles", user: &core.User{ID: 10}, filter: core.Filter{ExcludeKeys: hidden}},
 		{name: "allowed titles", user: &core.User{ID: 11}, filter: core.Filter{IncludeKeys: hidden}},
-		{name: "best titles hidden", user: &core.User{ID: 15}, filter: core.Filter{ExcludeKeys: best}},
+		{name: "best titles hidden", user: &core.User{ID: 15}, filter: core.Filter{ExcludeKeys: best}, short: true},
+		{name: "almost nothing allowed", user: &core.User{ID: 16}, filter: core.Filter{IncludeKeys: few}, short: true},
 		{name: "person", user: &core.User{ID: 12}, filter: core.Filter{Person: 7}},
 		{name: "own rules", user: &core.User{ID: 13}},
 		{name: "local folder", user: &core.User{ID: 14}, filter: core.Filter{CatalogueSources: []string{local}}},
 	}
 	for _, viewer := range viewers {
-		compared := 0
+		compared, short := 0, 0
 		for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode} {
 			t.Run(viewer.name+"/"+string(typ), func(t *testing.T) {
 				viewerCtx := core.WithCatalogViewer(ctx, viewer.user)
@@ -170,11 +179,19 @@ func TestSearchPlannedOnceKeepsEveryViewersPage(t *testing.T) {
 					for _, prefix := range []int{1, 24, 200, storedPostingCompleteRead + 40} {
 						source := c.renderStoredPostingRanks(viewerCtx, arms, visible, visibleArgs, prefix, false).groupTitles()
 						want := read("SELECT key,name_rank,score FROM ("+source.sql+") AS ranked ORDER BY key", source.args)
-						got, err := c.readAdmittedPostingRanks(viewerCtx, arms, visible, visibleArgs, prefix)
+						_, complete, err := c.readAdmittedPostingRanks(viewerCtx, arms, visible, visibleArgs, prefix)
 						if err != nil {
 							t.Fatal(err)
 						}
-						slices.SortFunc(got, func(a, b core.TitleSearchKey) int { return cmp.Compare(a.Key, b.Key) })
+						if !complete {
+							short++
+						}
+						page, err := c.admittedPostingRanks(viewerCtx, arms, visible, visibleArgs, prefix)
+						if err != nil {
+							t.Fatal(err)
+						}
+						page = page.groupTitles()
+						got := read("SELECT key,name_rank,score FROM ("+page.sql+") AS ranked ORDER BY key", page.args)
 						if !slices.Equal(got, want) {
 							t.Fatalf("%q for %d: candidates first gives %d titles %v, the ranked statement %d %v", text, prefix, len(got), got, len(want), want)
 						}
@@ -185,6 +202,9 @@ func TestSearchPlannedOnceKeepsEveryViewersPage(t *testing.T) {
 		if compared == 0 {
 			t.Errorf("the fixture gives %q nothing to compare", viewer.name)
 		}
-		t.Logf("%s: %d rows", viewer.name, compared)
+		if viewer.short && short == 0 && store.DialectOf(c.db) == store.SQLite {
+			t.Errorf("%q never ran short of admitted titles in a first read", viewer.name)
+		}
+		t.Logf("%s: %d rows, %d pages by the ranked statement", viewer.name, compared, short)
 	}
 }

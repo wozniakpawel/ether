@@ -3,7 +3,6 @@ package catalog
 import (
 	"context"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -12,9 +11,24 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// storedCandidateWindow is how many postings a first read takes from each
-// ordered list before it asks which of them the viewer may see.
+// storedCandidateWindow is how many postings a page reads from each ordered
+// list before it asks which of them the viewer may see.
 const storedCandidateWindow = 128
+
+// admittedPostingRanks is the rank source of a page over arms: the rows
+// readAdmittedPostingRanks finds, or renderRankedPostingRanks' own statement
+// when those may not fill the page. That statement walks on until it has
+// enough admitted titles, which suits a viewer who may see few of them.
+func (c *Catalog) admittedPostingRanks(ctx context.Context, arms []storedPostingArm, visible string, visibleArgs []any, prefix int) (storedLexemeRankSource, error) {
+	keys, complete, err := c.readAdmittedPostingRanks(ctx, arms, visible, visibleArgs, prefix)
+	if err != nil {
+		return storedLexemeRankSource{}, err
+	}
+	if !complete {
+		return c.renderRankedPostingRanks(arms, visible, visibleArgs, prefix, false, false), nil
+	}
+	return c.searchKeyRanks(keys), nil
+}
 
 // readAdmittedPostingRanks returns the rows renderRankedPostingRanks would
 // for a page: each arm's first prefix admitted titles, in (score DESC, key)
@@ -24,37 +38,30 @@ const storedCandidateWindow = 128
 // keys, so it is a fraction of the length and is prepared that much sooner.
 //
 // Titles the viewer may not see take up places among the candidates. A list
-// that was cut before it gave prefix admitted titles could hold more, so the
-// read is repeated with a wider cut until no list is left in doubt. The text
-// does not change with the cut.
-func (c *Catalog) readAdmittedPostingRanks(ctx context.Context, arms []storedPostingArm, visible string, visibleArgs []any, prefix int) ([]core.TitleSearchKey, error) {
+// that was cut before it gave prefix admitted titles could hold more. The
+// rows are then not complete, and complete is false.
+func (c *Catalog) readAdmittedPostingRanks(ctx context.Context, arms []storedPostingArm, visible string, visibleArgs []any, prefix int) (keys []core.TitleSearchKey, complete bool, err error) {
 	db := c.metadataReader(ctx)
-	for window := max(storedCandidateWindow, prefix); ; window *= 8 {
-		if window > math.MaxInt32 {
-			window = math.MaxInt32
-		}
-		hits, args := c.renderPostingCandidates(arms, prefix, window)
-		if hits == "" {
-			return nil, nil
-		}
-		query := `WITH hits AS MATERIALIZED (` + hits + `), admitted AS MATERIALIZED (
-				SELECT t.key FROM (SELECT DISTINCT key FROM hits) candidate CROSS JOIN catalog_titles t ON t.key=candidate.key WHERE ` + visible + `
-			), cut AS (
-				SELECT h.list FROM hits h LEFT JOIN admitted a ON a.key=h.key WHERE h.list>0
-				GROUP BY h.list HAVING COUNT(*)>=? AND COUNT(a.key)<?
-			), picked AS (
-				SELECT key,name_rank,score,ROW_NUMBER() OVER (PARTITION BY arm ORDER BY score DESC,key) AS pick
-				FROM (SELECT DISTINCT arm,key,name_rank,score FROM hits WHERE key IN (SELECT key FROM admitted))
-			)
-			SELECT 0 AS key,COUNT(*) AS name_rank,0.0 AS score FROM cut
-			UNION ALL SELECT * FROM (SELECT key,MAX(name_rank),MAX(score) FROM picked WHERE pick<=? GROUP BY key)`
-		args = append(args, visibleArgs...)
-		args = append(args, window, prefix, prefix)
-		out, cut, err := scanAdmittedPostingRanks(ctx, db, store.PlanOnce(db, query), args)
-		if err != nil || cut == 0 || window == math.MaxInt32 {
-			return out, err
-		}
+	window := max(storedCandidateWindow, prefix)
+	hits, args := c.renderPostingCandidates(arms, prefix, window)
+	if hits == "" {
+		return nil, true, nil
 	}
+	query := `WITH hits AS MATERIALIZED (` + hits + `), admitted AS MATERIALIZED (
+			SELECT t.key FROM (SELECT DISTINCT key FROM hits) candidate CROSS JOIN catalog_titles t ON t.key=candidate.key WHERE ` + visible + `
+		), cut AS (
+			SELECT h.list FROM hits h LEFT JOIN admitted a ON a.key=h.key WHERE h.list>0
+			GROUP BY h.list HAVING COUNT(*)>=? AND COUNT(a.key)<?
+		), picked AS (
+			SELECT key,name_rank,score,ROW_NUMBER() OVER (PARTITION BY arm ORDER BY score DESC,key) AS pick
+			FROM (SELECT DISTINCT arm,key,name_rank,score FROM hits WHERE key IN (SELECT key FROM admitted))
+		)
+		SELECT 0 AS key,COUNT(*) AS name_rank,0.0 AS score FROM cut
+		UNION ALL SELECT * FROM (SELECT key,MAX(name_rank),MAX(score) FROM picked WHERE pick<=? GROUP BY key)`
+	args = append(args, visibleArgs...)
+	args = append(args, window, prefix, prefix)
+	keys, cut, err := scanAdmittedPostingRanks(ctx, db, store.PlanOnce(db, query), args)
+	return keys, cut == 0, err
 }
 
 func scanAdmittedPostingRanks(ctx context.Context, db store.Querier, query string, args []any) ([]core.TitleSearchKey, int64, error) {
