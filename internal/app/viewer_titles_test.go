@@ -42,10 +42,15 @@ func TestViewerReadsAndSearchesTitlesInTheirLanguage(t *testing.T) {
 	// The catalogue builds both of the last two fields from one TMDB answer.
 	film := core.Title{Key: core.MovieKey(913), Type: core.TypeMovie, Title: "The Test Pilot", Summary: "A pilot tests planes.",
 		Popularity: 20, VoteCount: 900, Released: time.Date(2003, 3, 1, 0, 0, 0, 0, time.UTC),
-		AlternativeTitles: []string{"Oblatywacz"},
-		Texts:             []core.TitleText{{Language: "pl-PL", Title: "Oblatywacz", Summary: "Pilot sprawdza samoloty."}}}
-	if err = a.catalog.UpsertTitle(ctx, film, true); err != nil {
-		t.Fatal(err)
+		AlternativeTitles: []string{"Oblatywacz prototypu"},
+		Texts:             []core.TitleText{{Language: "pl-PL", Title: "Oblatywacz prototypu", Summary: "Pilot sprawdza samoloty."}}}
+	// Its own name begins with the first word of the film's Polish name.
+	other := core.Title{Key: core.MovieKey(914), Type: core.TypeMovie, Title: "Oblatywacze", Popularity: 1,
+		Released: time.Date(2004, 3, 1, 0, 0, 0, 0, time.UTC)}
+	for _, title := range []core.Title{film, other} {
+		if err = a.catalog.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err = a.catalog.PrepareSearch(ctx); err != nil {
 		t.Fatal(err)
@@ -85,17 +90,19 @@ func TestViewerReadsAndSearchesTitlesInTheirLanguage(t *testing.T) {
 			Items []struct{ Name, Overview, SortName string }
 		}
 		call("/Items?"+q.Encode(), `, Token="`+signed.AccessToken+`"`, "", &page)
-		if len(page.Items) != 1 {
-			t.Fatalf("%s searched %q and got %+v, want the one film", name, term, page.Items)
+		if len(page.Items) == 0 {
+			t.Fatalf("%s searched %q and got nothing", name, term)
 		}
 		return page.Items[0].Name, page.Items[0].Overview, page.Items[0].SortName
 	}
-	name, overview, sortName := search("english", "The Test Pilot")
-	if name != film.Title || overview != film.Summary {
-		t.Errorf("English viewer reads %q, %q", name, overview)
+	_, _, sortName := search("english", "The Test Pilot")
+	for _, term := range []string{"The Test Pilot", "Oblatywacz prototypu", "oblatywacz", "oblatywac"} {
+		if name, overview, _ := search("english", term); name != film.Title || overview != film.Summary {
+			t.Errorf("English viewer searched %q and reads %q, %q", term, name, overview)
+		}
 	}
-	for _, term := range []string{"Oblatywacz", "The Test Pilot"} {
-		if name, overview, sorted := search("polish", term); name != "Oblatywacz" || overview != "Pilot sprawdza samoloty." || sorted != sortName {
+	for _, term := range []string{"Oblatywacz prototypu", "oblatywacz", "The Test Pilot"} {
+		if name, overview, sorted := search("polish", term); name != "Oblatywacz prototypu" || overview != "Pilot sprawdza samoloty." || sorted != sortName {
 			t.Errorf("Polish viewer searched %q and reads %q, %q, sorted as %q instead of %q", term, name, overview, sorted, sortName)
 		}
 	}

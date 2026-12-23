@@ -144,16 +144,17 @@ func dropLeadingArticle(words []string) []string {
 // another language is not the title a viewer typed, and is only tierAlias. An
 // original title in another language counts as far as it has been typed
 // (originalTier). A collection name, and the name of an episode's show, count
-// as at most tierWords.
-func titleTier(q relevanceQuery, t *core.Title) relevanceTier {
-	tier := namesTier(q.words, t)
+// as at most tierWords. The translated names, those in the languages viewers
+// of this server read, count as the display title does: a viewer may read one.
+func titleTier(q relevanceQuery, t *core.Title, translated ...string) relevanceTier {
+	tier := namesTier(q.words, t, translated)
 	if q.year != 0 && t.Year == q.year {
-		tier = max(tier, namesTier(q.yearless, t))
+		tier = max(tier, namesTier(q.yearless, t, translated))
 	}
 	return tier
 }
 
-func namesTier(q []string, t *core.Title) relevanceTier {
+func namesTier(q []string, t *core.Title, translated []string) relevanceTier {
 	if len(q) == 0 {
 		return tierOther
 	}
@@ -178,6 +179,9 @@ func namesTier(q []string, t *core.Title) relevanceTier {
 	}
 	display(t.Title)
 	display(t.EnglishTitle)
+	for _, name := range translated {
+		display(name)
+	}
 	if t.Type == core.TypeEpisode {
 		// The search matches episodes through their show's name too
 		// (Plezy's "loudermilk" lists the series, then its episodes).
@@ -300,6 +304,7 @@ func (c *Catalog) viewerSearchCut(ctx context.Context, query string, items []cor
 		return nil, nil
 	}
 	c.loadSearchAlternatives(ctx, items)
+	translated := c.searchTranslatedNames(ctx, items)
 	tiers = make([]relevanceTier, len(items))
 	// best is the best answer among the films and shows, or among the
 	// episodes when no film or show answers ("ozymandias", or a client's
@@ -313,7 +318,7 @@ func (c *Catalog) viewerSearchCut(ctx context.Context, query string, items []cor
 			tiers[i] = tierExact
 			continue
 		}
-		tiers[i] = titleTier(q, t)
+		tiers[i] = titleTier(q, t, translated[t.Key]...)
 		switch {
 		case t.Type == core.TypeEpisode:
 			episodes = max(episodes, tiers[i])
@@ -487,6 +492,49 @@ func (c *Catalog) loadSearchAlternatives(ctx context.Context, items []core.Title
 			items[i].AlternativeTitles = append(items[i].AlternativeTitles, title)
 		}
 	}
+}
+
+// searchTranslatedNames reads the names the catalogue movies and shows among
+// items have in the languages viewers read (title_text), in one read, and
+// none when no viewer chose a language. Every viewer's search uses them, as
+// the index they were found through is shared.
+func (c *Catalog) searchTranslatedNames(ctx context.Context, items []core.Title) map[core.RatingKey][]string {
+	if c == nil || c.db == nil {
+		return nil
+	}
+	languages := c.viewerLanguages(ctx)
+	if len(languages) == 0 {
+		return nil
+	}
+	args := make([]any, 0, len(languages)+len(items))
+	for _, language := range languages {
+		args = append(args, language)
+	}
+	for i := range items {
+		t := &items[i]
+		if (t.Type == core.TypeMovie || t.Type == core.TypeShow) && hasTitleText(t.Key) {
+			args = append(args, int64(t.Key))
+		}
+	}
+	if len(args) == len(languages) {
+		return nil
+	}
+	rows, err := c.metadataReader(ctx).QueryContext(ctx, `SELECT key,title FROM title_text WHERE title<>'' AND language IN (`+
+		placeholders(len(languages))+`) AND key IN (`+placeholders(len(args)-len(languages))+`)`, args...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	names := map[core.RatingKey][]string{}
+	for rows.Next() {
+		var key core.RatingKey
+		var name string
+		if rows.Scan(&key, &name) != nil {
+			break
+		}
+		names[key] = append(names[key], name)
+	}
+	return names
 }
 
 // dropViewerSearch leaves out what viewerSearchCut marks and keeps the order
