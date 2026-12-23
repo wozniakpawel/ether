@@ -44,6 +44,11 @@ const (
 	// spelling correction (Se7en for "seven"). The cut keeps the
 	// corrections the index returns.
 	tierCorrection
+	// tierAlias: an alternative title, in any language, holds the typed
+	// words, the last one perhaps unfinished (Skazani na Shawshank for
+	// "skazani"). It answers better than a correction, and only while no
+	// title's own name holds the words.
+	tierAlias
 	// tierPrefix: the last typed word begins a word of the title
 	// ("heat" in Heathers), every other typed word is one of its words.
 	tierPrefix
@@ -136,10 +141,10 @@ func dropLeadingArticle(words []string) []string {
 // titleTier is how well t's names hold q. Its display and English titles
 // count in full. An alternative title counts when it is the query, or, for a
 // query of two words or more, when it begins with it: one common word of
-// another language is not the title a viewer typed. An original title in
-// another language counts as far as it has been typed (originalTier). A
-// collection name, and the name of an episode's show, count as at most
-// tierWords.
+// another language is not the title a viewer typed, and is only tierAlias. An
+// original title in another language counts as far as it has been typed
+// (originalTier). A collection name, and the name of an episode's show, count
+// as at most tierWords.
 func titleTier(q relevanceQuery, t *core.Title) relevanceTier {
 	tier := namesTier(q.words, t)
 	if q.year != 0 && t.Year == q.year {
@@ -162,11 +167,13 @@ func namesTier(q []string, t *core.Title) relevanceTier {
 		if name == "" || best == tierExact {
 			return
 		}
-		switch tier := nameTier(q, relevanceWords(name), false); {
+		switch tier := nameTier(q, relevanceWords(name), true); {
 		case tier == tierExact:
 			best = tierExact
 		case tier == tierLeading && len(q) > 1:
 			best = max(best, tierLeading)
+		case tier >= tierPrefix:
+			best = max(best, tierAlias)
 		}
 	}
 	display(t.Title)
