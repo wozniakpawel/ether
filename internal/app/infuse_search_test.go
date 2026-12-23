@@ -281,8 +281,8 @@ func TestInfuseSearchPagesWhileTheIndexIsBuilt(t *testing.T) {
 	if _, err := a.db.Exec(`UPDATE catalog_search_lexicon_progress SET pending=1 WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}
-	if a.catalog.StoredSearchReady(ctx) {
-		t.Fatal("the stored index still answers")
+	if ready, err := a.catalog.StoredSearchReady(ctx); err != nil || ready {
+		t.Fatalf("the stored index still answers: %t, %v", ready, err)
 	}
 	call, userID := infuseViewer(t, a)
 	seen := map[string]bool{}
