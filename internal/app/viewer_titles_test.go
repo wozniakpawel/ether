@@ -42,9 +42,14 @@ func TestViewerReadsAndSearchesTitlesInTheirLanguage(t *testing.T) {
 	// The Polish name is stored as text only, not as an alternative title.
 	film := core.Title{Key: core.MovieKey(913), Type: core.TypeMovie, Title: "The Test Pilot", Summary: "A pilot tests planes.",
 		Popularity: 20, VoteCount: 900, Released: time.Date(2003, 3, 1, 0, 0, 0, 0, time.UTC),
-		Texts: []core.TitleText{{Language: "pl-PL", Title: "Oblatywacz", Summary: "Pilot sprawdza samoloty."}}}
-	if err = a.catalog.UpsertTitle(ctx, film, true); err != nil {
-		t.Fatal(err)
+		Texts: []core.TitleText{{Language: "pl-PL", Title: "Oblatywacz prototypu", Summary: "Pilot sprawdza samoloty."}}}
+	// Its own name begins with the first word of the film's Polish name.
+	other := core.Title{Key: core.MovieKey(914), Type: core.TypeMovie, Title: "Oblatywacze", Popularity: 1,
+		Released: time.Date(2004, 3, 1, 0, 0, 0, 0, time.UTC)}
+	for _, title := range []core.Title{film, other} {
+		if err = a.catalog.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err = a.catalog.PrepareSearch(ctx); err != nil {
 		t.Fatal(err)
@@ -87,22 +92,21 @@ func TestViewerReadsAndSearchesTitlesInTheirLanguage(t *testing.T) {
 		if len(page.Items) == 0 {
 			return "", "", ""
 		}
-		if len(page.Items) != 1 {
-			t.Fatalf("%s searched %q and got %+v, want the one film", name, term, page.Items)
-		}
 		return page.Items[0].Name, page.Items[0].Overview, page.Items[0].SortName
 	}
 	// The viewer who reads English is not shown the film for its Polish
 	// name, which they never see.
-	if name, _, _ := search("english", "Oblatywacz"); name != "" {
-		t.Errorf("English viewer found %q by the Polish name", name)
+	for _, term := range []string{"Oblatywacz prototypu", "oblatywacz"} {
+		if name, _, _ := search("english", term); name == film.Title {
+			t.Errorf("English viewer found %q by the Polish name %q", name, term)
+		}
 	}
 	name, overview, sortName := search("english", "The Test Pilot")
 	if name != film.Title || overview != film.Summary {
 		t.Errorf("English viewer reads %q, %q", name, overview)
 	}
-	for _, term := range []string{"Oblatywacz", "The Test Pilot"} {
-		if name, overview, sorted := search("polish", term); name != "Oblatywacz" || overview != "Pilot sprawdza samoloty." || sorted != sortName {
+	for _, term := range []string{"Oblatywacz prototypu", "oblatywacz", "The Test Pilot"} {
+		if name, overview, sorted := search("polish", term); name != "Oblatywacz prototypu" || overview != "Pilot sprawdza samoloty." || sorted != sortName {
 			t.Errorf("Polish viewer searched %q and reads %q, %q, sorted as %q instead of %q", term, name, overview, sorted, sortName)
 		}
 	}
