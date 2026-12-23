@@ -111,3 +111,29 @@ func TestSearchKeepsKnownTitlesAboveProviderNamesakes(t *testing.T) {
 		t.Errorf("button: %q, want the known Button, then Benjamin Button, then the rest", got)
 	}
 }
+
+// The console's search ranks its window by name as well.
+func TestConsoleSearchKeepsKnownTitlesAboveOutsideNamesakes(t *testing.T) {
+	c := outsideSearchCatalog(t)
+	ctx := core.WithLocalResponse(core.WithExplicitSearch(t.Context()))
+	if err := c.PrepareSearch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for query, want := range map[string][]string{
+		"button": {"The Curious Case of Benjamin Button"},
+		"home":   {"Home", "Home Alone", "Home Alone 2: Lost in New York"},
+	} {
+		items, err := c.SearchAll(ctx, query, nil, 24)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The console handler ranks the window again.
+		if RankTitleNames(query, items) != ExactTitleName {
+			t.Errorf("%q: the long tail's exact titles must still name the query", query)
+		}
+		got := pageTitles(core.CanonicalSearchPage{Items: items})
+		if len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
+			t.Errorf("%q: %q, want %q first", query, got, want)
+		}
+	}
+}

@@ -519,7 +519,8 @@ func (h *Handler) handleCatalogSearch(w http.ResponseWriter, r *http.Request) {
 	}
 	if commandSearch {
 		items = distinctCommandTitles(items)
-		items = diversifyCommandTitles(q.Get("q"), items, limit)
+		known := knownCommandTitles(q.Get("q"), items)
+		items = keepKnownCommandTitles(diversifyCommandTitles(q.Get("q"), items, limit), known)
 	} else {
 		items = items[:min(limit, len(items))]
 	}
@@ -588,6 +589,49 @@ func diversifyCommandTitles(query string, items []core.Title, limit int) []core.
 		}
 	}
 	return items[:limit]
+}
+
+// commandKnownVotes is the vote count from which a title counts as well known.
+const commandKnownVotes = 1000
+
+// knownCommandTitles returns the well-known titles whose name holds the typed
+// words, the last perhaps unfinished, in their order.
+func knownCommandTitles(query string, items []core.Title) []core.Title {
+	typed := core.FoldSearchWords(query)
+	if len(typed) == 0 {
+		return nil
+	}
+	last := len(typed) - 1
+	var known []core.Title
+	for _, t := range items {
+		name := core.FoldSearchWords(t.Title)
+		if t.VoteCount >= commandKnownVotes &&
+			!slices.ContainsFunc(typed[:last], func(w string) bool { return !slices.Contains(name, w) }) &&
+			slices.ContainsFunc(name, func(w string) bool { return strings.HasPrefix(w, typed[last]) }) {
+			known = append(known, t)
+		}
+	}
+	return known
+}
+
+// keepKnownCommandTitles gives up to half the cards, from the last one up, to
+// well-known titles the page left out: many little-known films and episodes
+// are called "Home", and Home Alone is a likelier answer than the fifth.
+func keepKnownCommandTitles(page, known []core.Title) []core.Title {
+	known = slices.DeleteFunc(known, func(t core.Title) bool {
+		return slices.ContainsFunc(page, func(p core.Title) bool { return p.Key == t.Key })
+	})
+	var at []int
+	for i := len(page) - 1; i > 0 && len(at) < min(len(known), len(page)/2); i-- {
+		if page[i].VoteCount < commandKnownVotes {
+			at = append(at, i)
+		}
+	}
+	slices.Reverse(at)
+	for n, i := range at {
+		page[i] = known[n]
+	}
+	return page
 }
 
 func (h *Handler) handleCatalogFacets(w http.ResponseWriter, r *http.Request) {

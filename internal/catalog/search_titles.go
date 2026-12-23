@@ -1225,7 +1225,8 @@ func TitleNameMatcher(query string) func(core.Title) TitleNameRank {
 // RankTitleNames preserves the existing order within each group and returns
 // the strongest title evidence in the candidate window. Beside films and
 // shows, a season, an episode or a plugin's item leads no group
-// (childArmsBelowRoots, readSearchRootPage).
+// (childArmsBelowRoots, readSearchRootPage), and neither does a title from
+// outside the library: its score has placed it.
 func RankTitleNames(query string, items []core.Title) TitleNameRank {
 	if len(items) == 0 {
 		return UnmatchedTitleName
@@ -1241,7 +1242,7 @@ func RankTitleNames(query string, items []core.Title) TitleNameRank {
 	for i, item := range items {
 		ranks[i] = match(item)
 		best = max(best, ranks[i])
-		if roots && (item.Key.IsPluginKey() || item.Type == core.TypeSeason || item.Type == core.TypeEpisode) {
+		if item.SearchOutside || roots && (item.Key.IsPluginKey() || item.Type == core.TypeSeason || item.Type == core.TypeEpisode) {
 			ranks[i] = UnmatchedTitleName
 		}
 		if i > 0 && ranks[i] > ranks[i-1] {

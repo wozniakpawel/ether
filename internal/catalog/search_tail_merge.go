@@ -31,6 +31,7 @@ import (
 //   - below a known library title that holds the query mid-title (0.73 to
 //     0.76 plus its prior: 0.80 at about 5,000 votes): "nemo" is Finding
 //     Nemo, "endgame" Avengers: Endgame, not the tail's Nemo or Endgame;
+//     A known title with a longer name is lifted there (liftKnownTitles);
 //   - above an obscure library title that only holds the query's words,
 //     so a viewer who types a tail title exactly still finds it first.
 //
@@ -48,6 +49,27 @@ const searchOutsideMargin = 0.22
 // which a tail hit answers a search without waiting for TMDB: the exact
 // title, or the exact title give or take an article.
 const searchTailConfident = 0.96
+
+// searchOutsideExact is the most a long-tail title scores that is exactly
+// the query (see searchOutsideMargin).
+const searchOutsideExact = 0.79
+
+// liftKnownTitles ranks the library's well-known titles that hold the query's
+// words just above every long-tail title called exactly that. A long name
+// costs a title up to 0.1 (scoreWords), more than its votes make up: "button"
+// is The Curious Case of Benjamin Button before the tail's many films called
+// Button.
+func liftKnownTitles(lib []core.Title) {
+	const holdsWords = 0.62 // scoreWords' least for every word matched
+	for i := range lib {
+		t := &lib[i]
+		if (t.Type != core.TypeMovie && t.Type != core.TypeShow) || t.VoteCount < searchFranchiseMinVotes ||
+			t.SearchScore >= searchOutsideExact || tailRelevance(t, t.SearchScore) < holdsWords-1e-9 {
+			continue
+		}
+		t.SearchScore = searchOutsideExact + 0.001 + t.SearchScore*0.001
+	}
+}
 
 // outsideScore is the score of a title from outside the library whose
 // index score (relevance plus prior) is s.
@@ -84,7 +106,7 @@ func mergeTailHits(lib []core.Title, tail []core.Title, tailScore map[core.Ratin
 			continue
 		}
 		seen[t.Key] = true
-		t.SearchScore = outsideScore(tailScore[t.Key])
+		t.SearchScore, t.SearchOutside = outsideScore(tailScore[t.Key]), true
 		out = append(out, t)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
