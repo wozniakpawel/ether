@@ -296,8 +296,10 @@ func (c *Catalog) viewerSearchCut(ctx context.Context, query string, items []cor
 	tiers = make([]relevanceTier, len(items))
 	// best is the best answer among the films and shows, or among the
 	// episodes when no film or show answers ("ozymandias", or a client's
-	// episode row); titles is the best among films and shows alone.
-	titles, episodes := tierOther, tierOther
+	// episode row); titles is the best among films and shows alone. A
+	// little-known title from outside the library ("Butt") decides only
+	// when no library title answers: it must not leave out a known one.
+	titles, outside, episodes := tierOther, tierOther, tierOther
 	for i := range items {
 		t := &items[i]
 		if !relevanceJudged(t) {
@@ -305,13 +307,19 @@ func (c *Catalog) viewerSearchCut(ctx context.Context, query string, items []cor
 			continue
 		}
 		tiers[i] = titleTier(q, t)
-		if t.Type == core.TypeEpisode {
+		switch {
+		case t.Type == core.TypeEpisode:
 			episodes = max(episodes, tiers[i])
-		} else {
+		case outsideUnknown(t):
+			outside = max(outside, tiers[i])
+		default:
 			titles = max(titles, tiers[i])
 		}
 	}
 	best := titles
+	if best == tierOther {
+		best = outside
+	}
 	if best == tierOther {
 		best = episodes
 	}
@@ -333,6 +341,30 @@ func (c *Catalog) viewerSearchCut(ctx context.Context, query string, items []cor
 		}
 	}
 	return drop, tiers
+}
+
+// outsideUnknown reports a title the library does not hold and few people
+// know. The long tail has hundreds of films for each common word.
+func outsideUnknown(t *core.Title) bool {
+	return t.SearchOutside && t.VoteCount < searchFranchiseMinVotes
+}
+
+// relevanceLevel is a title's place in the order of a viewer's search: its
+// tier, except that an outsideUnknown title named with or beginning with the
+// typed words follows the library's well-known titles that hold them
+// ("button": The Curious Case of Benjamin Button before the long tail's films
+// called Button), and precedes the little-known ones.
+func relevanceLevel(t *core.Title, tier relevanceTier) int {
+	level := 2 * int(tier)
+	switch {
+	case tier > tierWords && outsideUnknown(t):
+		return 2 * int(tierWords)
+	case tier == tierWords && t.VoteCount >= searchFranchiseMinVotes:
+		return level + 1
+	case tier == tierWords:
+		return level - 1
+	}
+	return level
 }
 
 // viewerSearchCredits marks the items the cut would leave out that credit the
@@ -476,7 +508,7 @@ func (c *Catalog) keepViewerSearch(ctx context.Context, query string, items []co
 }
 
 // cutViewerSearch leaves out the items viewerSearchCut marks and orders the
-// judged ones that stay by tier, then by votes and popularity, so the
+// judged ones that stay by tier (relevanceLevel), then by votes and popularity, so the
 // well-known titles of a tier come first ("matrix": The Matrix before the
 // little-known films called Matrix); items it does not judge keep their
 // places. The first exact items (an ExactTitlePrefix of them), with any
@@ -498,7 +530,7 @@ func (c *Catalog) cutViewerSearch(ctx context.Context, query string, items []cor
 			continue
 		}
 		k := kept{items[i], tiers[i], relevanceJudged(&items[i])}
-		if i < exact || (exact > 0 && k.judged && k.tier == tierExact) {
+		if i < exact || (exact > 0 && k.judged && k.tier == tierExact && !outsideUnknown(&k.t)) {
 			// An exact name past the prefix (The Matrix, where the prefix
 			// held the films called Matrix) joins it.
 			head = append(head, k)
@@ -515,8 +547,8 @@ func (c *Catalog) cutViewerSearch(ctx context.Context, query string, items []cor
 			}
 		}
 		slices.SortStableFunc(judged, func(a, b kept) int {
-			if a.tier != b.tier {
-				return int(b.tier) - int(a.tier)
+			if x, y := relevanceLevel(&a.t, a.tier), relevanceLevel(&b.t, b.tier); x != y {
+				return y - x
 			}
 			if a.tier == tierOther {
 				// A person's credits keep the order of their billing.
