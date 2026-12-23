@@ -30,7 +30,8 @@ import (
 // name, those that do not are left out: the ones reached only through
 // people, other fields or a foreign title's first letters. Spelling
 // corrections the index kept stay, and so do the credits of the person the
-// query names in full or by surname (viewerSearchCredits). How well known a title is never leaves
+// query names in full, by surname or by first name, below the titles
+// (viewerSearchCredits). How well known a title is never leaves
 // it out: "matrix" lists every film called Matrix or The Matrix, however
 // few votes it has; within each tier the best-known titles come first. A
 // query no name holds keeps every result: the credits or corrections are
@@ -44,6 +45,9 @@ const (
 	// spelling correction (Se7en for "seven"). The cut keeps the
 	// corrections the index returns.
 	tierCorrection
+	// tierPerson: the title's names do not hold the typed words, but it
+	// credits the person they name (Speed for "keanu").
+	tierPerson
 	// tierAlias: an alternative title, in any language, holds the typed
 	// words, the last one perhaps unfinished (Skazani na Shawshank for
 	// "skazani"). It answers better than a correction, and only while no
@@ -349,7 +353,9 @@ func (c *Catalog) viewerSearchCut(ctx context.Context, query string, items []cor
 	}
 	if drop != nil {
 		for i, credited := range c.viewerSearchCredits(ctx, query, items, drop, floor) {
-			drop[i] = drop[i] && !credited
+			if credited {
+				drop[i], tiers[i] = false, max(tiers[i], tierPerson)
+			}
 		}
 	}
 	return drop, tiers
@@ -383,8 +389,9 @@ func relevanceLevel(t *core.Title, tier relevanceTier) int {
 // person the query names: "james dean" is East of Eden as well as the film
 // called James Dean, and "spielberg" is Jaws as well as the documentary. A
 // surname still being typed counts while no title holds every typed word, as
-// a title's own unfinished word does. A first name alone names nobody ("troy"
-// is not what Troy Miller directed).
+// a title's own unfinished word does. A first name counts once it is typed in
+// full: "keanu" is the film Keanu, then Keanu Reeves' films, and "her" is not
+// what Herbert Ross directed.
 func (c *Catalog) viewerSearchCredits(ctx context.Context, query string, items []core.Title, drop []bool, floor relevanceTier) []bool {
 	if c == nil || c.db == nil {
 		return nil
@@ -405,7 +412,8 @@ func (c *Catalog) viewerSearchCredits(ctx context.Context, query string, items [
 		if i == maxPeopleForTitles || i != 0 && !m.exactOrNear() {
 			break
 		}
-		if m.exactOrNear() || surnameTier(typed, namematch.Parse(m.Name).Split) >= floor {
+		name := namematch.Parse(m.Name).Split
+		if m.exactOrNear() || surnameTier(typed, name) >= floor || firstNamed(typed, name) {
 			people = append(people, m.TMDB)
 		}
 	}
@@ -434,6 +442,12 @@ func (c *Catalog) viewerSearchCredits(ctx context.Context, query string, items [
 		credited[at[core.RatingKey(key)]] = true
 	}
 	return credited
+}
+
+// firstNamed reports that a person's name begins with the typed words, each
+// typed in full.
+func firstNamed(typed, name []string) bool {
+	return len(typed) > 0 && len(name) >= len(typed) && slices.Equal(name[:len(typed)], typed)
 }
 
 // surnameTier is tierWords when a person's name ends with the typed words,
@@ -605,8 +619,9 @@ func (c *Catalog) cutViewerSearch(ctx context.Context, query string, items []cor
 			if x, y := relevanceLevel(&a.t, a.tier), relevanceLevel(&b.t, b.tier); x != y {
 				return y - x
 			}
-			if a.tier == tierOther {
-				// A person's credits keep the order of their billing.
+			if a.tier == tierPerson {
+				// A person's credits keep the index's order, which weighs
+				// their billing with the title's popularity and votes.
 				return 0
 			}
 			if a.t.VoteCount != b.t.VoteCount {
