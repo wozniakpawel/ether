@@ -1145,6 +1145,7 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			if trackInput {
 				if k > 0 {
 					input.lastWrite.Store(time.Now().UnixNano())
+					input.written.Add(int64(k))
 				}
 				input.pendingWrites.Add(-1)
 			}

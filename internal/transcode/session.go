@@ -483,6 +483,7 @@ type run struct {
 	hardwareInit        hardwareInitCheck
 	hardwareFailure     string
 	inputWait           interface{ EncoderInputWaitingForData() bool }
+	copyInput           copyInput
 	textBurn            bool
 	burnInput           consumedInput
 	decodeFallback      string // guarded by Session.mu

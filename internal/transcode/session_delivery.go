@@ -588,6 +588,7 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 				if pw.committed && waited >= padLimit {
 					stopTimer(dwell)
 					s.log.Warn("segment still not ready after padding; aborting the request", "segment", n, "waited", waited)
+					s.reportSilentCopy()
 					return // finish aborts the committed response
 				}
 				if pw.committed || waited >= segmentPadAfter {

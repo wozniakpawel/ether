@@ -338,11 +338,14 @@ func TestScopedSubtitleInputDoesNotCountAsEncoderProgress(t *testing.T) {
 	if got := fetch(subtitleInput, g); got != http.StatusPartialContent {
 		t.Fatalf("subtitle read status=%d", got)
 	}
-	if scope.EncoderInputWroteSince(since) || scope.EncoderInputFlowingSince(since) {
+	if scope.EncoderInputWroteSince(since) || scope.EncoderInputFlowingSince(since) || scope.EncoderInputWritten() != 0 {
 		t.Fatal("background subtitle read counted as encoder progress")
 	}
 	if got := fetch(input, g); got != http.StatusPartialContent || !scope.EncoderInputWroteSince(since) {
 		t.Fatalf("primary input status=%d, completed write=%v", got, scope.EncoderInputWroteSince(since))
+	}
+	if got := scope.EncoderInputWritten(); got != 1 {
+		t.Fatalf("one-byte read counted %d bytes", got)
 	}
 	other := h.prepare(owner, movie2, "other-input")
 	if got := fetch(subtitleInput, h.m.lookup(other.ID).current()); got != http.StatusForbidden {

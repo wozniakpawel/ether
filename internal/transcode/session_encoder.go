@@ -1635,6 +1635,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	if len(spec.InputScopeHeaders) != 0 {
 		r.inputWait, _ = inputLease.(interface{ EncoderInputWaitingForData() bool })
 	}
+	r.copyInput = trackCopyInput(inputLease)
 	r.hardwareInit = hardwareInitCheckFor(args)
 	r.hardwareInit.device = r.hardwareInit.device || spec.usesHardwarePipeline() && !r.rtx
 	if hasHardwareDecode(args) {
