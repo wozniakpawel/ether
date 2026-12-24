@@ -126,7 +126,7 @@ func (s *Server) decorateDetail(ctx context.Context, pr *Request, t *frontend.Ti
 	// Copy: the title may be the shared, cached catalogue record and must
 	// never carry one viewer's header into another viewer's response.
 	cp := *t
-	head := mr.MicroReason(ctx, pr.User, &cp, s.now())
+	head := mr.MicroReason(frontend.WithReaderLanguage(ctx, pr.Language), pr.User, &cp, s.now())
 	if head.Empty() {
 		return
 	}

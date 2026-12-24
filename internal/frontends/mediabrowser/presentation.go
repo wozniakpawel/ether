@@ -71,7 +71,7 @@ func (i *instance) applyOpenedDetail(r *http.Request, viewer *frontend.Viewer, i
 	if !ok || r == nil || viewer == nil {
 		return
 	}
-	facts := source.DetailFacts(r.Context(), viewer, title)
+	facts := source.DetailFacts(frontend.WithReaderLanguage(r.Context(), device(r).Language), viewer, title)
 	applyDetailHeader(item, facts.Header)
 	applyRatingFacts(item, facts)
 }

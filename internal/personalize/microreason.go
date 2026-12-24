@@ -2,7 +2,6 @@ package personalize
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"time"
 
@@ -19,7 +18,8 @@ import (
 // model is still thin get no percentage rather than a fake one, and the
 // scale tops out at 98 so not everything is "99% Match". The finish time
 // is now + remaining runtime (resume-aware; a show's runtime is its
-// episode runtime) in the server's local time zone.
+// episode runtime), shown only for a viewer whose time zone is set. The
+// language and clock are the viewer's: see microreason_locale.go.
 
 // matchConfidence is the taste confidence below which no percentage is
 // shown: the model does not know the viewer well enough yet.
@@ -36,13 +36,15 @@ func (e *Engine) MicroReason(ctx context.Context, user *core.User, t *core.Title
 	if now.IsZero() {
 		now = e.now()
 	}
-	now = now.In(e.loc)
+	reader := core.ReaderLanguage(ctx)
+	locale := e.headerLocale(reader)
+	var reason tasteReason
 	var ts *Taste
 	if m := e.readyViewerModel(ctx, user); m != nil {
 		ts = e.detailedTaste(ctx, m)
 	}
 	if ts != nil && ts.Confidence >= matchConfidence {
-		fit, why := ts.Fit(t)
+		fit, why := ts.fit(t)
 		if fit > 0 && !genreVetoed(ts, t) {
 			mr.MatchPercent = matchPercent(fit)
 			mr.HasMatch = true
@@ -50,22 +52,27 @@ func (e *Engine) MicroReason(ctx context.Context, user *core.User, t *core.Title
 		// A named person or franchise is a stronger hook than Fit's
 		// largest weighted part (often the genre), so prefer those when
 		// the affinity is really there.
-		mr.Reason = personReason(ts, t)
-		if mr.Reason == "" && t.CollectionID != 0 && ts.Franchise[t.CollectionID] > 0.2 && t.CollectionName != "" {
-			mr.Reason = "Part of " + t.CollectionName
+		reason = personReason(ts, t)
+		if reason.text == "" && t.CollectionID != 0 && ts.Franchise[t.CollectionID] > 0.2 && t.CollectionName != "" {
+			reason = tasteReason{textPartOf, t.CollectionName}
 		}
-		if mr.Reason == "" {
-			mr.Reason = why
+		if reason.text == "" && headerSentence(locale, why.text, why.value) != "" {
+			reason = why
 		}
-		if mr.Reason == "" {
-			mr.Reason = becauseYouWatched(ts, t)
+		if reason.text == "" {
+			reason = becauseYouWatched(ts, t)
 		}
+		mr.Reason = reason.String()
 	}
 	if rem := e.remainingRuntime(ctx, user, t); rem > 0 {
 		mr.EndsAt = now.Add(rem)
 		mr.HasEnd = true
 	}
-	mr.Header = formatMicroHeader(mr, e.clock24())
+	var zone *time.Location
+	if e.opts.ViewerZone != nil {
+		zone = e.opts.ViewerZone(user)
+	}
+	mr.Header = formatMicroHeader(mr, reason, locale, zone, e.headerClock24(reader))
 	return mr
 }
 
@@ -81,25 +88,25 @@ func matchPercent(fit float64) int {
 }
 
 // personReason names the strongest person on the title the viewer has a
-// real affinity for ("Directed by …", "With …"), or "" below threshold.
-func personReason(ts *Taste, t *core.Title) string {
-	best, reason := 0.45, ""
-	see := func(p core.Person, verb string) {
+// real affinity for ("Directed by …", "With …"), or nothing below threshold.
+func personReason(ts *Taste, t *core.Title) tasteReason {
+	best, reason := 0.45, tasteReason{}
+	see := func(p core.Person, text string) {
 		if w := ts.Person[p.TMDB]; p.TMDB != 0 && w > best {
-			best, reason = w, verb+" "+p.Name
+			best, reason = w, tasteReason{text, p.Name}
 		}
 	}
 	for _, p := range t.Directors {
-		see(p, "Directed by")
+		see(p, textDirectedBy)
 	}
 	for i, p := range t.Writers {
 		if i < 3 {
-			see(p, "Written by")
+			see(p, textWrittenBy)
 		}
 	}
 	for i, p := range t.Cast {
 		if i < 5 {
-			see(p, "With")
+			see(p, textWith)
 		}
 	}
 	for i, p := range t.Crew {
@@ -108,11 +115,11 @@ func personReason(ts *Taste, t *core.Title) string {
 		}
 		switch strings.ToLower(p.Role) {
 		case "creator", "showrunner":
-			see(p, "Created by")
+			see(p, textCreatedBy)
 		case "cinematographer", "director of photography":
-			see(p, "Shot by")
+			see(p, textShotBy)
 		case "composer", "original music composer":
-			see(p, "Scored by")
+			see(p, textScoredBy)
 		}
 	}
 	return reason
@@ -120,7 +127,7 @@ func personReason(ts *Taste, t *core.Title) string {
 
 // becauseYouWatched finds the finished favourite most similar to t, for
 // titles whose own features carry no strong taste reason.
-func becauseYouWatched(ts *Taste, t *core.Title) string {
+func becauseYouWatched(ts *Taste, t *core.Title) tasteReason {
 	best, name := 0.35, ""
 	for i := range ts.Evidence {
 		ev := &ts.Evidence[i]
@@ -132,9 +139,9 @@ func becauseYouWatched(ts *Taste, t *core.Title) string {
 		}
 	}
 	if name == "" {
-		return ""
+		return tasteReason{}
 	}
-	return "Because you watched " + name
+	return tasteReason{textWatched, name}
 }
 
 // remainingRuntime is how much is left to watch: the title's runtime
@@ -206,22 +213,6 @@ func (e *Engine) nextEpisodeRuntime(ctx context.Context, user *core.User, show *
 		return runtime
 	}
 	return 0
-}
-
-// formatMicroHeader joins the parts that exist, e.g.
-// "96% Match · Directed by Denis Villeneuve · Ends at 10:45 PM".
-func formatMicroHeader(mr core.MicroReason, h24 bool) string {
-	var parts []string
-	if mr.HasMatch {
-		parts = append(parts, fmt.Sprintf("%d%% Match", mr.MatchPercent))
-	}
-	if mr.Reason != "" {
-		parts = append(parts, mr.Reason)
-	}
-	if mr.HasEnd {
-		parts = append(parts, "Ends at "+formatClock(mr.EndsAt, h24))
-	}
-	return strings.Join(parts, " · ")
 }
 
 func (e *Engine) clock24() bool {

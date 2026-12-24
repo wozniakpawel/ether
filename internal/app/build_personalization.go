@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/notinterested"
 	"github.com/braedonsaunders/ether/internal/personalize"
 	"github.com/braedonsaunders/ether/internal/recommend"
+	"github.com/braedonsaunders/ether/internal/safety"
 	"github.com/braedonsaunders/ether/internal/simkl"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -382,6 +383,13 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 				return c.Personalize.ClockFormat
 			}
 			return c.Catalog.Language
+		},
+		Language: func() string { return a.cfg.Read().Catalog.Language },
+		ViewerZone: func(viewer *core.User) *time.Location {
+			if a.safety == nil {
+				return nil
+			}
+			return safety.PolicyZone(a.safety.ForUser(viewer))
 		},
 	}
 	if a.opts.fixtureNow != nil {

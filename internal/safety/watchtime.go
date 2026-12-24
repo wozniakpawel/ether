@@ -120,6 +120,15 @@ func (p Policy) warnings() []LimitWarning {
 // PolicyLocation is the zone p's clock limits use: the bedtime zone, then
 // the policy time zone, then the server's own zone.
 func PolicyLocation(p Policy) *time.Location {
+	if loc := PolicyZone(p); loc != nil {
+		return loc
+	}
+	return time.Local
+}
+
+// PolicyZone is the zone set for the viewer, the bedtime's before the
+// policy's, or nil when neither is set.
+func PolicyZone(p Policy) *time.Location {
 	zone := p.Timezone
 	if p.Bedtime != nil && p.Bedtime.Timezone != "" {
 		zone = p.Bedtime.Timezone
@@ -129,7 +138,7 @@ func PolicyLocation(p Policy) *time.Location {
 			return loc
 		}
 	}
-	return time.Local
+	return nil
 }
 
 func watchDay(at time.Time, loc *time.Location) string { return at.In(loc).Format("2006-01-02") }

@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 )
@@ -80,5 +81,30 @@ func TestListedRatingsReplaceCatalogueScore(t *testing.T) {
 	}
 	if _, ok := item["CriticRating"]; ok {
 		t.Fatal("critic invented")
+	}
+}
+
+type languageExperience struct {
+	frontendtest.Experience
+	asked *string
+}
+
+func (f languageExperience) DetailFacts(ctx context.Context, _ *frontend.Viewer, _ frontend.Title) frontend.DetailFacts {
+	*f.asked = core.ReaderLanguage(ctx)
+	return frontend.DetailFacts{}
+}
+
+func (languageExperience) PageRatings(context.Context, *frontend.Viewer, []frontend.Title) map[frontend.RatingKey]frontend.DetailFacts {
+	return nil
+}
+
+func TestOpenedDetailAsksForTheAppsLanguage(t *testing.T) {
+	var asked string
+	i := &instance{host: frontend.Host{Experience: languageExperience{asked: &asked}}}
+	req := httptest.NewRequest("GET", "/Items/1", nil)
+	req.Header.Set("Accept-Language", "pl-PL,pl;q=0.9")
+	i.applyOpenedDetail(req, &frontend.Viewer{ID: 1}, map[string]any{}, frontend.Title{Key: 1})
+	if asked != "pl-PL,pl;q=0.9" {
+		t.Fatalf("header asked for in %q", asked)
 	}
 }

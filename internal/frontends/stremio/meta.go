@@ -149,7 +149,7 @@ func stremioDescription(r *http.Request, exp frontend.Experience, viewer *fronte
 	if !ok || r == nil || viewer == nil {
 		return description
 	}
-	facts := source.DetailFacts(r.Context(), viewer, title)
+	facts := source.DetailFacts(frontend.WithReaderLanguage(r.Context(), r.Header.Get("Accept-Language")), viewer, title)
 	if facts.Header != "" {
 		if strings.TrimSpace(description) == "" {
 			description = facts.Header

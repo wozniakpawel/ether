@@ -638,7 +638,7 @@ func (ts *Taste) TopGenres(n int) []string {
 // fitPart is one explained component of a fit score.
 type fitPart struct {
 	value  float64
-	reason string
+	reason tasteReason
 }
 
 // Fit scores how well a title matches the taste, roughly -1..1, and
@@ -650,8 +650,13 @@ type fitPart struct {
 // A genre weighted -0.6 or below (usually an owner override) vetoes the
 // title: its fit is capped at 0 and pushed down by 0.4×that weight.
 func (ts *Taste) Fit(t *core.Title) (float64, string) {
+	fit, why := ts.fit(t)
+	return fit, why.String()
+}
+
+func (ts *Taste) fit(t *core.Title) (float64, tasteReason) {
 	if ts == nil {
-		return 0, ""
+		return 0, tasteReason{}
 	}
 	var parts []fitPart
 	veto := 0.0 // the most disliked genre, when strongly disliked
@@ -685,35 +690,35 @@ func (ts *Taste) Fit(t *core.Title) (float64, string) {
 			}
 		}
 		v := clamp(sum/math.Sqrt(float64(len(t.Keywords))), -1, 1)
-		r := ""
+		var r tasteReason
 		if best >= 0.3 {
-			r = "About " + bestK
+			r = tasteReason{textKeyword, bestK}
 		}
 		parts = append(parts, fitPart{0.15 * v, r})
 	}
 	{
 		var contribs []fitPart
-		add := func(p core.Person, mult float64, verb string) {
+		add := func(p core.Person, mult float64, text string) {
 			if p.TMDB == 0 {
 				return
 			}
 			if w, ok := ts.Person[p.TMDB]; ok {
-				contribs = append(contribs, fitPart{w * mult, verb + " " + p.Name})
+				contribs = append(contribs, fitPart{w * mult, tasteReason{text, p.Name}})
 			}
 		}
 		for _, d := range t.Directors {
-			add(d, 1, "Directed by")
+			add(d, 1, textDirectedBy)
 		}
 		// A ranking window (core.WithRankingCandidates) reads these
 		// credits and no others.
 		for i, wr := range t.Writers {
 			if i < core.RankWriters {
-				add(wr, 0.7, "Written by")
+				add(wr, 0.7, textWrittenBy)
 			}
 		}
 		for i, c := range t.Cast {
 			if i < core.RankCast {
-				add(c, 0.9-0.1*float64(i), "With")
+				add(c, 0.9-0.1*float64(i), textWith)
 			}
 		}
 		for i, cr := range t.Crew {
@@ -722,11 +727,11 @@ func (ts *Taste) Fit(t *core.Title) (float64, string) {
 			}
 			switch strings.ToLower(cr.Role) {
 			case "creator", "showrunner":
-				add(cr, 0.95, "Created by")
+				add(cr, 0.95, textCreatedBy)
 			case "cinematographer", "director of photography":
-				add(cr, 0.75, "Shot by")
+				add(cr, 0.75, textShotBy)
 			case "composer", "original music composer":
-				add(cr, 0.70, "Scored by")
+				add(cr, 0.70, textScoredBy)
 			}
 		}
 		if len(contribs) > 0 {
@@ -741,7 +746,7 @@ func (ts *Taste) Fit(t *core.Title) (float64, string) {
 					v += 0.5 * c.value
 				}
 			}
-			r := ""
+			var r tasteReason
 			if contribs[0].value >= 0.25 {
 				r = contribs[0].reason
 			}
@@ -751,41 +756,41 @@ func (ts *Taste) Fit(t *core.Title) (float64, string) {
 	if t.Year > 0 {
 		d := t.Year / 10 * 10
 		w := ts.Decade[d]
-		r := ""
+		var r tasteReason
 		if w >= 0.6 {
-			r = fmt.Sprintf("From the %ds you favour", d)
+			r = tasteReason{textDecade, strconv.Itoa(d)}
 		}
 		parts = append(parts, fitPart{0.08 * w, r})
 	}
 	if t.Language != "" {
-		parts = append(parts, fitPart{ts.languageFit(t.Language), ""})
+		parts = append(parts, fitPart{value: ts.languageFit(t.Language)})
 		if ts.preferredLanguages[preferredLanguageKey(t.Language)] {
-			parts = append(parts, fitPart{0.16, ""})
+			parts = append(parts, fitPart{value: 0.16})
 		}
 	}
 	if t.CollectionID != 0 {
 		w := ts.Franchise[t.CollectionID]
-		r := ""
+		var r tasteReason
 		if w > 0.2 && t.CollectionName != "" {
-			r = "Part of " + t.CollectionName
+			r = tasteReason{textPartOf, t.CollectionName}
 		}
 		parts = append(parts, fitPart{0.05 * w, r})
 	}
-	fit, best, why := 0.0, 0.0, ""
+	fit, best, why := 0.0, 0.0, tasteReason{}
 	for _, p := range parts {
 		fit += p.value
-		if p.reason != "" && p.value > best {
+		if p.reason.text != "" && p.value > best {
 			best, why = p.value, p.reason
 		}
 	}
 	if best < 0.04 {
-		why = ""
+		why = tasteReason{}
 	}
 	if veto != 0 {
 		// A strongly disliked genre ("not into horror") vetoes the title
 		// whatever else matches.
 		fit = math.Min(fit, 0) + 0.4*veto
-		why = ""
+		why = tasteReason{}
 	}
 	return fit, why
 }
@@ -814,11 +819,11 @@ func (ts *Taste) languageFit(lang string) float64 {
 	return 0
 }
 
-func genreReason(g string, w float64) string {
+func genreReason(g string, w float64) tasteReason {
 	if g == "" || w < 0.3 {
-		return ""
+		return tasteReason{}
 	}
-	return "Matches your taste for " + g
+	return tasteReason{textGenre, g}
 }
 
 // Profile is the owner-facing view of the model. imageURL turns a TMDB

@@ -36,6 +36,7 @@ func TestMicroReasonHeader(t *testing.T) {
 	build := func(t *testing.T, clock string) (*harness, core.User) {
 		h := newHarness(t, func(o *Options) {
 			o.Now = func() time.Time { return now }
+			o.ViewerZone = func(*core.User) *time.Location { return time.UTC }
 			if clock != "" {
 				o.ClockFormat = func() string { return clock }
 			}

@@ -12,7 +12,7 @@ func (i *instance) applyDetailFacts(r *http.Request, viewer *frontend.Viewer, ti
 	if !ok || r == nil || viewer == nil {
 		return
 	}
-	facts := source.DetailFacts(r.Context(), viewer, title)
+	facts := source.DetailFacts(frontend.WithReaderLanguage(r.Context(), device(r).Language), viewer, title)
 	tagline, _ := out["tagline"].(string)
 	overview, _ := out["overview"].(string)
 	tagline, overview = frontend.ApplyDetailHeader(tagline, overview, facts.Header)

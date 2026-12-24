@@ -17,10 +17,11 @@ import (
 // optional Netflix-style capabilities, per viewer.
 type hookRecommender struct {
 	fakeRecommender
-	mu      sync.Mutex
-	picks   map[int64][]core.PostPlayPick // by user id
-	headers map[int64]string              // micro-reason header by user id
-	opens   []core.RatingKey
+	mu       sync.Mutex
+	picks    map[int64][]core.PostPlayPick // by user id
+	headers  map[int64]string              // micro-reason header by user id
+	opens    []core.RatingKey
+	language string // of the last header asked for
 }
 
 func (r *hookRecommender) PostPlay(_ context.Context, u *core.User, _ core.RatingKey, _ core.HubContext, _ int) ([]core.PostPlayPick, error) {
@@ -29,9 +30,10 @@ func (r *hookRecommender) PostPlay(_ context.Context, u *core.User, _ core.Ratin
 	return r.picks[u.ID], nil
 }
 
-func (r *hookRecommender) MicroReason(_ context.Context, u *core.User, _ *core.Title, _ time.Time) core.MicroReason {
+func (r *hookRecommender) MicroReason(ctx context.Context, u *core.User, _ *core.Title, _ time.Time) core.MicroReason {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.language = core.ReaderLanguage(ctx)
 	return core.MicroReason{Header: r.headers[u.ID]}
 }
 
@@ -165,6 +167,14 @@ func TestPostplayOptOut(t *testing.T) {
 	}
 	if len(mc.MediaContainer.Hub) != 1 || mc.MediaContainer.Hub[0].HubIdentifier != "movie.similar" {
 		t.Errorf("hubs = %+v, want related only", mc.MediaContainer.Hub)
+	}
+}
+
+func TestDetailMicroReasonAsksForTheAppsLanguage(t *testing.T) {
+	f, rec := hookFixture(t, true)
+	f.get(t, "/library/metadata/"+fightClub.Key.String(), append([]string{"X-Plex-Language", "pl"}, jsonHdr...)...)
+	if rec.language != "pl" {
+		t.Errorf("header written for language %q, want the app's", rec.language)
 	}
 }
 
