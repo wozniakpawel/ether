@@ -792,7 +792,9 @@ func sortColumn(alias string, so core.SortOrder) string {
 	case core.SortYear:
 		return alias + ".year"
 	case core.SortRating:
-		return alias + ".rating"
+		// The vote-weighted rating (rating_weighted.go); the displayed
+		// rating stays the plain average.
+		return weightedRatingSQL(alias)
 	case core.SortDuration:
 		return alias + ".runtime_sec"
 	case core.SortUpdated:
@@ -807,6 +809,11 @@ func sortColumn(alias string, so core.SortOrder) string {
 // browseSortColumn uses the same release/air-date projection for Added in
 // every sort position. Per-type walks can use the stored column directly.
 func browseSortColumn(alias string, typ core.MediaType, sort core.SortOrder) string {
+	// A season's or an episode's weighted rating is its rating; their
+	// walks keep the plain column and its indexes.
+	if sort == core.SortRating && (typ == core.TypeEpisode || typ == core.TypeSeason) {
+		return alias + ".rating"
+	}
 	if sort == core.SortAdded {
 		switch typ {
 		case core.TypeShow:

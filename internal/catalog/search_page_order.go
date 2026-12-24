@@ -157,7 +157,7 @@ func (r *rootSearchRank) liveSortValues(order core.SearchPageOrder, now time.Tim
 	case core.SortYear:
 		r.sortNumber = float64(t.Year)
 	case core.SortRating:
-		r.sortNumber = t.Rating
+		r.sortNumber = core.WeightedRating(t.Type, t.Rating, t.VoteCount)
 	case core.SortContentRating:
 		r.sortNumber = float64(titleRatingRank(t.ContentRating, t.EnforcementRating))
 	case core.SortLastViewed:

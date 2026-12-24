@@ -165,6 +165,8 @@
 {"name":"catalog_titles_rating_order_asc","table":"catalog_titles","def":"ON catalog_titles(type, adult, (content_rating_rank = 0), content_rating_rank ASC, key)"},
 {"name":"catalog_titles_rating_scale_3_drift","table":"catalog_titles","def":"ON catalog_titles(key) WHERE content_rating_rank \u003c 0 OR content_rating_rank \u003e 6"},
 {"name":"catalog_titles_rating_sweep","table":"catalog_titles","def":"ON catalog_titles(type, key) WHERE detail=1 AND tmdb_id\u003e0 AND manual_type=''"},
+{"name":"catalog_titles_rating_weighted_asc","table":"catalog_titles","def":"ON catalog_titles(type,adult,(CASE WHEN rating\u003c=0 THEN 0 WHEN vote_count\u003c=0 THEN rating WHEN type='movie' THEN (rating*vote_count+6400)/(vote_count+1000) WHEN type='show' THEN (rating*vote_count+1920)/(vote_count+300) ELSE rating END) ASC,key ASC)"},
+{"name":"catalog_titles_rating_weighted_desc","table":"catalog_titles","def":"ON catalog_titles(type,adult,(CASE WHEN rating\u003c=0 THEN 0 WHEN vote_count\u003c=0 THEN rating WHEN type='movie' THEN (rating*vote_count+6400)/(vote_count+1000) WHEN type='show' THEN (rating*vote_count+1920)/(vote_count+300) ELSE rating END) DESC,key ASC)"},
 {"name":"catalog_titles_released","table":"catalog_titles","def":"ON catalog_titles(type,released_ts DESC,key,adult,browsable,release_known)"},
 {"name":"catalog_titles_show_last_air","table":"catalog_titles","def":"ON catalog_titles(last_air_ts, key)\n\t\tWHERE type='show' AND adult=0 AND last_air_ts\u003c\u003e0"},
 {"name":"catalog_titles_shuffle_order","table":"catalog_titles","def":"ON catalog_titles ((((key%2147483647)*1103515245+(key/2147483647)*48271)%2147483647),key)"},
