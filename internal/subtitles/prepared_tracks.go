@@ -149,19 +149,6 @@ func (s *Service) PrepareTracks(ctx context.Context, start func(func(context.Con
 	return tracks
 }
 
-// SearchNeedsFile reports whether a needed language has a provider that
-// PrepareTracks does not ask: NapiProjekt matches a hash of the opened file and
-// answers with the subtitle itself.
-func (s *Service) SearchNeedsFile(p AutomaticPlayback) bool {
-	return slices.ContainsFunc(NeededAutomaticLanguages(p), s.searchNeedsFile)
-}
-
-// searchNeedsFile follows the owner's provider list, as searchProviders does.
-func (s *Service) searchNeedsFile(lang string) bool {
-	return s.NapiProjektEnabled() && matchesSearchLanguages(lang, "pl") &&
-		slices.ContainsFunc(s.providerList(), func(p config.SubtitleProvider) bool { return p.Kind == config.SubtitleProviderNapiProjekt })
-}
-
 // PreparedSearchOutcome says why PrepareTracks has no offer in lang.
 func (s *Service) PreparedSearchOutcome(p AutomaticPlayback, src PreparedTrackSource, lang string) string {
 	key := s.preparedLookupKey(p, src, lang)
@@ -200,6 +187,19 @@ func (s *Service) preparedLookupKey(p AutomaticPlayback, src PreparedTrackSource
 	}
 	return preparedTrackLookupKey{title: p.Title.Key, copy: copyID, release: p.Release, lang: lang,
 		prefs: p.Preferences, size: src.Size, providerGeneration: s.preparedProviderGeneration()}
+}
+
+// SearchNeedsFile reports whether a needed language has a provider that
+// PrepareTracks does not ask: NapiProjekt matches a hash of the opened file and
+// answers with the subtitle itself.
+func (s *Service) SearchNeedsFile(p AutomaticPlayback) bool {
+	return slices.ContainsFunc(NeededAutomaticLanguages(p), s.searchNeedsFile)
+}
+
+// searchNeedsFile follows the owner's provider list, as searchProviders does.
+func (s *Service) searchNeedsFile(lang string) bool {
+	return s.NapiProjektEnabled() && matchesSearchLanguages(lang, "pl") &&
+		slices.ContainsFunc(s.providerList(), func(p config.SubtitleProvider) bool { return p.Kind == config.SubtitleProviderNapiProjekt })
 }
 
 func (s *Service) preparedTrackMiss(p AutomaticPlayback, src PreparedTrackSource, lang string) bool {

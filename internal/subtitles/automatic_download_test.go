@@ -13,9 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/text/encoding/charmap"
+
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/trackprefs"
 )
 
 const (
@@ -37,7 +40,7 @@ type automaticDownload struct {
 	play     func(context.Context) error
 }
 
-func runAutomaticDownload(t *testing.T, polish http.HandlerFunc, more ...PluginProvider) *automaticDownload {
+func runAutomaticDownload(t *testing.T, fps float64, polish http.HandlerFunc, more ...PluginProvider) *automaticDownload {
 	t.Helper()
 	out := &automaticDownload{attached: map[string]string{}, budget: NewAutomaticBudget(store.OpenTest(t))}
 	p := automaticFixture()
@@ -52,7 +55,7 @@ func runAutomaticDownload(t *testing.T, polish http.HandlerFunc, more ...PluginP
 		}
 		entry := func(release string, id int) map[string]any {
 			return map[string]any{"attributes": map[string]any{
-				"language": lang, "release": release,
+				"language": lang, "release": release, "fps": fps,
 				"files": []any{map[string]any{"file_id": id, "file_name": "subtitle.srt"}},
 			}}
 		}
@@ -100,6 +103,41 @@ func runAutomaticDownload(t *testing.T, polish http.HandlerFunc, more ...PluginP
 	return out
 }
 
+func TestAutomaticReadsPolishFilesFromOpenSubtitles(t *testing.T) {
+	const line = "Zażółć gęślą jaźń"
+	const srt = "1\r\n00:00:01,000 --> 00:00:02,000\r\n" + line + "\r\n\r\n"
+	for _, tc := range []struct {
+		name, body string
+		fps        float64
+		page       *charmap.Charmap
+		want       string
+	}{
+		{"SubRip in UTF-8", srt, 0, nil, "00:00:01,000 --> 00:00:02,000\n" + line},
+		{"SubRip in Windows-1250", srt, 0, charmap.Windows1250, "00:00:01,000 --> 00:00:02,000\n" + line},
+		// Read as Windows-1250, which places ą, ś and ź elsewhere.
+		{"SubRip in ISO-8859-2", srt, 0, charmap.ISO8859_2, "00:00:01,000 --> 00:00:02,000\nZażółć"},
+		{"SubRip with English dialogue", strings.Replace(srt, line, "Where are you going?", 1), 0, nil, "Where are you going?"},
+		{"MicroDVD with its own rate", "{1}{1}25\r\n{25}{50}" + line + "|/dwa\r\n", 0, charmap.Windows1250, "00:00:01,000 --> 00:00:02,000\n" + line + "\n<i>dwa</i>"},
+		{"MicroDVD with the listed rate", "{25}{50}" + line + "\r\n", 25, charmap.Windows1250, "00:00:01,000 --> 00:00:02,000\n" + line},
+		{"MPL2", "[10][20]" + line + "\r\n", 0, charmap.Windows1250, "00:00:01,000 --> 00:00:02,000\n" + line},
+		{"TMPlayer", "00:00:01:" + line + "\r\n00:00:02:Dwa\r\n", 0, charmap.Windows1250, "00:00:01,000 --> 00:00:02,000\n" + line},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := tc.body
+			if tc.page != nil {
+				var err error
+				if body, err = tc.page.NewEncoder().String(body); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := runAutomaticDownload(t, tc.fps, func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) })
+			if got.err != nil || !strings.Contains(got.attached["en"], "Hello") || !strings.Contains(got.attached["pl"], tc.want) {
+				t.Fatalf("attached %q, err %v\n%s", got.attached, got.err, got.log.String())
+			}
+		})
+	}
+}
+
 func TestAutomaticLogsWhyADownloadFailed(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -114,7 +152,7 @@ func TestAutomaticLogsWhyADownloadFailed(t *testing.T) {
 		{"dropped connection", func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }, "EOF", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := runAutomaticDownload(t, tc.polish)
+			got := runAutomaticDownload(t, 0, tc.polish)
 			if got.err == nil || got.attached["en"] == "" || got.attached["pl"] != "" {
 				t.Fatalf("attached %q, err %v", got.attached, got.err)
 			}
@@ -177,7 +215,7 @@ func TestAutomaticTriesTheNextProviderAfterAFailedFile(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			next := &fallbackProvider{}
-			got := runAutomaticDownload(t, func(w http.ResponseWriter, _ *http.Request) {
+			got := runAutomaticDownload(t, 0, func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(tc.status)
 				_, _ = io.WriteString(w, tc.body)
 			}, next)
@@ -194,6 +232,44 @@ func TestAutomaticTriesTheNextProviderAfterAFailedFile(t *testing.T) {
 				t.Errorf("status %+v, %v", status, err)
 			}
 		})
+	}
+}
+
+// The detail page offers a subtitle for every wanted language. After a failed
+// download that offer is refused, which ended the look-up without a log line.
+func TestAutomaticSaysWhyARefusedOfferIsNotUsed(t *testing.T) {
+	ctx := t.Context()
+	var log strings.Builder
+	f := newOSFake(t)
+	svc := New(Options{
+		Config: config.OpenSubtitles{Enabled: true, APIKey: "k"}, CacheDir: t.TempDir(), BaseURL: f.srv.URL,
+		Logger: slog.New(slog.NewTextHandler(&log, nil)),
+	})
+	budget := NewAutomaticBudget(store.OpenTest(t))
+	p, src := automaticFixture(), PreparedTrackSource{ReleaseID: "copy"}
+	start := func(work func(context.Context)) bool { go work(ctx); return true }
+	if offers := svc.PrepareTracks(ctx, start, budget, p, src, time.Now().Add(10*time.Second)); len(offers) != 1 {
+		t.Fatalf("offers %+v", offers)
+	}
+	attempt, ok, err := budget.Begin(ctx, p.Viewer, p.Title.Key, "de", time.Now())
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if ok, err = budget.Spend(ctx, attempt, time.Now(), true); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	refused := 0
+	err = svc.RunAutomatic(ctx, budget, AutomaticTarget{
+		Current:        func(context.Context) (AutomaticPlayback, error) { return p, nil },
+		Attach:         func(context.Context, AutomaticPlayback, core.StreamInfo) error { t.Fatal("attached"); return nil },
+		PreparedSource: src,
+		UsePrepared: func(context.Context, AutomaticPlayback, core.StreamInfo) error {
+			refused++
+			return ErrPreparedUnavailable
+		},
+	})
+	if err != nil || refused != 1 || f.downloads.Load() != 0 || !strings.Contains(log.String(), "status=reservation_or_backoff") {
+		t.Fatalf("refused %d, downloads %d, err %v\n%s", refused, f.downloads.Load(), err, log.String())
 	}
 }
 
@@ -317,5 +393,38 @@ func TestFallbackKeepsAnOpenSubtitlesPause(t *testing.T) {
 				t.Fatalf("asked OpenSubtitles %d times during its pause\n%s", links.Load(), log.String())
 			}
 		})
+	}
+}
+
+func TestAutomaticSkipReasons(t *testing.T) {
+	ctx := t.Context()
+	var log strings.Builder
+	f := newOSFake(t)
+	svc := New(Options{Config: config.OpenSubtitles{Enabled: true, APIKey: "k"}, CacheDir: t.TempDir(), BaseURL: f.srv.URL, Logger: slog.New(slog.NewTextHandler(&log, nil))})
+	budget := NewAutomaticBudget(store.OpenTest(t))
+	p, src := automaticFixture(), PreparedTrackSource{ReleaseID: "copy"}
+	if got := svc.PreparedSearchOutcome(p, src, "de"); got != "search_slots_full" {
+		t.Errorf("before a search: %s", got)
+	}
+	release := make(chan struct{})
+	start := func(work func(context.Context)) bool {
+		go func() { <-release; work(ctx) }()
+		return true
+	}
+	svc.PrepareTracks(ctx, start, budget, p, src, time.Time{})
+	if got := svc.PreparedSearchOutcome(p, src, "de"); got != "search_still_running" {
+		t.Errorf("during a search: %s", got)
+	}
+	close(release)
+	svc.PrepareTracks(ctx, start, budget, p, src, time.Now().Add(10*time.Second))
+	p.Languages, p.Remembered = []string{"de", "pl"}, &trackprefs.Choice{Language: "de"}
+	if err := svc.RunAutomatic(ctx, budget, AutomaticTarget{
+		Current: func(context.Context) (AutomaticPlayback, error) { return p, nil },
+		Attach:  func(context.Context, AutomaticPlayback, core.StreamInfo) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), "language=pl reason=remembered_other_language") {
+		t.Errorf("no reason for Polish\n%s", log.String())
 	}
 }

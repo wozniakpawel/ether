@@ -58,7 +58,7 @@ func TestAutomaticBudgetTypesItsTimes(t *testing.T) {
 	}
 }
 
-// Rows that blocked for good need no repair by hand.
+// Rows that blocked for good, or for a day, need no repair by hand.
 func TestAutomaticBudgetFreesOldFailures(t *testing.T) {
 	ctx, db, now := t.Context(), store.OpenTest(t), time.Now()
 	b := NewAutomaticBudget(db)
@@ -69,6 +69,7 @@ func TestAutomaticBudgetFreesOldFailures(t *testing.T) {
 	}{
 		{"pl", "error", 1, now.Add(-30 * 24 * time.Hour)},
 		{"pl", "error", 1, now.Add(5 * time.Hour)}, // failed an hour ago
+		{"pl", "error", -1, now.Add(23 * time.Hour)},
 		{"pl", "reserved", 1, now.Add(-time.Hour)},
 		{"pl", "quota", 1, now.Add(-time.Hour)},
 		{"", "cancelled", 1, now.Add(-time.Hour)},
@@ -96,7 +97,7 @@ func TestAutomaticBudgetFreesOldFailures(t *testing.T) {
 func TestAutomaticFailedDownloadIsRetriedOnTheNextPlay(t *testing.T) {
 	var refused atomic.Bool
 	refused.Store(true)
-	got := runAutomaticDownload(t, func(w http.ResponseWriter, _ *http.Request) {
+	got := runAutomaticDownload(t, 0, func(w http.ResponseWriter, _ *http.Request) {
 		if refused.Load() {
 			w.WriteHeader(http.StatusForbidden)
 			return

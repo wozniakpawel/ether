@@ -62,9 +62,9 @@ const (
 // automaticBlocked is the condition under which row t still holds back a new
 // attempt; blockedArgs fills it. retry_at is always the attempt's start plus
 // automaticSearchBackoff (or a provider's pause), so rows written before failures
-// could be retried follow the same rule.
+// could be retried follow the same rule. A negative spent is such a row too.
 func automaticBlocked(t string) string {
-	return `(` + t + `.retry_at>CASE WHEN ` + t + `.status IN ('error','quota','cancelled','reserved','searching') THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
+	return `(` + t + `.spent>=0 AND ` + t + `.retry_at>CASE WHEN ` + t + `.status IN ('error','quota','cancelled','reserved','searching') THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
 }
 
 func blockedArgs(now time.Time) []any {
