@@ -521,6 +521,16 @@ func authenticatedLazyToken(credential string, identity []byte) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
+// HoldsSource implements frontend.AuthenticatedHeldSource for the automatic
+// version, with the caps Plan prepares with.
+func (s *lazyStreams) HoldsSource(ctx context.Context, req frontend.PlanRequest) bool {
+	playback, ok := s.broker.deps.Playback.(interface {
+		HoldsSource(context.Context, *core.User, core.RatingKey, core.ClientCaps) bool
+	})
+	return ok && req.Protocol == s.protocol && req.Viewer != nil && req.Version == "" && req.DetailSource == "" &&
+		playback.HoldsSource(ctx, req.Viewer, req.Item, s.broker.playCaps(req.Viewer, req.Protocol, req.Device, req.Caps))
+}
+
 func (s *lazyStreams) OpenFileMetadata(ctx context.Context, credential string, req frontend.PlanRequest) (int64, string, bool) {
 	playback, ok := s.broker.deps.Playback.(interface {
 		WebDAVFileMetadata(string) (int64, string, bool)

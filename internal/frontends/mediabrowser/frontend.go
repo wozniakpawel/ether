@@ -256,6 +256,7 @@ type instance struct {
 	extraGrants   extraStreamGrants
 	introsPlaying frontend.PrerollSequences
 	introStarts   introStarts
+	listings      searchListings
 	// webClient installs and serves the official Jellyfin Web build. Nil on
 	// Emby and when the host supplies no clients directory.
 	webClient               *webclient.Installer

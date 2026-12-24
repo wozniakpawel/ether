@@ -71,12 +71,13 @@ func beginItemPage(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-func (i *instance) replyItems(w http.ResponseWriter, r *http.Request, v any) {
+// replyItems reports whether it answered v, not an error.
+func (i *instance) replyItems(w http.ResponseWriter, r *http.Request, v any) bool {
 	if r != nil {
 		frontend.FinishCatalogueReads(r.Context())
 	}
 	if !beginItemPage(w, r) {
-		return
+		return false
 	}
 	var gen itemJSONGen
 	if i.host.PageFreshness != nil {
@@ -90,9 +91,10 @@ func (i *instance) replyItems(w http.ResponseWriter, r *http.Request, v any) {
 	if body, ok := i.encodeItemJSON(gen, lang, v); ok {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_, _ = w.Write(body)
-		return
+		return true
 	}
 	jsonReply(w, v)
+	return true
 }
 
 func (i *instance) encodeItemJSON(gen itemJSONGen, lang string, v any) ([]byte, bool) {

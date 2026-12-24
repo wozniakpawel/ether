@@ -250,7 +250,7 @@ func TestInfuseStaticStreamOpensWithoutPlaybackInfo(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 1}
 	inst, err := (mediabrowser.Jellyfin{MachineID: "test"}).Mount(ctx, frontend.Host{
 		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }},
-		Sessions: broker, LazyStreams: lazy,
+		Sessions: broker, LazyStreams: lazy, Experience: infuseSearchResults(core.MovieKey(9)),
 		Capabilities: frontendtest.Capabilities{BuildFunc: func(_ context.Context, req frontend.CapabilityRequest) (frontend.CapabilityResult, error) {
 			return frontend.CapabilityResult{Client: core.ClientCaps{Protocol: "jellyfin", ClientID: req.Device.ClientID, Product: req.Device.Product}}, nil
 		}},
@@ -265,6 +265,9 @@ func TestInfuseStaticStreamOpensWithoutPlaybackInfo(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := "/jellyfin/Videos/" + guid + "/stream?MediaSourceId=" + guid + "&Static=true&UserId=" + userID
+	// The viewer searches, then presses Play at once: neither first read of
+	// the file is refused, although nothing asked PlaybackInfo.
+	infuseSearchFor(t, inst, userID)
 	for _, method := range []string{http.MethodHead, http.MethodGet} {
 		r := httptest.NewRequest(method, path, nil)
 		r.Header.Set("Authorization", `MediaBrowser Client="Infuse-Direct", Device="AppleTV", DeviceId="appletv", Version="8.5.9", Token="grant"`)
@@ -277,9 +280,22 @@ func TestInfuseStaticStreamOpensWithoutPlaybackInfo(t *testing.T) {
 		if w.Code != http.StatusOK && w.Code != http.StatusPartialContent {
 			t.Fatalf("%s static stream %d %s", method, w.Code, w.Body.String())
 		}
+		if method == http.MethodGet && w.Body.String() != "source bytes" {
+			t.Fatalf("first GET body %q", w.Body.String())
+		}
 		if method == http.MethodHead && (w.Body.Len() != 0 || w.Header().Get("Content-Length") != "12" || w.Header().Get("Content-Type") != "video/x-matroska") {
 			t.Fatalf("HEAD length %q, type %q, body length %d", w.Header().Get("Content-Length"), w.Header().Get("Content-Type"), w.Body.Len())
 		}
+	}
+	// They search again while it plays; the next seek still gets its bytes.
+	infuseSearchFor(t, inst, userID)
+	seek := httptest.NewRequest(http.MethodGet, path, nil)
+	seek.Header.Set("Authorization", infuseAppleTV)
+	seek.Header.Set("Range", "bytes=4-7")
+	sought := httptest.NewRecorder()
+	inst.Handler().ServeHTTP(sought, seek)
+	if sought.Code != http.StatusOK && sought.Code != http.StatusPartialContent || sought.Body.String() != "source bytes" {
+		t.Fatalf("seek after a search %d %q", sought.Code, sought.Body.String())
 	}
 	listed, err := broker.Sessions(ctx, frontend.SessionAccess{Viewer: viewer, Device: core.Device{ID: "appletv"}, Protocol: "jellyfin"})
 	if err != nil || len(listed) != 1 || listed[0].Item != core.MovieKey(9) {
@@ -287,6 +303,97 @@ func TestInfuseStaticStreamOpensWithoutPlaybackInfo(t *testing.T) {
 	}
 	if playback.playbackInfoReads != 0 {
 		t.Fatal("bare file GET counted as a playback attempt")
+	}
+}
+
+const infuseAppleTV = `MediaBrowser Client="Infuse-Direct", Device="AppleTV", DeviceId="appletv", Version="8.5.9", Token="grant"`
+
+func infuseSearchResults(keys ...core.RatingKey) frontendtest.Experience {
+	return frontendtest.Experience{SearchFunc: func(context.Context, *core.Viewer, core.Device, string, frontend.ItemQuery) (frontend.SearchPage, error) {
+		var page core.Page
+		for _, key := range keys {
+			page.Items = append(page.Items, core.Title{Key: key, Type: core.TypeMovie, Title: "Sintel"})
+		}
+		page.Total = len(page.Items)
+		return frontend.SearchPage{Page: page, TotalExact: true}, nil
+	}}
+}
+
+func infuseSearchFor(t *testing.T, inst frontend.Instance, userID string) {
+	t.Helper()
+	r := httptest.NewRequest(http.MethodGet, "/jellyfin/Users/"+userID+"/Items?searchTerm=sintel&IncludeItemTypes=Movie&Recursive=true&Limit=24", nil)
+	r.Header.Set("Authorization", infuseAppleTV)
+	w := httptest.NewRecorder()
+	inst.Handler().ServeHTTP(w, r)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Sintel") {
+		t.Fatalf("search %d %q", w.Code, w.Body.String())
+	}
+}
+
+type heldPlayback struct {
+	*fakePlayback
+	held core.RatingKey
+}
+
+func (p *heldPlayback) HoldsSource(_ context.Context, _ *core.User, key core.RatingKey, caps core.ClientCaps) bool {
+	return key == p.held && caps.Protocol == "jellyfin" && caps.ClientID != ""
+}
+
+// A first GET after a search, with no PlaybackInfo or HEAD before it, returns
+// the file's bytes whether or not Ether has its source yet.
+func TestInfuseFirstGetAfterSearchIsServed(t *testing.T) {
+	ctx := t.Context()
+	db := store.OpenTest(t)
+	active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+	events := NewEventBus(nil, active)
+	defer events.Close()
+	lookup := func(_ context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
+		return &core.Title{Key: key, Type: core.TypeMovie, Title: "Sintel"}, nil
+	}
+	held, cold := core.MovieKey(9), core.MovieKey(10)
+	playback := &heldPlayback{fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 2}, held: held}
+	broker, err := NewBroker(BrokerDeps{SurfacePolicy: testSessionPolicy,
+		Events: events, Playback: playback, Transcoder: fakeBrokerTranscoder{},
+		Progress: &fakeProgress{}, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true },
+		BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
+		Lookup: lookup, MediaLookup: lookup,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer broker.Close(context.Background())
+	lazy, err := NewLazyStreams(db, broker, "jellyfin", infuseGrant{}, time.Hour, func(*http.Request) bool { return false })
+	if err != nil {
+		t.Fatal(err)
+	}
+	viewer := &frontend.Viewer{ID: 1}
+	inst, err := (mediabrowser.Jellyfin{MachineID: "test"}).Mount(ctx, frontend.Host{
+		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }},
+		Sessions: broker, LazyStreams: lazy, Experience: infuseSearchResults(held, cold),
+		Capabilities: frontendtest.Capabilities{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inst.Close(context.Background())
+	userID, err := ids.GUID(ids.User, viewer.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infuseSearchFor(t, inst, userID)
+	for _, read := range []struct {
+		key      core.RatingKey
+		prepares int
+	}{{cold, 1}, {held, 2}} {
+		guid := ids.RatingKeyGUID(read.key)
+		r := httptest.NewRequest(http.MethodGet, "/jellyfin/Videos/"+guid+"/stream?MediaSourceId="+guid+"&Static=true&UserId="+userID, nil)
+		r.Header.Set("Authorization", infuseAppleTV)
+		r.Header.Set("Range", "bytes=0-3")
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		if w.Code != http.StatusOK && w.Code != http.StatusPartialContent || w.Body.String() != "source bytes" || playback.prepares != read.prepares {
+			t.Fatalf("GET %d = %d %q, %d prepares, want %d", read.key, w.Code, w.Body.String(), playback.prepares, read.prepares)
+		}
 	}
 }
 

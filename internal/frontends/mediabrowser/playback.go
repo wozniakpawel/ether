@@ -757,6 +757,10 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		capability.Client.PreferredSourceHeight = opts.MaxHeight
 	}
 	planBase := frontend.PlanRequest{Viewer: v, Device: dev, Protocol: i.protocol, Item: key, Channel: channel, Version: version, ResolvedRelease: resolvedRelease, DetailSource: detailSource, ExpectedSourceETag: expectedETag, Caps: capability.Client, Intent: intent}
+	if channel == "" {
+		// The file read that follows is a play and never waits (coldReadSpacing).
+		i.listings.open(v.ID, dev.ID, key)
+	}
 	planCtx := r.Context()
 	if playback && channel == "" {
 		planCtx = frontend.WithPlaybackRequestTime(frontend.WithPlaybackDelivery(planCtx), requested)
@@ -2406,6 +2410,9 @@ func (i *instance) streamAlias(w http.ResponseWriter, r *http.Request) {
 		}
 		capability.Client.Screen = playbackScreen(r, dev.Client, dev.Platform, "", "")
 		request := frontend.PlanRequest{Viewer: viewer, Device: dev, Protocol: i.protocol, Item: key, Version: version, DetailSource: detailSource, ExpectedSourceETag: expectedETag, Caps: capability.Client, Intent: frontend.PlayIntent{ExactVersion: version != "", AllowVersionFallback: true, KeepVersion: true, Options: frontend.DecideOptions{DirectPlay: true, DirectStream: true, UserSelectedQuality: infuseVideoClient(i.protocol, dev.Client)}}}
+		if !i.awaitStaticRead(r, request) {
+			return
+		}
 		lazy.ServeAuthenticated(w, r, credential, request)
 		return
 	}

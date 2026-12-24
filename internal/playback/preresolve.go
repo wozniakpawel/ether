@@ -2657,6 +2657,23 @@ func (m *Manager) dropReplacedPage(id identity, e, page *warmEntry) {
 	}
 }
 
+// HoldsSource reports whether a Play of key could start from a source Ether
+// already has: a finished warm-up, or a local file. It searches for nothing.
+func (m *Manager) HoldsSource(ctx context.Context, user *core.User, key core.RatingKey, caps core.ClientCaps) bool {
+	if user == nil {
+		return false
+	}
+	if _, warm := m.WarmProbeInfo(user, caps, key); warm {
+		return true
+	}
+	lookup, ok := m.deps.Catalog.(core.StoredTitleLookup)
+	if !ok {
+		return false
+	}
+	title, err := lookup.StoredTitle(ctx, key)
+	return err == nil && title != nil && m.mayHaveLocalFile(ctx, core.ResolveRequest{Title: title, Client: caps, User: user})
+}
+
 // WarmProbeInfoForPage uses preloaded title policy when checking another
 // device's warm probe against the current profile.
 func (m *Manager) WarmProbeInfoForPage(ctx context.Context, user *core.User, caps core.ClientCaps, key core.RatingKey) (core.MediaInfo, bool) {

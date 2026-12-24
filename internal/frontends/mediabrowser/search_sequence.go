@@ -65,12 +65,16 @@ func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v
 			return
 		}
 		perftrace.CataloguePhase(r.Context(), "search_hints_response")
-		i.replyItems(w, r, map[string]any{"SearchHints": items, "TotalRecordCount": page.total})
+		if i.replyItems(w, r, map[string]any{"SearchHints": items, "TotalRecordCount": page.total}) {
+			i.listSearchResults(r, v, page.titles)
+		}
 		return
 	}
 	titles := i.renderTitlePage(r, v, page.titles, 0, "", page.exact, people)
 	items := append(page.live, titles...)
-	i.replyItems(w, r, i.queryResult(items, page.total+len(titles)-len(page.titles)-len(people), q.Offset))
+	if i.replyItems(w, r, i.queryResult(items, page.total+len(titles)-len(page.titles)-len(people), q.Offset)) {
+		i.listSearchResults(r, v, page.titles)
+	}
 }
 
 func searchHintsPhase(ctx context.Context, hints bool, phase string) {

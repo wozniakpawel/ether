@@ -76,6 +76,13 @@ type AuthenticatedFileMetadata interface {
 	OpenFileMetadata(context.Context, string, PlanRequest) (size int64, etag string, ok bool)
 }
 
+// AuthenticatedHeldSource reports whether ServeAuthenticated could serve the
+// request from a source Ether already has: one a warm-up found and checked,
+// or a local file. It must not search for, open or prepare a source.
+type AuthenticatedHeldSource interface {
+	HoldsSource(context.Context, PlanRequest) bool
+}
+
 // LANLazyStreams issues a capability only for the currently selected DLNA
 // viewer and verified network peer. The host derives the viewer and device;
 // callers cannot assert either identity. Every use revalidates both.
