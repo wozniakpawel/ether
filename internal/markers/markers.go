@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -105,6 +106,9 @@ type Service struct {
 	warmCtx    context.Context
 	warmCancel context.CancelFunc
 	warmClosed bool
+
+	// pageRetryAt is the Unix time before which no page lookup starts.
+	pageRetryAt atomic.Int64
 
 	logMu  sync.Mutex
 	logged map[markerLogKey]struct{}
@@ -493,8 +497,12 @@ func (s *Service) putIntroDB(ctx context.Context, key core.RatingKey, d time.Dur
 	if s.o.DB == nil {
 		return errors.New("marker cache requires database")
 	}
+	limit := d
+	if d == referenceRuntime {
+		limit = math.MaxInt64
+	}
 	for _, m := range ranges {
-		if !valid(m, d) {
+		if !valid(m, limit) {
 			return errors.New("invalid marker range")
 		}
 	}
@@ -651,7 +659,10 @@ func (s *Service) introDBMarkers(ctx context.Context, key core.RatingKey, info c
 // (group_duration_ms, present with details=true), or 0 when the API does
 // not say; markers are validated against it when known.
 func (s *Service) fetch(ctx context.Context, target introDBTarget, d time.Duration, apiKey string) ([]Marker, time.Duration, error) {
-	q := url.Values{"tmdb_id": {strconv.FormatInt(target.tmdb, 10)}, "duration_ms": {strconv.FormatInt(d.Milliseconds(), 10)}, "merge_unknown": {"false"}, "details": {"true"}}
+	q := url.Values{"tmdb_id": {strconv.FormatInt(target.tmdb, 10)}, "merge_unknown": {"false"}, "details": {"true"}}
+	if d > 0 {
+		q.Set("duration_ms", strconv.FormatInt(d.Milliseconds(), 10))
+	}
 	if target.episode > 0 {
 		q.Set("season", strconv.Itoa(target.season))
 		q.Set("episode", strconv.Itoa(target.episode))

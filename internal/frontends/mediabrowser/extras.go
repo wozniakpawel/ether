@@ -36,6 +36,7 @@ func (i *instance) writeExtras(w http.ResponseWriter, r *http.Request, trailers 
 	if !ok {
 		return
 	}
+	i.warmPageMarkers(r, detail)
 	items := []any{}
 	for _, extra := range detail.Extras {
 		if extra.Key == 0 || isTrailerExtra(extra) != trailers {
