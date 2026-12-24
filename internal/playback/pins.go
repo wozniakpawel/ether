@@ -299,6 +299,9 @@ func (m *Manager) ReconcilePins(ctx context.Context) error {
 		m.applyPins(recs, m.selectPins(cands, now, maxAge, percent), liveRel)
 	}
 
+	m.resume.forgetOtherProfiles(func(c otherProfileCopy) bool {
+		return now.Sub(c.res.ResolvedAt) > m.opts.ResumeRetention
+	})
 	for _, rec := range expired {
 		if err := m.resume.delete(ctx, rec.userID, rec.key); err != nil {
 			return err

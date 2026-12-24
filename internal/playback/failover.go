@@ -4951,6 +4951,15 @@ func (m *Manager) loadResumeResolution(ctx context.Context, userID int64, key co
 		m.log.Warn("resume lookup failed", "err", err)
 		return nil
 	}
+	// The row names only the newest copy. When another profile chose that one,
+	// this profile's own last copy may still be in memory. Without a row the
+	// title was forgotten, possibly by another node. A copy that failed since
+	// it was replaced waits out its cooldown, also when resuming.
+	if rec != nil && rec.profile != profileKey(profile) {
+		if res := m.resume.otherProfileResolution(userID, key, profile, profileKey(profile), originalLanguage, caps); res != nil && !m.releaseNeedsStallVerification(key, res.Release.ID) && !m.releaseBlocked(ctx, res.Release.ID) && m.resumeSourceAllowed(res.Release) && !m.preparedSourceCoolingDown(ctx, key, "", res) {
+			return res
+		}
+	}
 	if rec == nil || m.releaseNeedsStallVerification(key, rec.releaseID) || m.releaseBlocked(ctx, rec.releaseID) || (!allowOldProfile && rec.profile != profileKey(profile)) || !rememberedOriginalAudioCurrent(profile, rec.originalLanguage, originalLanguage, rec.release) || !offlineSourceFits(rec.release, caps, rec.size, rec.duration) || !m.resumeSourceAllowed(rec.release) || !sourceFitsBitrate(rec.size, rec.duration, 0, caps.ChannelSourceBitrateLimit()) {
 		return nil
 	}
@@ -5186,6 +5195,7 @@ func (m *Manager) forgetOtherResume(request context.Context, userID int64, key c
 	if live := m.resume.livePoint(userID, key); live != nil && live.Release.ID != serving {
 		m.resume.forgetFresh(userID, key)
 	}
+	m.resume.forgetOtherProfiles(func(c otherProfileCopy) bool { return c.key == (resumeKey{userID, key}) })
 	m.beginResumeSave()
 	finish := perftrace.BeginBackgroundWork(request)
 	go func() {
