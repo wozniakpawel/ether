@@ -47,11 +47,29 @@ func init() {
 // Callers must establish actual playing, effective preferences and current
 // manual/source revisions before using it. Cache reads need no reservation.
 //
-// The permanent spent bit MUST be committed before any quota-consuming provider
-// request. A crash, timeout, source change or ambiguous HTTP outcome never clears
-// it. Attempts are scoped to a viewer, playable title, and normalized language.
-// Use the playable episode rating key, never its show/season key.
+// Spend MUST commit before any quota-consuming provider request, and permits one
+// download per attempt. A viewer, playable title and normalized language has one
+// attempt at a time. The next play may start another: minutes after one that
+// failed, was stopped or was lost in a crash, hours after one that got an answer.
+// Nothing blocks for good. Use the playable episode rating key, never its show/season key.
 type AutomaticBudget struct{ db *sql.DB }
+
+const (
+	automaticSearchBackoff = 6 * time.Hour
+	automaticErrorPause    = 5 * time.Minute // from the start of the attempt
+)
+
+// automaticBlocked is the condition under which row t still holds back a new
+// attempt; blockedArgs fills it. retry_at is always the attempt's start plus
+// automaticSearchBackoff (or a provider's pause), so rows written before failures
+// could be retried follow the same rule.
+func automaticBlocked(t string) string {
+	return `(` + t + `.retry_at>CASE WHEN ` + t + `.status IN ('error','quota','cancelled','reserved','searching') THEN CAST(? AS BIGINT) ELSE CAST(? AS BIGINT) END)`
+}
+
+func blockedArgs(now time.Time) []any {
+	return []any{now.Add(automaticSearchBackoff - automaticErrorPause).UnixMilli(), now.UnixMilli()}
+}
 
 func NewAutomaticBudget(db *sql.DB) *AutomaticBudget { return &AutomaticBudget{db: db} }
 
@@ -66,11 +84,12 @@ func (b *AutomaticBudget) canStartPreparedDownload(ctx context.Context, viewer i
 		checkPause = 1
 	}
 	var allowed bool
+	args := append([]any{viewer, int64(key), langtag.Normalize(lang)}, blockedArgs(now)...)
 	err := b.db.QueryRowContext(ctx, `SELECT NOT EXISTS (
- SELECT 1 FROM subtitles_auto_attempts WHERE viewer_id=? AND rating_key=? AND language IN (?, '') AND (spent=1 OR retry_at>?)
+ SELECT 1 FROM subtitles_auto_attempts a WHERE viewer_id=? AND rating_key=? AND language IN (?, '') AND `+automaticBlocked("a")+`
  ) AND (?=0 OR NOT EXISTS (
  SELECT 1 FROM subtitles_auto_provider_pause WHERE provider='opensubtitles' AND until_at>?
- ))`, viewer, int64(key), langtag.Normalize(lang), now.UnixMilli(), checkPause, now.UnixMilli()).Scan(&allowed)
+ ))`, append(args, checkPause, now.UnixMilli())...).Scan(&allowed)
 	return err == nil && allowed
 }
 
@@ -84,8 +103,8 @@ type AutomaticAttempt struct {
 
 var ErrAutomaticBudgetUnavailable = errors.New("automatic subtitle budget unavailable")
 
-// Begin reserves search work, with a durable six-hour negative/retry boundary.
-// Expiry allows another search, never another download after Spend succeeds.
+// Begin reserves search work, with a durable retry boundary: six hours after an
+// answer, automaticErrorPause after an attempt without one.
 // SQL errors fail closed.
 func (b *AutomaticBudget) Begin(ctx context.Context, viewer int64, key core.RatingKey, language string, now time.Time) (AutomaticAttempt, bool, error) {
 	language = langtag.Normalize(language)
@@ -97,12 +116,12 @@ func (b *AutomaticBudget) Begin(ctx context.Context, viewer int64, key core.Rati
 		return AutomaticAttempt{}, false, err
 	}
 	a := AutomaticAttempt{viewer: viewer, key: key, language: language, token: hex.EncodeToString(nonce[:])}
+	args := append([]any{viewer, int64(key), language, a.token, now.Add(automaticSearchBackoff).UnixMilli(), viewer, int64(key)}, blockedArgs(now)...)
 	result, err := b.db.ExecContext(ctx, `INSERT INTO subtitles_auto_attempts(viewer_id,rating_key,language,token,retry_at,spent,status)
  SELECT ?,?,?,?,?,0,'searching' WHERE NOT EXISTS
- (SELECT 1 FROM subtitles_auto_attempts WHERE viewer_id=? AND rating_key=? AND language='' AND (spent=1 OR retry_at>?))
- ON CONFLICT(viewer_id,rating_key,language) DO UPDATE SET token=excluded.token,retry_at=excluded.retry_at,status='searching',lookup_key=''
- WHERE subtitles_auto_attempts.spent=0 AND subtitles_auto_attempts.retry_at<=?`,
-		viewer, int64(key), language, a.token, now.Add(6*time.Hour).UnixMilli(), viewer, int64(key), now.UnixMilli(), now.UnixMilli())
+ (SELECT 1 FROM subtitles_auto_attempts a WHERE viewer_id=? AND rating_key=? AND language='' AND `+automaticBlocked("a")+`)
+ ON CONFLICT(viewer_id,rating_key,language) DO UPDATE SET token=excluded.token,retry_at=excluded.retry_at,spent=0,status='searching',lookup_key=''
+ WHERE NOT `+automaticBlocked("subtitles_auto_attempts"), append(args, blockedArgs(now)...)...)
 	if err != nil {
 		return AutomaticAttempt{}, false, err
 	}
@@ -110,7 +129,7 @@ func (b *AutomaticBudget) Begin(ctx context.Context, viewer int64, key core.Rati
 	return a, n == 1 && err == nil, err
 }
 
-// Spend commits the irreversible reservation. A false result MUST prohibit the
+// Spend commits the attempt's one download. A false result MUST prohibit the
 // download. This conditional write also fences expired/replaced search workers.
 // Repeated Spend calls with the same token are false (not idempotent permission).
 func (b *AutomaticBudget) Spend(ctx context.Context, a AutomaticAttempt, now time.Time, openSubtitles bool) (bool, error) {
@@ -118,10 +137,9 @@ func (b *AutomaticBudget) Spend(ctx context.Context, a AutomaticAttempt, now tim
 		return false, ErrAutomaticBudgetUnavailable
 	}
 	result, err := b.db.ExecContext(ctx, `UPDATE subtitles_auto_attempts SET spent=1,status='reserved'
- WHERE viewer_id=? AND rating_key=? AND language=? AND token=? AND spent=0 AND status='searching' AND retry_at>?
- AND NOT EXISTS (SELECT 1 FROM subtitles_auto_attempts WHERE viewer_id=? AND rating_key=? AND language='' AND spent=1)
+ WHERE viewer_id=? AND rating_key=? AND language=? AND token=? AND status='searching' AND retry_at>?
  AND (?=0 OR NOT EXISTS (SELECT 1 FROM subtitles_auto_provider_pause WHERE provider='opensubtitles' AND until_at>?))`,
-		a.viewer, int64(a.key), a.language, a.token, now.UnixMilli(), a.viewer, int64(a.key), openSubtitles, now.UnixMilli())
+		a.viewer, int64(a.key), a.language, a.token, now.UnixMilli(), openSubtitles, now.UnixMilli())
 	if err != nil {
 		return false, err
 	}
@@ -129,9 +147,9 @@ func (b *AutomaticBudget) Spend(ctx context.Context, a AutomaticAttempt, now tim
 	return n == 1 && err == nil, err
 }
 
-// Finish stores bounded, secret-free machine status. It never refunds a spent
-// reservation. Failure to persist a status cannot turn an uncertain request into
-// a retry. A search finishing after replacement cannot change the new worker.
+// Finish stores bounded, secret-free machine status, which decides how soon the
+// next attempt may start. A search finishing after its replacement started cannot
+// change the new worker.
 func (b *AutomaticBudget) Finish(ctx context.Context, a AutomaticAttempt, status string) error {
 	return b.finish(ctx, a, status, "")
 }
@@ -168,6 +186,16 @@ func (b *AutomaticBudget) openSubtitlesPaused(ctx context.Context, now time.Time
 	var paused bool
 	err := b.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM subtitles_auto_provider_pause WHERE provider='opensubtitles' AND until_at>?)`, now.UnixMilli()).Scan(&paused)
 	return paused, err
+}
+
+// fallbackPaused reports a pause that began after the attempt's reservation: it
+// covers only the first match, and a later one may come from OpenSubtitles.
+func (b *AutomaticBudget) fallbackPaused(ctx context.Context, c Candidate, now time.Time) bool {
+	if c.ProviderID != "opensubtitles" {
+		return false
+	}
+	paused, err := b.openSubtitlesPaused(ctx, now)
+	return paused || err != nil
 }
 
 // AutomaticStatus is safe for structured logs and an owner status adapter. No

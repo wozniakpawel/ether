@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -41,6 +42,8 @@ type preparedTrackLookup struct {
 	until     time.Time
 	waitUntil time.Time // the first play response's deadline
 	candidate *Candidate
+	offered   *Candidate  // the match an offer's ID names, when candidate replaced it
+	others    []Candidate // the next matches, in order
 	settled   bool
 }
 
@@ -49,6 +52,7 @@ type preparedTrackOffer struct {
 	viewer int64
 	source PreparedTrackSource
 	match  Candidate
+	others []Candidate
 	title  core.Title
 	until  time.Time
 }
@@ -303,13 +307,14 @@ func (s *Service) prepareTrackLookup(start func(func(context.Context)) bool, bud
 	title := *p.Title
 	if !start(func(parent context.Context) {
 		var candidate *Candidate
+		var others []Candidate
 		ttl := preparedTrackRetryDelay
 		settled := false
 		defer func() {
 			t.mu.Lock()
 			t.workers--
 			if lookup.until.IsZero() {
-				lookup.candidate, lookup.until = candidate, s.now().Add(ttl)
+				lookup.candidate, lookup.others, lookup.until = candidate, others, s.now().Add(ttl)
 				lookup.settled = settled
 				close(lookup.done)
 			}
@@ -330,6 +335,12 @@ func (s *Service) prepareTrackLookup(start func(func(context.Context)) bool, bud
 		candidates, err := s.searchProviders(ctx, &title, key.lang, p.Release, hash, size)
 		if err == nil && ctx.Err() == nil && s.preparedProviderGeneration() == key.providerGeneration {
 			candidate, _ = automaticCandidate(p.Release, key.lang, p.Preferences, candidates)
+			for last := candidate; last != nil && len(others) < maxAutomaticFiles-1; {
+				candidates = withoutFailedCandidate(candidates, *last)
+				if last, _ = automaticCandidate(p.Release, key.lang, p.Preferences, candidates); last != nil {
+					others = append(others, *last)
+				}
+			}
 			ttl = offerTTL
 			settled = true
 		}
@@ -344,8 +355,11 @@ func (s *Service) prepareTrackLookup(start func(func(context.Context)) bool, bud
 }
 
 func (s *Service) preparedTrack(key preparedTrackLookupKey, lookup *preparedTrackLookup, title *core.Title, viewer int64, src PreparedTrackSource) (core.StreamInfo, bool) {
-	match := *lookup.candidate
-	raw, _ := json.Marshal([]any{key.title, viewer, key.copy, key.release, key.lang, match.FileID, match.ProviderID})
+	match, named := *lookup.candidate, lookup.candidate
+	if lookup.offered != nil {
+		named = lookup.offered
+	}
+	raw, _ := json.Marshal([]any{key.title, viewer, key.copy, key.release, key.lang, named.FileID, named.ProviderID})
 	wire := fmt.Sprintf("%s%x", core.PreparedSubtitleURLPrefix, sha256.Sum256(raw))
 	id := preparedOfferID(wire, src.Revision, key.providerGeneration)
 	t := &s.prepared
@@ -370,7 +384,7 @@ func (s *Service) preparedTrack(key preparedTrackLookupKey, lookup *preparedTrac
 			return core.StreamInfo{}, false
 		}
 	}
-	offer := preparedTrackOffer{key: key, viewer: viewer, source: src, match: match, title: *title, until: lookup.until}
+	offer := preparedTrackOffer{key: key, viewer: viewer, source: src, match: match, others: lookup.others, title: *title, until: lookup.until}
 	t.offers[id] = offer
 	if prior := t.offers[wire]; src.Revision != "" || prior.source.Revision == "" ||
 		prior.key.providerGeneration != key.providerGeneration || !s.now().Before(prior.until) {
@@ -402,6 +416,12 @@ func (s *Service) OpenPreparedTrack(ctx context.Context, start func(func(context
 		case <-ctx.Done():
 			return emptyPreparedTrack(format)
 		}
+		// Another match may have replaced the file that failed.
+		s.prepared.mu.Lock()
+		if entry, ok := s.prepared.matchOffer(viewer, title, src, id, gen, s.now()); ok {
+			fileID = entry.fileID()
+		}
+		s.prepared.mu.Unlock()
 	}
 	if ctx.Err() == nil && s.preparedProviderGeneration() == gen && s.cached(fileID, "srt") && s.cached(fileID, "vtt") {
 		return s.OpenFormatAtStart(fileID, format, src.ReleaseID)
@@ -429,7 +449,7 @@ func (s *Service) beginPreparedTrackFetch(ctx context.Context, start func(func(c
 		t.mu.Unlock()
 		return "", nil, 0, core.ErrNotFound
 	}
-	fileID := cacheID(&entry.title, entry.match.languageMatch.actual, entry.match.FileID)
+	fileID := entry.fileID()
 	fetch := preparedTrackFetch{viewer, fileID}
 	attempt := preparedTrackAttempt{playID, preparedOfferID(wire, src.Revision, gen)}
 	read := t.fetches[fetch]
@@ -515,7 +535,7 @@ func (s *Service) CanSelectPreparedTrack(ctx context.Context, budget *AutomaticB
 		t.mu.Unlock()
 		return false
 	}
-	fileID := cacheID(&entry.title, entry.match.languageMatch.actual, entry.match.FileID)
+	fileID := entry.fileID()
 	attempt := t.fetches[preparedTrackFetch{viewer, fileID}]
 	if attempt == nil {
 		attempt = t.attempts[preparedTrackAttempt{playID, preparedOfferID(core.PreparedSubtitleWireKey(id), src.Revision, gen)}]
@@ -553,6 +573,31 @@ func (t *preparedTracks) matchOffer(viewer int64, title core.RatingKey, src Prep
 		entry.key.providerGeneration == gen
 }
 
+func (o preparedTrackOffer) fileID() string {
+	return cacheID(&o.title, o.match.languageMatch.actual, o.match.FileID)
+}
+
+// replaceMatch points an offer whose file failed at the match fetched instead.
+// The app keeps the offer's address.
+func (t *preparedTracks) replaceMatch(failed preparedTrackOffer, match Candidate) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for id, offer := range t.offers {
+		if offer.key == failed.key && offer.match.FileID == failed.match.FileID && offer.match.ProviderID == failed.match.ProviderID {
+			offer.match, offer.others = match, nil
+			t.offers[id] = offer
+		}
+	}
+	// Readers hold the old lookup without the lock, so it is replaced whole.
+	if old := t.lookups[failed.key]; old != nil && old.candidate != nil && old.candidate.FileID == failed.match.FileID {
+		named := old.offered
+		if named == nil {
+			named = old.candidate
+		}
+		t.lookups[failed.key] = &preparedTrackLookup{done: old.done, until: old.until, waitUntil: old.waitUntil, candidate: &match, offered: named, settled: old.settled}
+	}
+}
+
 func (s *Service) recordPreparedSelection(entry preparedTrackOffer, fileID string) {
 	hash, _ := s.lookupVideoHash(&entry.title, entry.key.release)
 	// NapiProjekt's subtitle for this very file may have arrived meanwhile.
@@ -579,17 +624,40 @@ func (s *Service) fetchPreparedTrack(ctx context.Context, budget *AutomaticBudge
 	}
 	a, ok, err := budget.Begin(spendCtx, entry.viewer, entry.key.title, entry.key.lang, s.now())
 	if err != nil || !ok {
+		s.log.Info("automatic subtitle", "viewer", entry.viewer, "key", entry.key.title, "language", entry.key.lang, "status", "reservation_or_backoff")
 		return
 	}
 	status := "error"
 	if spent, err := budget.Spend(spendCtx, a, s.now(), entry.match.ProviderID == "opensubtitles"); err == nil && spent {
-		if work, err := s.pickPluginSubtitle(ctx, &entry.title, entry.match); err == nil {
-			if _, err = s.fetchAndCache(work, fileID, entry.match, entry.key.title); err == nil {
+		for i, match := range append([]Candidate{entry.match}, entry.others...) {
+			if i > 0 {
+				if budget.fallbackPaused(ctx, match, s.now()) {
+					continue
+				}
+				fileID = cacheID(&entry.title, match.languageMatch.actual, match.FileID)
+			}
+			work, err := s.pickPluginSubtitle(ctx, &entry.title, match)
+			if err == nil {
+				_, err = s.fetchAndCache(work, fileID, match, entry.key.title)
+			}
+			if err == nil {
+				if i > 0 {
+					s.prepared.replaceMatch(entry, match)
+				}
+				entry.match, status = match, "attached"
 				s.recordPreparedSelection(entry, fileID)
-				status = "attached"
+				break
+			}
+			if status = "error"; errors.Is(err, ErrQuota) {
+				status = "quota"
+			}
+			s.warnAutomaticFailure(entry.viewer, entry.key.title, entry.key.lang, &match, err)
+			if ctx.Err() != nil {
+				break
 			}
 		}
 	}
+	s.log.Info("automatic subtitle", "viewer", entry.viewer, "key", entry.key.title, "language", entry.key.lang, "status", status)
 	_ = budget.Finish(ctx, a, status)
 }
 
