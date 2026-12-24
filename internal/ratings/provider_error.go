@@ -2,7 +2,9 @@ package ratings
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -23,6 +25,11 @@ type ProviderError struct {
 	Provider string
 	Code     ProviderErrorCode
 	RetryAt  time.Time
+	// Reason says what went wrong with an unavailable provider, for the log.
+	Reason string
+	// Unusable marks a reply that arrived but holds no usable answer. It can
+	// concern this title alone, unlike a failed connection.
+	Unusable bool
 }
 
 func (e *ProviderError) Name() string {
@@ -44,6 +51,20 @@ func (e *ProviderError) Error() string {
 	default:
 		return "Couldn't get ratings from " + name + ". Ether will try again later."
 	}
+}
+
+func unusableReply(provider, reason string) *ProviderError {
+	return &ProviderError{Provider: provider, Code: ProviderUnavailable, Reason: reason, Unusable: true}
+}
+
+// connectionFailed keeps the cause and drops the request URL around it,
+// which carries the API key.
+func connectionFailed(provider string, err error) *ProviderError {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		err = ue.Err
+	}
+	return &ProviderError{Provider: provider, Code: ProviderUnavailable, Reason: err.Error()}
 }
 
 func providerMessage(provider, message string) ProviderErrorCode {

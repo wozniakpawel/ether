@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/url"
@@ -66,6 +67,7 @@ type Options struct {
 	// given one; Run looks a few of them up each cycle (Backfill). Nil
 	// disables the backfill.
 	Unrated func(ctx context.Context, after core.RatingKey, limit int) ([]core.Title, error)
+	Log     *slog.Logger
 }
 
 type Service struct {
@@ -92,6 +94,9 @@ type Service struct {
 func New(db *sql.DB, o Options) *Service {
 	if o.Now == nil {
 		o.Now = time.Now
+	}
+	if o.Log == nil {
+		o.Log = slog.Default()
 	}
 	if o.Client == nil {
 		o.Client = egress.Client(egress.CapMetadata, 15*time.Second)
@@ -591,15 +596,15 @@ func (s *Service) fetchProvider(ctx context.Context, t *core.Title, provider, ap
 		if ctx.Err() != nil {
 			return providerReply{}, ctx.Err()
 		}
-		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
+		return providerReply{}, connectionFailed(provider, e)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 500 {
-		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
+		return providerReply{}, unusableReply(provider, fmt.Sprintf("HTTP %d", resp.StatusCode))
 	}
 	data, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if readErr != nil && resp.StatusCode != http.StatusTooManyRequests {
-		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
+		return providerReply{}, connectionFailed(provider, readErr)
 	}
 	now := s.o.Now()
 	if err := providerResponseError(provider, resp, data, now); err != nil {
@@ -614,7 +619,7 @@ func (s *Service) fetchProvider(ctx context.Context, t *core.Title, provider, ap
 		return reply, nil
 	}
 	if resp.StatusCode != http.StatusOK {
-		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
+		return providerReply{}, unusableReply(provider, fmt.Sprintf("HTTP %d", resp.StatusCode))
 	}
 	if provider == "omdb" {
 		reply.badges, reply.certification, e = parseOMDb(data)
@@ -622,7 +627,7 @@ func (s *Service) fetchProvider(ctx context.Context, t *core.Title, provider, ap
 		reply.badges, reply.certification, e = parseMDBList(data)
 	}
 	if e != nil {
-		return providerReply{}, &ProviderError{Provider: provider, Code: ProviderUnavailable}
+		return providerReply{}, unusableReply(provider, e.Error())
 	}
 	return reply, nil
 }

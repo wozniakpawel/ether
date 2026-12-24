@@ -35,7 +35,7 @@ func discoveryLibraryAllowed(vis experience.Visibility) func(context.Context, *c
 }
 
 func (a *App) buildDiscovery() {
-	a.ratings = ratings.New(a.db, ratings.Options{Sealer: a.cfg, Certification: a.catalog.ApplyProviderCertification, Unrated: a.catalog.UnratedTitles, PosterSources: a.explicitPosterRatings})
+	a.ratings = ratings.New(a.db, ratings.Options{Sealer: a.cfg, Certification: a.catalog.ApplyProviderCertification, Unrated: a.catalog.UnratedTitles, PosterSources: a.explicitPosterRatings, Log: a.log.With("component", "ratings")})
 	var sourceResolver core.Resolver
 	var sourceEngine core.Engine
 	var sourceCache core.CacheProvenanceRecorder

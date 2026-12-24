@@ -2,6 +2,7 @@ package ratings
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -25,12 +26,30 @@ type queueRetry struct {
 type maintenanceLookup struct{}
 
 // RefreshMissing refreshes one batch within the caller's maintenance context.
-// A failed title remains next in line for the next tick.
+// A title whose reply is unusable is passed over until the scan comes round
+// again; the run fails only if no title got an answer. Any other failure ends
+// the run and leaves the title next in line for the next tick.
 func (s *Service) RefreshMissing(ctx context.Context) error {
-	return s.backfill(ctx, func(t core.Title) (bool, error) {
+	var unusable error
+	answered := false
+	err := s.backfill(ctx, func(t core.Title) (bool, error) {
 		_, err := s.Refresh(context.WithValue(ctx, maintenanceLookup{}, true), &t)
+		var failure *ProviderError
+		if ctx.Err() == nil && errors.As(err, &failure) && failure.Code == ProviderUnavailable {
+			s.o.Log.Warn("ratings lookup failed", "title", int64(t.Key), "imdb", t.IDs.IMDB, "tmdb", t.IDs.TMDB,
+				"provider", failure.Name(), "reason", failure.Reason)
+			if failure.Unusable {
+				unusable = err
+				return true, nil
+			}
+		}
+		answered = answered || err == nil
 		return err == nil, err
 	})
+	if err == nil && !answered {
+		return unusable
+	}
+	return err
 }
 
 // Backfill submits one batch to the title queue.
