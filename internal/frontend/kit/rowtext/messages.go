@@ -44,6 +44,8 @@ var messages = [...]extend.Text{
 	extend.T("{row}: Waiting for a stream"),
 	extend.T("{name}: Now available"),
 	extend.T("{name}: Waiting for a stream"),
+	extend.T("{name}: Movies"),
+	extend.T("{name}: Shows"),
 	extend.T("Watchlist"),
 	extend.T("Acclaimed & Unseen"),
 	extend.T("Acclaimed {genre}"),

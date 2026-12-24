@@ -63,6 +63,12 @@ func (i *instance) personalTitlePage(r *http.Request, v *frontend.Viewer, shelf 
 // collection's own order, without watched titles when the row hides them.
 func (i *instance) personalCollectionPage(ctx context.Context, v *frontend.Viewer, dev frontend.Device, shelf personalShelf, key frontend.RatingKey, q frontend.ItemQuery) (frontend.Page, error) {
 	q.Sort, q.Desc, q.CollectionSortTerms = "", false, nil
+	if shelf.only != "" {
+		if !q.MatchesItemTypes(frontend.Title{Type: shelf.only}) {
+			return frontend.Page{}, nil
+		}
+		q.Types, q.UnservedTypes = []frontend.MediaType{shelf.only}, nil
+	}
 	if shelf.row.Layout.HideWatched {
 		if q.Watched != nil && *q.Watched {
 			return frontend.Page{}, nil
@@ -99,7 +105,7 @@ func (i *instance) personalSourceTitles(ctx context.Context, v *frontend.Viewer,
 			return nil, false, err
 		}
 		for _, key := range page.Keys {
-			if title, ok := page.Titles[key]; ok {
+			if title, ok := page.Titles[key]; ok && (shelf.only == "" || personalMediaType(title) == shelf.only) {
 				titles = append(titles, title)
 			}
 		}
@@ -132,6 +138,20 @@ func (i *instance) measurePersonalShelf(ctx context.Context, v *frontend.Viewer,
 		if err == nil && page.Total > 0 {
 			shelf.count = page.Total
 		}
+		if len(shelf.parts) == 0 {
+			return
+		}
+		counts := map[frontend.MediaType]int{}
+		for _, part := range shelf.parts {
+			half := *shelf
+			half.only = part.Type
+			page, err := i.personalCollectionPage(ctx, v, dev, half, key, frontend.ItemQuery{MediaBrowserTypes: true, Limit: 1})
+			if err != nil {
+				return
+			}
+			counts[part.Type] = page.Total
+		}
+		setPersonalKinds(v, shelf, counts)
 		return
 	}
 	if !personalWatchlist(*shelf) {
@@ -140,10 +160,7 @@ func (i *instance) measurePersonalShelf(ctx context.Context, v *frontend.Viewer,
 	if counter, ok := i.host.Experience.(frontend.WatchlistCounter); ok {
 		total, err := counter.WatchlistCount(ctx, v, shelf.row.Layout.HideWatched)
 		if err == nil && total.Movies+total.Shows > 0 {
-			shelf.count, shelf.kind = total.Movies+total.Shows, "movies"
-			if total.Movies == 0 {
-				shelf.kind = "tvshows"
-			}
+			setPersonalKinds(v, shelf, map[frontend.MediaType]int{frontend.TypeMovie: total.Movies, frontend.TypeShow: total.Shows})
 		}
 		if !errors.Is(err, frontend.ErrNotAvailable) {
 			return
@@ -151,6 +168,20 @@ func (i *instance) measurePersonalShelf(ctx context.Context, v *frontend.Viewer,
 	}
 	titles, ok, err := i.personalSourceTitles(ctx, v, dev, *shelf)
 	if err == nil && ok && len(titles) > 0 {
-		shelf.count, shelf.kind = len(titles), personalCollectionType(titles)
+		setPersonalKinds(v, shelf, personalKindCounts(titles))
 	}
+}
+
+// setPersonalKinds sizes a Home folder and its parts by what it holds of each
+// kind.
+func setPersonalKinds(v *frontend.Viewer, shelf *personalShelf, counts map[frontend.MediaType]int) {
+	films, series := counts[frontend.TypeMovie], counts[frontend.TypeShow]
+	if films+series == 0 {
+		return
+	}
+	shelf.count, shelf.kind = films+series, "movies"
+	if films == 0 {
+		shelf.kind = "tvshows"
+	}
+	splitPersonalRow(v.ID, shelf.row.ID, shelf, counts)
 }

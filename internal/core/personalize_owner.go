@@ -90,6 +90,9 @@ type HomeRow struct {
 	// ExplicitLibrary reports whether the row's page rule explicitly selected
 	// its libraries rather than fanning out across all libraries.
 	ExplicitLibrary bool `json:"-"`
+	// Picked reports whether Ether chose the row for a "Picked by Ether"
+	// page row.
+	Picked bool `json:"-"`
 	// Layer says whose placement applied: everyone, viewer or ether.
 	Layer string `json:"layer,omitempty"`
 	// Mode is the effective placement (pinned, show, auto) of a page row.

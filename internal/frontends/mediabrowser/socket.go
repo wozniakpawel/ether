@@ -236,9 +236,7 @@ func (i *instance) socket(w http.ResponseWriter, r *http.Request) {
 				if len(event.RowIDs) > 0 {
 					folders := make([]string, 0, len(event.RowIDs))
 					for _, rowID := range event.RowIDs {
-						if folder, err := ids.GUID(ids.View, personalViewNumber(event.ViewerID, rowID)); err == nil {
-							folders = append(folders, folder)
-						}
+						folders = append(folders, i.personalRowFolders(r, event.ViewerID, rowID)...)
 					}
 					data["ItemsAdded"] = []string{}
 					data["ItemsUpdated"] = []string{id}

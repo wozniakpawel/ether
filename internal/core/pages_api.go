@@ -33,6 +33,9 @@ type RowPresentation struct {
 	// ExplicitLibrary marks a per-library row whose page rule explicitly
 	// named its libraries rather than fanning out across all libraries.
 	ExplicitLibrary bool `json:"-"`
+	// Picked marks a row Ether chose for a "Picked by Ether" page row. RowID
+	// is then that page row, not a row whose source the owner chose.
+	Picked bool `json:"-"`
 	// Experience is the row library's experience (watch, listen, read,
 	// gallery, live); "" is watch.
 	Experience string `json:"experience,omitempty"`
