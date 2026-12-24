@@ -633,6 +633,9 @@ type Host struct {
 	// the viewer chose. The input is not modified. Nil means every viewer
 	// reads the catalogue language.
 	ViewerTitles func(context.Context, *Viewer, []Title) []Title
+	// ViewerLanguage is the language the viewer chose for titles, or "" for one
+	// who follows the server.
+	ViewerLanguage func(context.Context, *Viewer) string
 	// ViewerGenres maps a title's genre names to the names the viewer reads,
 	// for display only: filters, ids and links keep the title's own names. A
 	// name that is not in the map is shown as it is. The map is read only.

@@ -107,4 +107,15 @@ func TestOpenedDetailAsksForTheAppsLanguage(t *testing.T) {
 	if asked != "pl-PL,pl;q=0.9" {
 		t.Fatalf("header asked for in %q", asked)
 	}
+	choice := "de-DE"
+	i.host.ViewerLanguage = func(context.Context, *frontend.Viewer) string { return choice }
+	i.applyOpenedDetail(req, &frontend.Viewer{ID: 1}, map[string]any{}, frontend.Title{Key: 1})
+	if asked != "de-DE" {
+		t.Fatalf("header asked for in %q, want the viewer's choice", asked)
+	}
+	choice = ""
+	i.applyOpenedDetail(req, &frontend.Viewer{ID: 1}, map[string]any{}, frontend.Title{Key: 1})
+	if asked != "pl-PL,pl;q=0.9" {
+		t.Fatalf("header asked for in %q, want the app's language", asked)
+	}
 }

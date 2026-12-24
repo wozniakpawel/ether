@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"cmp"
 	"net/http"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -71,7 +72,13 @@ func (i *instance) applyOpenedDetail(r *http.Request, viewer *frontend.Viewer, i
 	if !ok || r == nil || viewer == nil {
 		return
 	}
-	facts := source.DetailFacts(frontend.WithReaderLanguage(r.Context(), device(r).Language), viewer, title)
+	// The header stands beside the title and description, so the language
+	// chosen for those comes before the app's.
+	language := device(r).Language
+	if i.host.ViewerLanguage != nil {
+		language = cmp.Or(i.host.ViewerLanguage(r.Context(), viewer), language)
+	}
+	facts := source.DetailFacts(frontend.WithReaderLanguage(r.Context(), language), viewer, title)
 	applyDetailHeader(item, facts.Header)
 	applyRatingFacts(item, facts)
 }
