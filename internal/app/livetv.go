@@ -208,8 +208,15 @@ func (a *App) catchUpTitleAdmission(ctx context.Context, viewer *core.User, live
 	if a.catalog == nil {
 		return "0=1", nil, nil
 	}
+	filters := a.titlePolicyFilters(viewer, liveRating, core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode)
+	return a.catalog.CatchUpTitleAdmission(core.WithCatalogViewer(ctx, viewer), key, filters)
+}
+
+// titlePolicyFilters compiles the viewer's library, rating, block and share
+// limits, one filter per kind the viewer may see.
+func (a *App) titlePolicyFilters(viewer *core.User, liveRating string, types ...core.MediaType) []core.Filter {
 	var filters []core.Filter
-	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode} {
+	for _, typ := range types {
 		section := core.LibraryShows
 		shareType := core.TypeShow
 		if typ == core.TypeMovie {
@@ -232,7 +239,7 @@ func (a *App) catchUpTitleAdmission(ctx context.Context, viewer *core.User, live
 		}
 		filters = append(filters, filter)
 	}
-	return a.catalog.CatchUpTitleAdmission(core.WithCatalogViewer(ctx, viewer), key, filters)
+	return filters
 }
 
 // liveTitlesRestricted reports whether the title policy behind safety.Allowed

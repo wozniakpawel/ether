@@ -144,7 +144,7 @@ type Options struct {
 	Users UserSource
 	// Collections supplies owner-designed collection rows.
 	Collections core.CollectionLayoutSource
-	// CollectionTitlesWatched selects the viewer's unwatched window in curated Home rows.
+	// CollectionTitlesWatched selects the viewer's unwatched window in collection Home rows.
 	CollectionTitlesWatched core.TitleWatchLookup
 	LLM                     recommend.LLMSource
 	Trakt                   recommend.TraktSource

@@ -308,7 +308,7 @@ func (i *instance) fillPersonalShelvesLocked(key string, gen personalHomeStamp, 
 				// does for those who wait for it, without what the viewer
 				// may not see now. Later requests get a new one.
 				var err error
-				if shelves, err = i.allowedShelves(ctx, &viewer, shelves); err != nil {
+				if shelves, err = i.allowedShelves(ctx, &viewer, dev, shelves); err != nil {
 					return nil
 				}
 			}
@@ -685,7 +685,7 @@ func (i *instance) RefreshPersonalHome(userID int64) {
 
 // allowedShelves takes the titles out of shelves that the viewer may not see
 // now, and the shelves that nothing is left of.
-func (i *instance) allowedShelves(ctx context.Context, v *frontend.Viewer, shelves []personalShelf) ([]personalShelf, error) {
+func (i *instance) allowedShelves(ctx context.Context, v *frontend.Viewer, dev frontend.Device, shelves []personalShelf) ([]personalShelf, error) {
 	var keys []frontend.RatingKey
 	seen := map[frontend.RatingKey]bool{}
 	for _, shelf := range shelves {
@@ -703,7 +703,8 @@ func (i *instance) allowedShelves(ctx context.Context, v *frontend.Viewer, shelv
 	if !ok {
 		return nil, frontend.ErrNotAvailable
 	}
-	titles, err := reader.BatchTitles(frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(frontend.WithFreshRequestMemo(reqmemo.Detach(ctx)))), v, keys)
+	ctx = frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(frontend.WithFreshRequestMemo(reqmemo.Detach(ctx))))
+	titles, err := reader.BatchTitles(ctx, v, keys)
 	if err != nil {
 		return nil, err
 	}
@@ -713,7 +714,7 @@ func (i *instance) allowedShelves(ctx context.Context, v *frontend.Viewer, shelv
 	}
 	var out []personalShelf
 	for _, shelf := range shelves {
-		if len(shelf.titles) > 0 {
+		if shown := len(shelf.titles); shown > 0 {
 			shelf.titles = slices.DeleteFunc(slices.Clone(shelf.titles), func(t frontend.Title) bool { return !allowed[t.Key] })
 			shelf.row.Items = slices.DeleteFunc(slices.Clone(shelf.row.Items), func(t frontend.Title) bool { return !allowed[t.Key] })
 			shelf.row.Entries = slices.DeleteFunc(slices.Clone(shelf.row.Entries), func(e frontend.RowEntry) bool {
@@ -722,8 +723,10 @@ func (i *instance) allowedShelves(ctx context.Context, v *frontend.Viewer, shelv
 			if len(shelf.titles) == 0 && personalCollectionCount(shelf.row)+personalPlaylistCount(shelf.row) == 0 {
 				continue
 			}
-			if personalCollectionCount(shelf.row)+personalPlaylistCount(shelf.row) == 0 {
+			if len(shelf.titles) < shown && personalCollectionCount(shelf.row)+personalPlaylistCount(shelf.row) == 0 {
+				// The folder may hold more than the row shows.
 				shelf.count = len(shelf.titles)
+				i.measurePersonalShelf(ctx, v, dev, &shelf)
 			}
 		}
 		out = append(out, shelf)
@@ -739,7 +742,11 @@ func (i *instance) loadPersonalShelves(ctx context.Context, v *frontend.Viewer, 
 	if err != nil {
 		return nil
 	}
-	return shelvesFromRows(v, rows, frontend.PlacementHome, "")
+	shelves := shelvesFromRows(v, rows, frontend.PlacementHome, "")
+	for n := range shelves {
+		i.measurePersonalShelf(ctx, v, dev, &shelves[n])
+	}
+	return shelves
 }
 
 func shelvesFromRows(v *frontend.Viewer, rows []frontend.Row, placement frontend.Placement, viewID string) []personalShelf {
@@ -953,13 +960,6 @@ func personalSeed(title string, prefixes ...string) (string, bool) {
 	return "", false
 }
 
-func personalChildCount(shelf personalShelf) int {
-	if len(shelf.titles) > 0 {
-		return len(shelf.titles)
-	}
-	return shelf.count
-}
-
 func personalCollectionType(titles []frontend.Title) string {
 	shows := 0
 	for _, title := range titles {
@@ -991,6 +991,8 @@ func mayReuseStalePersonalFolders(v *frontend.Viewer) bool {
 // personalByNumber reads one folder with its titles. While a build runs it
 // answers from the titles of the last one, and a folder without any waits for
 // the build: an empty page would tell the client the folder has nothing in it.
+// Clients remember folder ids, so a folder this client is not listed answers as
+// a missing one.
 func (i *instance) personalByNumber(r *http.Request, v *frontend.Viewer, number int64) (personalShelf, bool) {
 	read := func(ctx context.Context, wait time.Duration) (shelf personalShelf, found, current bool) {
 		shelves := i.loadedPersonalShelvesWithin(ctx, v, device(r), wait)
@@ -998,13 +1000,13 @@ func (i *instance) personalByNumber(r *http.Request, v *frontend.Viewer, number 
 		if !current && mayReuseStalePersonalFolders(v) {
 			shelves = i.heldPersonalShelves(ctx, v, device(r))
 		}
-		shelf, found = findPersonalShelf(shelves, number)
+		shelf, found = findPersonalShelf(i.personalViewShelves(r, shelves), number)
 		return shelf, found, current
 	}
 	shelf, found, current := read(r.Context(), personalConfigurationWait)
 	// A Home build holds one of the few slots the shelf build needs too, so it
 	// waits before it takes its slot (buildMediaHome).
-	if found || current || frontend.FullHomeBuild(r.Context()) {
+	if found || current || frontend.FullHomeBuild(r.Context()) || i.unlistedPersonalFolder(r, v, number) {
 		return shelf, found
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), personalFolderWait)
@@ -1027,11 +1029,26 @@ func (i *instance) personalByNumber(r *http.Request, v *frontend.Viewer, number 
 func (i *instance) personalFolderByNumber(r *http.Request, v *frontend.Viewer, number int64) (personalShelf, bool) {
 	if mayReuseStalePersonalFolders(v) {
 		shelves, _ := i.previousPersonalShelves(r.Context(), v, device(r))
-		if shelf, ok := findPersonalShelf(shelves, number); ok {
+		if shelf, ok := findPersonalShelf(i.personalViewShelves(r, shelves), number); ok {
 			return shelf, true
 		}
 	}
 	return i.personalByNumber(r, v, number)
+}
+
+// unlistedPersonalFolder reports a folder in the viewer's last list that this
+// client is not listed, so a read of it need not wait for a newer list. The
+// last list decides only for a viewer who may be answered from it.
+func (i *instance) unlistedPersonalFolder(r *http.Request, v *frontend.Viewer, number int64) bool {
+	if !mayReuseStalePersonalFolders(v) {
+		return false
+	}
+	shelves, _ := i.previousPersonalShelves(r.Context(), v, device(r))
+	if _, known := findPersonalShelf(shelves, number); !known {
+		return false
+	}
+	_, listed := findPersonalShelf(i.personalViewShelves(r, shelves), number)
+	return !listed
 }
 
 // heldPersonalShelves are the shelves of this device's last build, finished or
@@ -1210,7 +1227,7 @@ func (i *instance) personalFolder(r *http.Request, v *frontend.Viewer, shelf per
 	item := map[string]any{
 		"Id": shelf.wireID, "Name": name, "Type": "CollectionFolder", "CollectionType": i.collectionTypeDTO(shelf.kind),
 		"IsFolder": true, "ServerId": i.info.ID, "SortName": name, "DisplayPreferencesId": shelf.wireID,
-		"CanDelete": false, "CanDownload": false, "ProviderIds": map[string]string{}, "ChildCount": personalChildCount(shelf),
+		"CanDelete": false, "CanDownload": false, "ProviderIds": map[string]string{}, "ChildCount": shelf.count,
 	}
 	if i.protocol == "emby" {
 		i.embyViewDTO(item)
@@ -1218,7 +1235,7 @@ func (i *instance) personalFolder(r *http.Request, v *frontend.Viewer, shelf per
 	if i.protocol == "jellyfin" {
 		i.jellyfinCollectionFolder(item, shelf.wireID)
 		item["ParentId"] = jellyfinRootID()
-		item["ChildCount"] = personalChildCount(shelf)
+		item["ChildCount"] = shelf.count
 	}
 	return item
 }
@@ -1264,10 +1281,16 @@ func personalShelfKeys(shelf personalShelf) []frontend.RatingKey {
 	return keys
 }
 
-func (i *instance) personalTitlePage(r *http.Request, v *frontend.Viewer, shelf personalShelf, q frontend.ItemQuery) ([]frontend.Title, int, error) {
+// personalSetFilter reports a filter answered by MatchTitleSet.
+func personalSetFilter(f frontend.Filter) bool {
+	return f.Person != 0 || len(f.Credits) > 0 || len(f.Genres) > 0 || f.Studio != "" || len(f.Studios) > 0 || len(f.Tags) > 0 || len(f.TagNames) > 0 || f.YearFrom != 0 || f.YearTo != 0 || len(f.Years) > 0 || len(f.ContentRatings) > 0
+}
+
+// personalRowPage pages the titles the row itself shows.
+func (i *instance) personalRowPage(r *http.Request, v *frontend.Viewer, shelf personalShelf, q frontend.ItemQuery) ([]frontend.Title, int, error) {
 	titles := append([]frontend.Title(nil), shelf.titles...)
 	f := q.Filter
-	if f.Person != 0 || len(f.Credits) > 0 || len(f.Genres) > 0 || f.Studio != "" || len(f.Studios) > 0 || len(f.Tags) > 0 || len(f.TagNames) > 0 || f.YearFrom != 0 || f.YearTo != 0 || len(f.Years) > 0 || len(f.ContentRatings) > 0 {
+	if personalSetFilter(f) {
 		reader, ok := i.host.Experience.(frontend.TitleSetFilterReader)
 		if !ok {
 			return nil, 0, nil
@@ -1691,7 +1714,7 @@ func (i *instance) writePersonalActivity(w http.ResponseWriter, r *http.Request,
 		i.writePersonalPlaylists(w, r, shelf, q, true)
 		return
 	}
-	page, total, err := i.personalTitlePage(r, v, shelf, q)
+	page, total, err := i.personalRowPage(r, v, shelf, q)
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 		return

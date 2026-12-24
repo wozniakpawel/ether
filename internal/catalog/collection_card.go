@@ -283,10 +283,24 @@ func (c *Catalog) sortedCollectionMembers(ctx context.Context, query core.Browse
 	view.CatalogViewerID = 0
 	viewType := view.Type
 	view.Type = ""
+	// The members already passed the viewer's browse filter, so a watched
+	// state on its own only needs its own predicate.
+	var watched *core.FilterGroup
+	if g := view.Group; g != nil && (watchedOnly(*g) || unwatchedOnly(*g)) {
+		watched, view.Group = g, nil
+	}
 	if reflect.ValueOf(view).IsZero() {
 		if viewType != "" {
 			members = "SELECT * FROM (" + members + ") capped WHERE capped.type=?"
 			args = append(args, viewType)
+		}
+		if watched != nil {
+			where, bind, err := c.compileBrowseGroup(ctx, watched, "t", 0, viewType)
+			if err != nil {
+				return core.Page{}, err
+			}
+			members = "SELECT capped.* FROM (" + members + ") capped" + c.orderedJoin() + "catalog_titles t ON t.key=capped.key WHERE " + where
+			args = append(args, bind...)
 		}
 	} else {
 		where, bind, err := c.browseWhereMode(ctx, c.viewerPaging(ctx, query.Filter), releaseMode == "mixed" || releaseMode == "upcoming")

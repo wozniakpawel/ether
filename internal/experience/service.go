@@ -67,9 +67,12 @@ type ServiceDeps struct {
 	BuiltinNative       func(core.MediaType) string
 
 	// BeginPeopleRead supplies fresh, fenced policy facts for the optional People API.
-	BeginPeopleRead       func(context.Context, *core.User) (PeopleRead, error)
-	FavoriteKeysPage      func(context.Context, *core.User, int, int) ([]core.RatingKey, bool, error)
-	WatchlistPage         func(context.Context, *core.User, int, int, string) (frontend.PersonalListPage, error)
+	BeginPeopleRead  func(context.Context, *core.User) (PeopleRead, error)
+	FavoriteKeysPage func(context.Context, *core.User, int, int) ([]core.RatingKey, bool, error)
+	WatchlistPage    func(context.Context, *core.User, int, int, string) (frontend.PersonalListPage, error)
+	// WatchlistCount counts WatchlistPage's titles by kind, or the unwatched
+	// ones. The titles it returns are allowed but not counted, and may be watched.
+	WatchlistCount        func(context.Context, *core.User, bool) (map[core.MediaType]int, []core.Title, error)
 	NotInterestedKeysPage func(context.Context, *core.User, int, int) ([]core.RatingKey, bool, error)
 	NotInterestedEntry    func(context.Context, *core.User, core.RatingKey) (frontend.NotInterestedEntry, error)
 	NotInterestedSource   func(context.Context, *core.User) ([]frontend.NotInterestedEntry, error)

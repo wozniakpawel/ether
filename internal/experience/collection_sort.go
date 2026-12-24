@@ -17,8 +17,11 @@ type sortedCollectionSource interface {
 func (s *Service) indexedCollectionSort(ctx context.Context, v *core.User, key core.RatingKey, q frontend.ItemQuery, scope core.Filter) (core.Collection, core.Page, bool, error) {
 	source, ok := s.d.Collections.(sortedCollectionSource)
 	if !ok || q.Sort == "" && !q.Desc && !q.MediaBrowserTypes || q.StartAt != 0 || q.AdjacentTo != 0 || q.Limit <= 0 ||
-		q.FilterByProviderIDs || q.Watched != nil || q.Favorite != nil || q.Resumable || q.Level != "" || q.Role != "" || q.Season != nil ||
+		q.FilterByProviderIDs || q.Favorite != nil || q.Resumable || q.Level != "" || q.Role != "" || q.Season != nil ||
 		len(q.ExcludedTypes) != 0 || len(q.UnservedTypes) != 0 || q.RegularEpisodesOnly || !reflect.ValueOf(q.Filter).IsZero() {
+		return core.Collection{}, core.Page{}, false, nil
+	}
+	if q.Watched != nil && (key.Kind() != core.KindSmart || s.watchWritesPending(v)) {
 		return core.Collection{}, core.Page{}, false, nil
 	}
 	if q.MediaBrowserTypes && key.Kind() == core.KindCollection && q.Sort == "" && !q.Desc {
@@ -45,6 +48,7 @@ func (s *Service) indexedCollectionSort(ctx context.Context, v *core.User, key c
 		scope.Type = typ
 	}
 	scope.CatalogViewerID = v.ID
+	scope = withWatched(scope, v, q.Watched)
 	col, page, handled, err := source.SortedCollectionPage(ctx, v, key, core.BrowseQuery{
 		Filter: scope, SortViewerID: v.ID, SortTerms: terms, Desc: q.Desc, Offset: max(q.Offset, 0), Limit: q.Limit,
 	})
@@ -63,7 +67,17 @@ func (s *Service) indexedCollectionSort(ctx context.Context, v *core.User, key c
 	if err == nil && len(page.Items) != before && q.MediaBrowserTypes && q.Sort == "" && !q.Desc {
 		return core.Collection{}, core.Page{}, false, nil
 	}
+	if err == nil && q.Watched != nil && !s.pageStateHolds(ctx, v, page.Items, frontend.ItemQuery{Watched: q.Watched}) {
+		return core.Collection{}, core.Page{}, false, nil
+	}
 	return col, page, true, err
+}
+
+// watchWritesPending reports watch changes the database does not hold yet,
+// which a page or count selected in SQL would miss.
+func (s *Service) watchWritesPending(v *core.User) bool {
+	pending, ok := s.d.State.(pendingWatchKeys)
+	return ok && len(pending.PendingKeys(v.ID)) != 0
 }
 
 func (s *Service) indexedFranchiseMembers(ctx context.Context, v *core.User, key core.RatingKey, q frontend.ItemQuery) (core.Collection, core.Page, bool, error) {

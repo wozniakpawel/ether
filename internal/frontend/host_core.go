@@ -521,6 +521,7 @@ func ReportDetailPending(ctx context.Context, key RatingKey, fields ...string) {
 
 var IsWatchlistHub = core.IsWatchlistHub
 var WatchlistHubAvailable = core.WatchlistHubAvailable
+var WatchlistHubComing = core.WatchlistHubComing
 
 // HLSMasterRungs selects the HLS variants a player can switch between.
 var HLSMasterRungs = core.HLSMasterRungs

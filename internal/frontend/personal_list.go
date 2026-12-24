@@ -24,3 +24,20 @@ type PersonalListPage struct {
 type PersonalListReader interface {
 	PersonalList(context.Context, *Viewer, Device, PersonalList, PageQuery) (PersonalListPage, error)
 }
+
+// TitlesWatchedReader reports which titles a viewer has fully watched: a
+// played movie, or a show with every aired episode played.
+type TitlesWatchedReader interface {
+	TitlesWatched(context.Context, *Viewer, []Title) (map[RatingKey]bool, error)
+}
+
+// WatchlistTotals counts a watchlist's movies and shows. Saved seasons and
+// episodes count as shows.
+type WatchlistTotals struct{ Movies, Shows int }
+
+// WatchlistCounter counts the titles PersonalList pages of a watchlist without
+// reading them, or only those the viewer has not finished. ErrNotAvailable
+// means the list has to be read.
+type WatchlistCounter interface {
+	WatchlistCount(ctx context.Context, viewer *Viewer, unwatched bool) (WatchlistTotals, error)
+}

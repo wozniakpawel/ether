@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -101,7 +102,7 @@ func (s *Service) layoutStoredRow(ctx context.Context, user *core.User, row *spe
 	if !visible(row, user) {
 		return nil, core.ErrNotFound
 	}
-	keys, err := s.layoutRowKeys(ctx, user, row, false)
+	keys, err := s.layoutRowKeys(ctx, user, row, rowItems+1)
 	if err != nil {
 		return nil, err
 	}
@@ -110,12 +111,14 @@ func (s *Service) layoutStoredRow(ctx context.Context, user *core.User, row *spe
 	})
 }
 
-func (s *Service) layoutRowKeys(ctx context.Context, user *core.User, row *specRow, wholePool bool) ([]core.RatingKey, error) {
+// layoutRowKeys lists the row's members in order. A plain collection reads
+// only the first limit keys; any other one hydrates and filters its whole list.
+func (s *Service) layoutRowKeys(ctx context.Context, user *core.User, row *specRow, limit int) ([]core.RatingKey, error) {
 	rctx, rcancel := context.WithTimeout(ctx, homeRowWait)
 	defer rcancel()
 	_, hasScopes := core.CollectionRowScopesFrom(ctx)
-	if !wholePool && core.PublishedCollectionReads(ctx) && !hasScopes && s.plainMemberViewer(user) && s.plainPersistedMembers(row) {
-		return s.mirror.CollectionMemberPrefix(rctx, row.id, rowItems+1)
+	if core.PublishedCollectionReads(ctx) && !hasScopes && s.plainMemberViewer(user) && s.plainPersistedMembers(row) {
+		return s.mirror.CollectionMemberPrefix(rctx, row.id, limit)
 	}
 	return s.serve(rctx, row, user, !core.PublishedCollectionReads(ctx))
 }
@@ -142,7 +145,7 @@ func buildLayoutRow(ctx context.Context, row *specRow, keys []core.RatingKey, lo
 	return &core.CollectionRow{Hub: hub, CollectionID: row.publicID(), Scoped: scoped}, nil
 }
 
-// LayoutUnwatchedHomeRow selects a curated Home row from its published pool
+// LayoutUnwatchedHomeRow selects a collection's Home row from its built pool
 // before applying the shelf window. The second return value distinguishes a
 // fully watched row from one that should keep its ordinary layout.
 func (s *Service) LayoutUnwatchedHomeRow(ctx context.Context, user *core.User, id string, watched core.TitleWatchLookup) (*core.CollectionRow, bool, error) {
@@ -153,13 +156,12 @@ func (s *Service) LayoutUnwatchedHomeRow(ctx context.Context, user *core.User, i
 	if err != nil {
 		return nil, false, err
 	}
-	template := homeQualityDraft(row.spec.TemplateID)
-	if !visible(row, user) || template == nil || row.spec.MediaType != template.MediaType || row.lastBuilt.IsZero() {
+	if !visible(row, user) || row.lastBuilt.IsZero() {
 		return nil, false, nil
 	}
 	ctx, cancel := context.WithTimeout(core.WithPublishedCollectionReads(core.WithLocalResponse(ctx)), homeRowWait)
 	defer cancel()
-	keys, err := s.layoutRowKeys(ctx, user, row, true)
+	keys, err := s.layoutRowKeys(ctx, user, row, maxMembers)
 	if err != nil || len(keys) == 0 {
 		return nil, false, err
 	}
@@ -167,10 +169,24 @@ func (s *Service) LayoutUnwatchedHomeRow(ctx context.Context, user *core.User, i
 	const watchBatch = 2 * rowItems
 	unwatched := make([]core.RatingKey, 0, min(len(keys), watchBatch))
 	selected := make(map[core.RatingKey]core.Title, cap(unwatched))
-	for from := 0; from < len(keys); from += watchBatch {
+	// A mixed row has a window for each kind (rowPageKeys).
+	kind := func(key core.RatingKey) core.KeyKind {
+		if k := key.Kind(); row.spec.MediaType == MediaMixed && (k == core.KindMovie || k == core.KindShow) {
+			return k
+		}
+		return 0
+	}
+	kept := map[core.KeyKind]int{}
+	for batch := range slices.Chunk(keys, watchBatch) {
 		// The common case needs one batch. Keep walking when the viewer
 		// has watched its leading titles or a library may match later keys.
-		titles, err := s.memberTitles(ctx, keys[from:min(from+watchBatch, len(keys))], false)
+		if !scoped {
+			batch = slices.DeleteFunc(slices.Clone(batch), func(key core.RatingKey) bool { return kept[kind(key)] > rowItems })
+			if len(batch) == 0 {
+				continue
+			}
+		}
+		titles, err := s.memberTitles(ctx, batch, false)
 		if err != nil {
 			return nil, false, err
 		}
@@ -182,10 +198,8 @@ func (s *Service) LayoutUnwatchedHomeRow(ctx context.Context, user *core.User, i
 			if !seen[title.Key] {
 				unwatched = append(unwatched, title.Key)
 				selected[title.Key] = title
+				kept[kind(title.Key)]++
 			}
-		}
-		if !scoped && len(unwatched) > rowItems {
-			break
 		}
 	}
 	out, err := buildLayoutRow(ctx, row, unwatched, func(_ context.Context, keys []core.RatingKey) ([]core.Title, error) {

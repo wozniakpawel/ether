@@ -175,6 +175,49 @@ func TestKnownHomeFolderAnswersDuringRebuild(t *testing.T) {
 	}
 }
 
+// Infuse has its own Continue Watching, so it is not listed that folder.
+func TestUnlistedHomeFolderIsMissingDuringRebuild(t *testing.T) {
+	for _, surface := range []frontend.Frontend{Jellyfin{MachineID: "test"}, Emby{MachineID: "test"}} {
+		t.Run(string(surface.Describe().ID), func(t *testing.T) {
+			s := newHomeFolderServer(t, surface, frontend.Host{})
+			continuing := homeFolderRow("home.continue", "Continue Watching")
+			continuing.Purpose, continuing.Layout.Present.RowID = frontend.RowContinue, "row-continue"
+			s.setRows(false, continuing, homeFolderRow("home.films", "Trending Films"))
+			films := homeFolderID(t, 1, "home.films")
+			s.want("/Items?ParentId="+films, "In Trending Films")
+
+			unlisted := func(when string, viewer int64, token string) {
+				t.Helper()
+				id := homeFolderID(t, viewer, "home.continue")
+				if w := s.get(token, "/Items/"+id); w.Code != http.StatusNotFound {
+					t.Errorf("%s: %s's folder = %d %s, want 404", when, token, w.Code, w.Body)
+				}
+				for _, path := range []string{"/Items?ParentId=", "/Items/Latest?ParentId="} {
+					if w := s.get(token, path+id); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "In Continue Watching") {
+						t.Errorf("%s: %s%s for %s = %d %s, want it empty", when, path, id, token, w.Code, w.Body)
+					}
+				}
+			}
+			unlisted("current list", 1, "ada")
+			unlisted("current list", 2, "bob")
+
+			release := s.hold()
+			s.revision.Add(1)
+			started := time.Now()
+			unlisted("rebuild", 1, "ada")
+			if took := time.Since(started); took >= personalFolderWait {
+				t.Errorf("unlisted folders waited %s for the rebuild", took)
+			}
+			s.want("/Items/"+films, "Trending Films")
+			s.want("/Items?ParentId="+films, "In Trending Films")
+			s.want("/Items/Latest?ParentId="+films, "In Trending Films")
+			// Only the owner is answered from the last list. Others wait.
+			time.AfterFunc(2*personalConfigurationWait, release)
+			unlisted("rebuild", 2, "bob")
+		})
+	}
+}
+
 func homeFolderUser(t *testing.T) string {
 	t.Helper()
 	id, err := ids.GUID(ids.User, 1)

@@ -35,6 +35,39 @@ func (s *Service) PersonalList(ctx context.Context, viewer *core.Viewer, device 
 	return frontend.PersonalListPage{}, core.ErrNotAvailable
 }
 
+// WatchlistCount is how many titles paging the whole watchlist returns.
+func (s *Service) WatchlistCount(ctx context.Context, viewer *core.Viewer, unwatched bool) (frontend.WatchlistTotals, error) {
+	ctx = s.NoProviderWait(core.WithCatalogViewer(ctx, viewer))
+	v, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return frontend.WatchlistTotals{}, err
+	}
+	if s.d.WatchlistCount == nil || unwatched && s.watchWritesPending(v) {
+		return frontend.WatchlistTotals{}, core.ErrNotAvailable
+	}
+	counts, rest, err := s.d.WatchlistCount(ctx, v, unwatched)
+	if err != nil {
+		return frontend.WatchlistTotals{}, err
+	}
+	total := frontend.WatchlistTotals{Movies: counts[core.TypeMovie], Shows: counts[core.TypeShow]}
+	var seen map[core.RatingKey]bool
+	if unwatched && len(rest) > 0 {
+		if seen, err = s.titlesWatched(ctx, v, rest); err != nil {
+			return frontend.WatchlistTotals{}, err
+		}
+	}
+	for _, title := range rest {
+		switch {
+		case seen[title.Key]:
+		case title.Type == core.TypeShow || title.Type == core.TypeSeason || title.Type == core.TypeEpisode:
+			total.Shows++
+		default:
+			total.Movies++
+		}
+	}
+	return total, nil
+}
+
 func membershipKeyPage(q frontend.PageQuery, keys []core.RatingKey, more bool, err error) (frontend.PersonalListPage, error) {
 	if err != nil {
 		return frontend.PersonalListPage{}, err
@@ -49,4 +82,8 @@ func membershipKeyPage(q frontend.PageQuery, keys []core.RatingKey, more bool, e
 	return page, nil
 }
 
-var _ frontend.PersonalListReader = (*Service)(nil)
+var (
+	_ frontend.PersonalListReader  = (*Service)(nil)
+	_ frontend.TitlesWatchedReader = (*Service)(nil)
+	_ frontend.WatchlistCounter    = (*Service)(nil)
+)

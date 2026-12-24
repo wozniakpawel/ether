@@ -443,7 +443,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	}
 	deps := experience.ServiceDeps{StoredRootSearchPage: a.catalog.StoredRootSearchPage, StoredSearchReady: a.catalog.StoredSearchReady, ResolveTitleAlias: a.catalog.ResolveTitleAlias, ResolveTitleAliases: a.catalog.ResolveTitleAliases, BuiltinNative: libraryDeps.BuiltinNative, LibraryPresentation: libraryDeps.LibraryPresentation, PluginLibraries: libraryDeps.PluginLibraries, BeginPeopleRead: a.beginPeopleRead, FavoriteKeysPage: func(ctx context.Context, u *core.User, offset, limit int) ([]core.RatingKey, bool, error) {
 		return a.favorites.TitleKeysPage(titleContext(ctx), u, offset, limit)
-	}, WatchlistPage: a.watchlistPage(vis), NotInterestedKeysPage: func(ctx context.Context, u *core.User, offset, limit int) ([]core.RatingKey, bool, error) {
+	}, WatchlistPage: a.watchlistPage(vis), WatchlistCount: a.watchlistCount(vis), NotInterestedKeysPage: func(ctx context.Context, u *core.User, offset, limit int) ([]core.RatingKey, bool, error) {
 		return a.notInterestedKeysPage(titleContext(ctx), u, offset, limit)
 	}, NotInterestedEntry: func(ctx context.Context, u *core.User, key core.RatingKey) (frontend.NotInterestedEntry, error) {
 		return a.notInterestedEntry(titleContext(ctx), u, key)

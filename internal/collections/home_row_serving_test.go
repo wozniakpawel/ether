@@ -4,13 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -216,6 +219,52 @@ func TestCustomAllowedLibraryViewerSeesMatchingCollectionItems(t *testing.T) {
 	for _, item := range got.Hub.Items {
 		if item.Type != core.TypeMovie {
 			t.Fatalf("viewer restricted to custom movie library 3 saw non-movie item %+v", item.Type)
+		}
+	}
+}
+
+// Refilling a row past watched titles reads a plain collection's keys and the
+// batches it walks, not every member, and picks the same titles as the full read.
+func TestUnwatchedHomeRowReadsOnlyTheTitlesItNeeds(t *testing.T) {
+	e := newEnv(t)
+	const size, seen = 600, 30
+	films := make([]core.Title, size)
+	keys := make([]string, size)
+	for n := range films {
+		id := int64(10001 + n)
+		films[n] = core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, IDs: core.IDs{TMDB: id}, Title: fmt.Sprintf("Film %d", id), Released: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)}
+		keys[n] = films[n].Key.String()
+	}
+	if err := e.cat.UpsertDetailedTitles(e.ctx, films); err != nil {
+		t.Fatal(err)
+	}
+	sp := spec("Films", "movie", []core.CollectionSource{{Kind: "titles", Keys: keys}})
+	sp.Sort, sp.SortDesc = "source", false
+	created, err := e.svc.CreateSpec(e.ctx, sp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watched := func(_ context.Context, _ *core.User, titles []core.Title) (map[core.RatingKey]bool, error) {
+		out := map[core.RatingKey]bool{}
+		for _, title := range titles {
+			out[title.Key] = title.Key < films[seen].Key
+		}
+		return out, nil
+	}
+	for name, viewer := range map[string]*core.User{
+		"plain":      {ID: 7},
+		"restricted": {ID: 8, AllowedLibraries: []core.LibraryID{core.LibraryMovies}}, // reads the whole list
+	} {
+		ctx, stats := store.WithQueryStats(e.ctx)
+		row, served, err := e.svc.LayoutUnwatchedHomeRow(ctx, viewer, created.ID, watched)
+		if err != nil || !served || row == nil {
+			t.Fatalf("%s: row=%v served=%t: %v", name, row, served, err)
+		}
+		if !slices.EqualFunc(row.Hub.Items, films[seen:seen+24], func(a, b core.Title) bool { return a.Key == b.Key }) || !row.Hub.More {
+			t.Errorf("%s: more=%t items=%v", name, row.Hub.More, row.Hub.Items)
+		}
+		if rows := stats.Rows(); name == "plain" && rows >= size/2 {
+			t.Errorf("read %d rows for a row of 24", rows)
 		}
 	}
 }

@@ -34,26 +34,63 @@ func (a *App) watchlistPage(visibility experience.Visibility) func(context.Conte
 		if err != nil {
 			return frontend.PersonalListPage{}, err
 		}
-		// Match the policy applied to the old Home-derived watchlist for
-		// restricted viewers, without using its row scopes or availability gate.
-		if !viewer.IsOwner && (viewer.MaxContentRating != "" || len(viewer.AllowedLibraries) > 0 || a.safety.Restricted(viewer)) {
-			keys := page.Keys[:0]
-			for _, key := range page.Keys {
-				title := page.Titles[key]
-				allowed, err := visibility.PlayableResult(ctx, viewer, &title)
-				if err != nil {
-					return frontend.PersonalListPage{}, err
-				}
-				if allowed {
-					keys = append(keys, key)
-				} else {
-					delete(page.Titles, key)
-					delete(page.Badges, key)
-				}
-			}
-			page.Keys = keys
+		if err := a.playableMembership(ctx, viewer, visibility, &page); err != nil {
+			return frontend.PersonalListPage{}, err
 		}
 		return page, nil
+	}
+}
+
+func (a *App) playableMembership(ctx context.Context, viewer *core.User, visibility experience.Visibility, page *frontend.PersonalListPage) error {
+	// Match the policy applied to the old Home-derived watchlist for
+	// restricted viewers, without using its row scopes or availability gate.
+	if !viewer.IsOwner && (viewer.MaxContentRating != "" || len(viewer.AllowedLibraries) > 0 || a.safety.Restricted(viewer)) {
+		keys := page.Keys[:0]
+		for _, key := range page.Keys {
+			title := page.Titles[key]
+			allowed, err := visibility.PlayableResult(ctx, viewer, &title)
+			if err != nil {
+				return err
+			}
+			if allowed {
+				keys = append(keys, key)
+			} else {
+				delete(page.Titles, key)
+				delete(page.Badges, key)
+			}
+		}
+		page.Keys = keys
+	}
+	return nil
+}
+
+// watchlistCount counts the titles watchlistPage lists. It returns the few SQL
+// cannot judge as titles that passed the same checks, for the caller to add.
+func (a *App) watchlistCount(visibility experience.Visibility) func(context.Context, *core.User, bool) (map[core.MediaType]int, []core.Title, error) {
+	return func(ctx context.Context, viewer *core.User, unwatched bool) (map[core.MediaType]int, []core.Title, error) {
+		if a.watchlist == nil || a.catalog == nil {
+			return nil, nil, core.ErrNotAvailable
+		}
+		const checked = 200
+		counts, keys, err := a.catalog.CountWatchlist(ctx, viewer, a.titlePolicyFilters(viewer, "", core.TypeMovie, core.TypeShow), unwatched, checked+1)
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(keys) > checked {
+			return nil, nil, core.ErrNotAvailable
+		}
+		page, err := a.watchlist.MembershipTitles(ctx, viewer, keys)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := a.playableMembership(ctx, viewer, visibility, &page); err != nil {
+			return nil, nil, err
+		}
+		titles := make([]core.Title, 0, len(page.Keys))
+		for _, key := range page.Keys {
+			titles = append(titles, page.Titles[key])
+		}
+		return counts, titles, nil
 	}
 }
 

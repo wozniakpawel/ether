@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -66,17 +67,11 @@ func (s *Service) MembershipPage(ctx context.Context, viewer *core.User, offset,
 		return frontend.PersonalListPage{}, err
 	}
 	defer rows.Close()
-	page := frontend.PersonalListPage{Titles: map[core.RatingKey]core.Title{}, Badges: map[core.RatingKey]string{}}
-	seen := 0
-	labels, now := watchlistLabels(language), s.o.Now()
-	type listed struct {
-		title     core.Title
-		available bool
-	}
-	var read []listed
+	var next, seen int
+	var read []savedTitle
 	for rows.Next() {
 		if seen == limit {
-			page.NextOffset = offset + seen
+			next = offset + seen
 			break
 		}
 		seen++
@@ -91,12 +86,26 @@ func (s *Service) MembershipPage(ctx context.Context, viewer *core.User, offset,
 			return frontend.PersonalListPage{}, err
 		}
 		if title.Key == key {
-			read = append(read, listed{title, available})
+			read = append(read, savedTitle{title, available})
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return frontend.PersonalListPage{}, err
 	}
+	page := s.membershipPage(ctx, viewer, read, language)
+	page.NextOffset = next
+	return page, nil
+}
+
+type savedTitle struct {
+	title     core.Title
+	available bool
+}
+
+// membershipPage keeps the saved titles the viewer may see.
+func (s *Service) membershipPage(ctx context.Context, viewer *core.User, read []savedTitle, language string) frontend.PersonalListPage {
+	page := frontend.PersonalListPage{Titles: map[core.RatingKey]core.Title{}, Badges: map[core.RatingKey]string{}}
+	labels, now := watchlistLabels(language), s.o.Now()
 	// The page's titles are checked against one read of policy evidence.
 	titles := make([]core.Title, len(read))
 	for i := range read {
@@ -114,5 +123,49 @@ func (s *Service) MembershipPage(ctx context.Context, viewer *core.User, offset,
 			page.Badges[key] = labels.badge
 		}
 	}
-	return page, nil
+	return page
+}
+
+// MembershipTitles reads the given saved titles under the same viewer policy
+// as MembershipPage.
+func (s *Service) MembershipTitles(ctx context.Context, viewer *core.User, keys []core.RatingKey) (frontend.PersonalListPage, error) {
+	if viewer == nil || viewer.ID <= 0 {
+		return frontend.PersonalListPage{}, core.ErrUnauthorized
+	}
+	if len(keys) == 0 {
+		return frontend.PersonalListPage{}, nil
+	}
+	args := []any{viewer.ID}
+	for _, key := range keys {
+		args = append(args, key)
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT item_key,title FROM watchlist_items w WHERE user_id=? AND item_key IN (?`+strings.Repeat(",?", len(keys)-1)+`)
+		AND NOT EXISTS (
+			SELECT 1 FROM watchlist_items other
+			WHERE other.user_id=w.user_id AND other.item_key=w.item_key
+			AND (other.added>w.added OR (other.added=w.added AND other.source<w.source))
+		)`, args...)
+	if err != nil {
+		return frontend.PersonalListPage{}, err
+	}
+	defer rows.Close()
+	var read []savedTitle
+	for rows.Next() {
+		var key core.RatingKey
+		var raw string
+		if err := rows.Scan(&key, &raw); err != nil {
+			return frontend.PersonalListPage{}, err
+		}
+		var title core.Title
+		if err := json.Unmarshal([]byte(raw), &title); err != nil {
+			return frontend.PersonalListPage{}, err
+		}
+		if title.Key == key {
+			read = append(read, savedTitle{title: title})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return frontend.PersonalListPage{}, err
+	}
+	return s.membershipPage(ctx, viewer, read, ""), nil
 }
