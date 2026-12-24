@@ -127,6 +127,12 @@ func (s scorecardSessionWrapper) PreferredSubtitleAtStart(ctx context.Context, a
 	}
 	return core.StreamInfo{}, false
 }
+func (s scorecardSessionWrapper) OfferedSubtitlesAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) []core.StreamInfo {
+	if lister, ok := s.embeddedScorecardSessions.(frontend.StartupSubtitleLister); ok {
+		return lister.OfferedSubtitlesAtStart(ctx, a, id, revision)
+	}
+	return nil
+}
 func (s scorecardSessionWrapper) StartPreferredSubtitle(ctx context.Context, a frontend.SessionAccess, id, revision string, requested time.Time) bool {
 	if starter, ok := s.embeddedScorecardSessions.(frontend.StartupSubtitleStarter); ok {
 		return starter.StartPreferredSubtitle(ctx, a, id, revision, requested)

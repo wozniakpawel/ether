@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
@@ -543,5 +545,90 @@ func TestAutomaticPolishOrderHashThenReleaseThenTitle(t *testing.T) {
 	st, err = runPolishAutomatic(t, context.Background(), svc, polishPlayback("pl"), stream.automatic(23.976))
 	if err != nil || !strings.Contains(readSRT(t, svc, st), "To samo wydanie") {
 		t.Fatalf("release match not taken: %+v %v", st, err)
+	}
+}
+
+// A file whose start cannot be read is not read again by every play.
+func TestFileMatchRemembersAnUnreadableFile(t *testing.T) {
+	f := &polishFake{}
+	svc := polishService(t, f, polishProviders{napiprojekt: true})
+	budget := NewAutomaticBudget(store.OpenTest(t))
+	src, reads := newStreamSource(12<<20).automatic(0), 0
+	src.ReadAt = func(context.Context, []byte, int64) (int, error) { reads++; return 0, io.ErrUnexpectedEOF }
+	for range 3 {
+		if track, ok := svc.FileMatchTrack(t.Context(), budget, polishPlayback("pl"), src, "pl"); ok {
+			t.Fatalf("track %+v", track)
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("read the file %d times", reads)
+	}
+	// A play that stopped says nothing about the file.
+	other := polishPlayback("pl")
+	other.Release = "Another.Release"
+	for range 2 {
+		ctx, cancel := context.WithCancel(t.Context())
+		src.ReadAt = func(ctx context.Context, _ []byte, _ int64) (int, error) { reads++; cancel(); return 0, ctx.Err() }
+		svc.FileMatchTrack(ctx, budget, other, src, "pl")
+	}
+	if reads != 3 {
+		t.Fatalf("a stopped play was remembered: %d reads", reads)
+	}
+}
+
+// The owner's provider list decides, also when it changes during the read.
+func TestFileMatchFollowsTheProviderList(t *testing.T) {
+	list := func(on bool) []config.SubtitleProvider {
+		return []config.SubtitleProvider{{ID: "napiprojekt", Kind: config.SubtitleProviderNapiProjekt, Enabled: on}}
+	}
+	for _, tc := range []struct {
+		name              string
+		before, meanwhile bool
+		change            func(*Service)
+		reads             int
+	}{
+		{"on", true, true, nil, 1},
+		{"off", false, false, nil, 0},
+		{"switched off during the read", true, false, nil, 1},
+		{"settings changed during the read", true, true, func(s *Service) { s.UpdateConfig(config.OpenSubtitles{}) }, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &polishFake{}
+			svc := polishService(t, f, polishProviders{napiprojekt: true})
+			svc.UpdateProviders(list(tc.before))
+			src, reads := newStreamSource(12<<20).automatic(0), 0
+			read := src.ReadAt
+			src.ReadAt = func(ctx context.Context, p []byte, off int64) (int, error) {
+				reads++
+				svc.UpdateProviders(list(tc.meanwhile))
+				if tc.change != nil {
+					tc.change(svc)
+				}
+				return read(ctx, p, off)
+			}
+			svc.FileMatchTrack(t.Context(), NewAutomaticBudget(store.OpenTest(t)), polishPlayback("pl"), src, "pl")
+			asked := 0
+			if tc.name == "on" {
+				asked = 1
+			}
+			if got := len(f.requests()); reads != tc.reads || got != asked {
+				t.Fatalf("read %d times and asked %d times, want %d and %d", reads, got, tc.reads, asked)
+			}
+		})
+	}
+}
+
+// A failed read quotes the source's address, which stays out of the log.
+func TestUnreadableFileLogHidesTheSource(t *testing.T) {
+	var log strings.Builder
+	svc := polishService(t, &polishFake{}, polishProviders{napiprojekt: true})
+	svc.log = slog.New(slog.NewTextHandler(&log, nil))
+	src := newStreamSource(12 << 20).automatic(0)
+	src.ReadAt = func(context.Context, []byte, int64) (int, error) {
+		return 0, errors.New(`Get "https://host.example/secret-path/film.mkv": refused`)
+	}
+	svc.FileMatchTrack(t.Context(), NewAutomaticBudget(store.OpenTest(t)), polishPlayback("pl"), src, "pl")
+	if text := log.String(); !strings.Contains(text, "hash unavailable") || strings.Contains(text, "host.example") || strings.Contains(text, "secret-path") {
+		t.Fatalf("log: %s", text)
 	}
 }

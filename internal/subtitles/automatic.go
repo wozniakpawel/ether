@@ -137,6 +137,10 @@ type AutomaticTarget struct {
 	UsePrepared    func(context.Context, AutomaticPlayback, core.StreamInfo) error
 }
 
+// ErrPreparedUnavailable is UsePrepared's answer for an offer it does not attach.
+// The usual look-up then reads the cache, fetches the file or logs why not.
+var ErrPreparedUnavailable = errors.New("offered subtitle is not used")
+
 var errAutomaticProviderPaused = errors.New("automatic subtitle provider paused")
 
 // RunAutomatic handles one eligible playback attempt. It is intentionally not
@@ -151,6 +155,18 @@ func (s *Service) RunAutomatic(ctx context.Context, budget *AutomaticBudget, tar
 		return err
 	}
 	languages, skipReason := automaticLanguages(p)
+	if len(languages) != 0 || skipReason == "preferred_language_covered" {
+		for _, raw := range p.Languages {
+			lang := langtag.Normalize(raw)
+			switch {
+			case lang == "" || slices.Contains(languages, lang):
+			case p.Remembered != nil && lang != langtag.Normalize(p.Remembered.Language):
+				s.LogAutomaticSkip(p, lang, "remembered_other_language")
+			default:
+				s.LogAutomaticSkip(p, lang, "already_listed")
+			}
+		}
+	}
 	if len(languages) == 0 {
 		s.log.Info("automatic subtitle skipped", "viewer", p.Viewer, "reason", skipReason, "manual", p.Manual, "mode", p.Preferences.Mode)
 		return nil
@@ -166,6 +182,7 @@ func (s *Service) RunAutomatic(ctx context.Context, budget *AutomaticBudget, tar
 				return errors.Join(attemptErr, core.ErrSourceChanged)
 			}
 			if !slices.Contains(NeededAutomaticLanguages(current), lang) {
+				s.LogAutomaticSkip(p, lang, "already_listed")
 				continue
 			}
 		}
@@ -178,6 +195,11 @@ func (s *Service) RunAutomatic(ctx context.Context, budget *AutomaticBudget, tar
 	return attemptErr
 }
 
+// LogAutomaticSkip says why a language the viewer wants is not looked up.
+func (s *Service) LogAutomaticSkip(p AutomaticPlayback, lang, reason string) {
+	s.log.Info("automatic subtitle skipped", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "reason", reason)
+}
+
 func sameAutomaticPlayback(expected, current AutomaticPlayback) bool {
 	return current.Viewer == expected.Viewer && current.Title != nil && current.Title.Key == expected.Title.Key &&
 		current.Release == expected.Release && current.Preferences == expected.Preferences &&
@@ -187,7 +209,9 @@ func sameAutomaticPlayback(expected, current AutomaticPlayback) bool {
 func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBudget, target AutomaticTarget, p AutomaticPlayback, lang string) error {
 	if target.UsePrepared != nil {
 		if track, ok := s.preparedAutomaticTrack(ctx, p, target.PreparedSource, lang); ok {
-			return target.UsePrepared(ctx, p, track)
+			if err := target.UsePrepared(ctx, p, track); !errors.Is(err, ErrPreparedUnavailable) {
+				return err
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {

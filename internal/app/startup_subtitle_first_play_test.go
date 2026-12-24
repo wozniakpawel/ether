@@ -2,17 +2,62 @@ package app
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/subtitles"
+	"github.com/braedonsaunders/ether/internal/trackprefs"
 )
+
+// rangeMedia serves sources whose ranges the subtitle hash can read.
+type rangeMedia struct {
+	*operabilityMedia
+	onRead func(context.Context) error
+}
+
+type rangeSource struct {
+	*operabilitySource
+	onRead func(context.Context) error
+}
+
+func (s rangeSource) ReadMetadataAtContext(ctx context.Context, p []byte, off int64) (int, error) {
+	if s.onRead != nil && core.IsSubtitleRead(ctx) {
+		if err := s.onRead(ctx); err != nil {
+			return 0, err
+		}
+	}
+	return s.ReadAt(p, off)
+}
+
+func (m rangeMedia) Open(ctx context.Context, releaseID string, nzb []byte) (core.MediaSource, error) {
+	src, err := m.operabilityMedia.Open(ctx, releaseID, nzb)
+	if err != nil {
+		return nil, err
+	}
+	return rangeSource{src.(*operabilitySource), m.onRead}, nil
+}
+
+// withFreeBox pads an MP4 with an ignored box of size bytes.
+func withFreeBox(body []byte, size int) []byte {
+	box := make([]byte, size)
+	binary.BigEndian.PutUint32(box, uint32(size))
+	copy(box[4:], "free")
+	return append(append([]byte(nil), body...), box...)
+}
 
 type startedPlay struct {
 	c        mountedClient
@@ -95,4 +140,35 @@ func TestSubtitleFoundAfterPlayAnswerIsSaved(t *testing.T) {
 			}})
 		})
 	}
+}
+
+// NapiProjekt matches the opened file and answers with the subtitle itself, so
+// a detail page cannot offer it. The first play has it all the same.
+func TestNapiProjektSubtitleOnFirstPlay(t *testing.T) {
+	var asked atomic.Int32
+	napi := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked.Add(1)
+		_, _ = io.WriteString(w, "1\n00:00:00,000 --> 00:00:01,000\nAutomatyczne napisy\n")
+	}))
+	defer napi.Close()
+	automaticSubtitleBrokerFlow(t, "jellyfin", automaticSubtitleFixture{hashable: true, mounted: func(ctx context.Context, a *App, viewer *core.Viewer, item core.RatingKey, _ func() (int32, int32)) {
+		// The mounted routes read files from the app's own folder.
+		a.subtitles = subtitles.New(subtitles.Options{NapiProjekt: config.NapiProjekt{Enabled: true}, NapiProjektURL: napi.URL,
+			Providers: []config.SubtitleProvider{{Kind: config.SubtitleProviderNapiProjekt, Enabled: true}},
+			CacheDir:  filepath.Join(a.opts.DataDir, "subtitles"), Logger: slog.New(slog.DiscardHandler)})
+		rules := trackprefs.Default()
+		rules.SubtitleMode, rules.SubtitleLanguages, rules.AudioLanguages = "always", []string{"pl"}, []string{"en"}
+		if err := a.trackprefs.PutRules(ctx, viewer.ID, rules); err != nil {
+			t.Fatal(err)
+		}
+		c := newMountedClient(ctx, t, a, viewer, "jellyfin", "Test Player")
+		c.call(http.MethodGet, "/Items/"+ids.RatingKeyGUID(item), "")
+		if n := asked.Load(); n != 0 {
+			t.Fatalf("the detail page asked NapiProjekt %d times", n)
+		}
+		startPlay(c, item, "pl").wantText("Automatyczne napisy")
+		if n := asked.Load(); n != 1 {
+			t.Fatalf("asked NapiProjekt %d times", n)
+		}
+	}})
 }

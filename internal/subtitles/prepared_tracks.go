@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -143,6 +145,36 @@ func (s *Service) PrepareTracks(ctx context.Context, start func(func(context.Con
 	return tracks
 }
 
+// SearchNeedsFile reports whether a needed language has a provider that
+// PrepareTracks does not ask: NapiProjekt matches a hash of the opened file and
+// answers with the subtitle itself.
+func (s *Service) SearchNeedsFile(p AutomaticPlayback) bool {
+	return slices.ContainsFunc(NeededAutomaticLanguages(p), s.searchNeedsFile)
+}
+
+// searchNeedsFile follows the owner's provider list, as searchProviders does.
+func (s *Service) searchNeedsFile(lang string) bool {
+	return s.NapiProjektEnabled() && matchesSearchLanguages(lang, "pl") &&
+		slices.ContainsFunc(s.providerList(), func(p config.SubtitleProvider) bool { return p.Kind == config.SubtitleProviderNapiProjekt })
+}
+
+// PreparedSearchOutcome says why PrepareTracks has no offer in lang.
+func (s *Service) PreparedSearchOutcome(p AutomaticPlayback, src PreparedTrackSource, lang string) string {
+	key := s.preparedLookupKey(p, src, lang)
+	t := &s.prepared
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch lookup := t.lookups[key]; {
+	case lookup == nil:
+		return "search_slots_full"
+	case lookup.until.IsZero():
+		return "search_still_running"
+	case !lookup.settled:
+		return "search_failed"
+	}
+	return "no_match_at_start"
+}
+
 // responseDeadline keeps a slow search from delaying one Play twice, once in
 // its queue request and again in its decision.
 func (t *preparedTracks) responseDeadline(lookup *preparedTrackLookup, deadline time.Time) time.Time {
@@ -167,7 +199,7 @@ func (s *Service) preparedLookupKey(p AutomaticPlayback, src PreparedTrackSource
 }
 
 func (s *Service) preparedTrackMiss(p AutomaticPlayback, src PreparedTrackSource, lang string) bool {
-	if src.ReleaseID == "" && src.Revision == "" || s.NapiProjektEnabled() && matchesSearchLanguages(lang, "pl") {
+	if src.ReleaseID == "" && src.Revision == "" || s.searchNeedsFile(lang) {
 		return false
 	}
 	key := s.preparedLookupKey(p, src, lang)
@@ -523,6 +555,10 @@ func (t *preparedTracks) matchOffer(viewer int64, title core.RatingKey, src Prep
 
 func (s *Service) recordPreparedSelection(entry preparedTrackOffer, fileID string) {
 	hash, _ := s.lookupVideoHash(&entry.title, entry.key.release)
+	// NapiProjekt's subtitle for this very file may have arrived meanwhile.
+	if sel, ok := s.loadSelection(&entry.title, entry.key.lang, subtitleCacheRelease(entry.key.release, hash), entry.key.prefs); ok && sel.ProviderTitle == napiprojektTitle {
+		return
+	}
 	if _, err := s.recordAutomaticSelection(&entry.title, entry.key.lang, subtitleCacheRelease(entry.key.release, hash), entry.key.prefs, entry.match, fileID); err != nil {
 		s.log.Warn("subtitle selection not stored", "key", entry.key.title, "error", err)
 	}

@@ -2674,7 +2674,7 @@ func (b *Broker) keepItemSessionActive(ctx context.Context, viewer *core.Viewer,
 		if ps, ok := b.deps.Playback.Session(s.playID); ok && ps != nil {
 			if revision := core.SourceRevision(ps); revision != "" {
 				b.abandonEarlyStartup(s.public.ID)
-				b.startSubtitleWork(s, frontend.SessionAccess{Viewer: &core.Viewer{ID: viewer.ID}, Device: s.public.Device, Protocol: s.public.Protocol}, revision, nil, nil)
+				b.startSubtitleWork(s, frontend.SessionAccess{Viewer: &core.Viewer{ID: viewer.ID}, Device: s.public.Device, Protocol: s.public.Protocol}, revision, nil, nil, time.Time{})
 			}
 		}
 	}

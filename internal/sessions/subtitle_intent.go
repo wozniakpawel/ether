@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"strconv"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -92,7 +93,16 @@ func (s *SubtitleIntents) Snapshot(ctx context.Context, viewer int64, key core.R
 // row lock. No provider/network call or other database query belongs in fn.
 // Manual writers wait until publication finishes; older snapshots fail closed.
 func (s *SubtitleIntents) Publish(ctx context.Context, viewer int64, key core.RatingKey, expected SubtitleIntent, fn func() error) error {
-	if s == nil || s.db == nil || fn == nil || expected.Manual {
+	if expected.Manual {
+		return core.ErrNotAvailable
+	}
+	return s.PublishListed(ctx, viewer, key, expected, fn)
+}
+
+// PublishListed is Publish for a track that is only listed. It never selects
+// one, so it is also allowed beside a manual choice, while that is unchanged.
+func (s *SubtitleIntents) PublishListed(ctx context.Context, viewer int64, key core.RatingKey, expected SubtitleIntent, fn func() error) error {
+	if s == nil || s.db == nil || fn == nil {
 		return core.ErrNotAvailable
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -102,7 +112,7 @@ func (s *SubtitleIntents) Publish(ctx context.Context, viewer int64, key core.Ra
 	defer tx.Rollback()
 	// UPDATE takes a row lock on PostgreSQL and the SQLite write lock. Unlike a
 	// deferred SELECT this arbitrates manual intent even with concurrent writers.
-	result, err := tx.ExecContext(ctx, `UPDATE sessions_subtitle_intent SET revision=revision WHERE viewer_id=? AND rating_key=? AND revision=? AND manual=0`, viewer, int64(key), expected.Revision)
+	result, err := tx.ExecContext(ctx, `UPDATE sessions_subtitle_intent SET revision=revision WHERE viewer_id=? AND rating_key=? AND revision=?`, viewer, int64(key), expected.Revision)
 	if err != nil {
 		return err
 	}
@@ -165,6 +175,23 @@ WHERE sessions_subtitle_intent.revision=?`, viewer, int64(key), viewer, int64(ke
 
 func subtitleIntentKey(viewer int64, key core.RatingKey) string {
 	return "subtitle-intent/" + strconv.FormatInt(viewer, 10) + "/" + key.String()
+}
+
+// awaitQueuedSubtitleIntent waits until the choice that a play request carried
+// is stored, or the play's own worker would be fenced off by it.
+func (b *Broker) awaitQueuedSubtitleIntent(ctx context.Context, viewer int64, key core.RatingKey) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	for b.deliveryWrites != nil {
+		if _, pending := b.deliveryWrites.Pending(subtitleIntentKey(viewer, key)); !pending {
+			return
+		}
+		select {
+		case <-time.After(5 * time.Millisecond):
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // WithSubtitlePublication fences the same-node queued intent while the

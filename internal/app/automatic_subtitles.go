@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -69,7 +70,11 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 	// The startup worker only looks for an existing subtitle. Accepted playing
 	// telemetry can translate after reusing the recorded, release-specific miss.
 	translate := !atStart && cfg.Subtitles.TranslateMissing && a.lang != nil
+	skipped := func(reason string) {
+		a.log.Info("automatic subtitle skipped", "viewer", start.Access.Viewer.ID, "key", start.Item, "protocol", start.Access.Protocol, "reason", reason)
+	}
 	if !lookup && !translate && !atStart {
+		skipped("automatic_download_off")
 		return
 	}
 	leaseSource := a.playback.LeaseSubtitleSource
@@ -78,6 +83,7 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 	}
 	lease, err := leaseSource(ctx, start.SourceID, start.SourceRevision)
 	if err != nil {
+		skipped("source_unavailable")
 		return
 	}
 	defer lease.Close()
@@ -90,8 +96,11 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 	if err != nil {
 		return
 	}
-	if intent.Manual || start.ManualSubtitle {
-		a.log.Info("automatic subtitle skipped", "viewer", start.Access.Viewer.ID, "key", start.Item, "protocol", start.Access.Protocol, "reason", "manual_selection")
+	// A manual choice keeps the viewer's track. The start still lists the missing
+	// languages beside it, except where the server selects what it attaches.
+	manual := intent.Manual || start.ManualSubtitle
+	if manual && (!atStart || frontendHostPolicy(start.Access.Protocol).AutomaticSubtitleSelection) {
+		skipped("manual_selection")
 		return
 	}
 	current := func(ctx context.Context) (subtitles.AutomaticPlayback, error) {
@@ -102,7 +111,7 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		if err != nil {
 			return subtitles.AutomaticPlayback{}, err
 		}
-		if live.SourceID != start.SourceID || live.SourceRevision != start.SourceRevision || live.ManualSubtitle {
+		if live.SourceID != start.SourceID || live.SourceRevision != start.SourceRevision || live.ManualSubtitle != start.ManualSubtitle {
 			return subtitles.AutomaticPlayback{}, core.ErrSourceChanged
 		}
 		now, err := intents.Snapshot(ctx, start.Access.Viewer.ID, start.Item)
@@ -165,13 +174,18 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 			selectionUnavailable = "frontend_not_mounted"
 		}
 	}
-	target := subtitles.AutomaticTarget{Current: current, Attach: func(ctx context.Context, expected subtitles.AutomaticPlayback, track core.StreamInfo) error {
+	// The languages of one start wait for the stream together, as one worker.
+	awaitPublication := sync.OnceValue(func() error {
+		if !atStart || start.AwaitPublication == nil {
+			return nil
+		}
+		return start.AwaitPublication(ctx)
+	})
+	attachTrack := func(ctx context.Context, expected subtitles.AutomaticPlayback, track core.StreamInfo, listOnly bool) error {
 		// A worker begun at Open holds a found track until the stream has
 		// started; every check below then runs as if it had started here.
-		if atStart && start.AwaitPublication != nil {
-			if err := start.AwaitPublication(ctx); err != nil {
-				return err
-			}
+		if err := awaitPublication(); err != nil {
+			return err
 		}
 		cfg := a.cfg.Read()
 		isTranslation := strings.Contains(track.Title, langfeat.TranslatedSubtitleLabel)
@@ -183,21 +197,16 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		if err != nil {
 			return err
 		}
+		if listOnly {
+			// The start looks for the first language; this track is another one.
+			latest.AtStart = false
+		}
 		if latest.Release != expected.Release || latest.Preferences != expected.Preferences || !slices.Equal(latest.Languages, expected.Languages) || !slices.Contains(subtitles.NeededAutomaticLanguages(latest), track.Language) {
 			return core.ErrSourceChanged
 		}
 		// Listing additional languages must not replace the viewer's primary
 		// subtitle choice, including an embedded track in that language.
-		primary := ""
-		if latest.Remembered != nil {
-			primary = langtag.Normalize(latest.Remembered.Language)
-		} else {
-			for _, lang := range latest.Languages {
-				if primary = langtag.Normalize(lang); primary != "" {
-					break
-				}
-			}
-		}
+		primary := primarySubtitleLanguage(latest)
 		if isTranslation && preferredTranslationLanguage(latest) != track.Language {
 			return core.ErrSourceChanged
 		}
@@ -205,8 +214,12 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		if track.Language != primary {
 			selection = "additional_language"
 		}
+		publish := intents.Publish
+		if manual {
+			publish = intents.PublishListed
+		}
 		err = lease.WithPublication(ctx, func(attach func(core.StreamInfo) (core.StreamInfo, error)) error {
-			return intents.Publish(ctx, start.Access.Viewer.ID, start.Item, intent, func() error {
+			return publish(ctx, start.Access.Viewer.ID, start.Item, intent, func() error {
 				return b.WithSubtitlePublication(start.Access.Viewer.ID, start.Item, func() error {
 					var err error
 					track, err = attach(track)
@@ -229,7 +242,7 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		if err != nil {
 			return err
 		}
-		if atStart {
+		if atStart && !listOnly {
 			start.OnStartTrack(track)
 		}
 		if !isTranslation && !prepared {
@@ -237,13 +250,22 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		}
 		a.log.Info("automatic subtitle attached", "viewer", start.Access.Viewer.ID, "key", start.Item, "protocol", start.Access.Protocol, "stream", track.Index, "selection", selection)
 		return nil
+	}
+	target := subtitles.AutomaticTarget{Current: current, Attach: func(ctx context.Context, expected subtitles.AutomaticPlayback, track core.StreamInfo) error {
+		return attachTrack(ctx, expected, track, false)
 	}, Source: automaticSubtitleSource(lease),
 		PreparedSource: subtitles.PreparedTrackSource{ReleaseID: lease.Session.Source.ReleaseID(), Revision: start.SourceRevision, Size: lease.Session.Source.Size()},
 	}
 	budget := subtitles.NewAutomaticBudget(a.db)
 	target.UsePrepared = func(ctx context.Context, p subtitles.AutomaticPlayback, track core.StreamInfo) error {
 		if !a.subtitles.CanSelectPreparedTrack(ctx, budget, p.Viewer, p.Title.Key, start.SourceID, target.PreparedSource, track.ExternalURL) {
-			return nil
+			return subtitles.ErrPreparedUnavailable
+		}
+		if start.Access.Protocol != "plex" && track.Language != primarySubtitleLanguage(p) {
+			// The app got its track list when the play started, so nobody opens
+			// an additional language's offer. Fetch the file instead: it is
+			// stored, logged, and listed when the next play starts.
+			return subtitles.ErrPreparedUnavailable
 		}
 		if start.Access.Protocol == "plex" {
 			track.ExternalURL = core.PreparedSubtitleWireKey(track.ExternalURL)
@@ -252,21 +274,55 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		if err := target.Attach(ctx, p, track); err != nil {
 			return err
 		}
-		if track.Default {
+		if track.Default || start.Access.Protocol != "plex" {
 			a.subtitles.StartPreparedTrack(ctx, a.preparedSubtitleWorker(lease.Context), budget, p.Viewer, p.Title.Key, start.SourceID, target.PreparedSource, track.ExternalURL)
 		}
 		return nil
 	}
 	if atStart {
 		p, err := current(ctx)
-		if err != nil || lease.Session.Info.Estimated || lease.Session.Info.StreamListIncomplete {
+		if err != nil {
+			skipped("play_changed")
 			return
 		}
-		tracks := a.subtitles.PrepareTracks(ctx, a.background.Start, budget, p, target.PreparedSource, time.Now().Add(45*time.Second))
-		if len(tracks) != 0 && a.subtitles.CanSelectPreparedTrack(ctx, budget, p.Viewer, p.Title.Key, start.SourceID, target.PreparedSource, tracks[0].ExternalURL) {
-			tracks[0].Default = a.cfg.Read().OpenSubtitles.AutomaticPreferred
-			_ = target.Attach(ctx, p, tracks[0])
+		if lease.Session.Info.Estimated || lease.Session.Info.StreamListIncomplete {
+			skipped("source_not_probed")
+			return
 		}
+		// The app reads its tracks from the play answer, so every wanted
+		// language has to be in it. Each is looked up and attached on its own:
+		// the answer leaves with those that are ready at its deadline.
+		all := p
+		all.AtStart = p.Preferences.Mode != "always"
+		first := subtitles.NeededAutomaticLanguages(p)
+		if manual {
+			first = nil // nothing found here is the default
+		}
+		// Start the searches in the viewer's order: the slots are few.
+		a.subtitles.PrepareTracks(ctx, a.background.Start, budget, all, target.PreparedSource, time.Time{})
+		var languages sync.WaitGroup
+		for _, lang := range subtitles.NeededAutomaticLanguages(all) {
+			languages.Go(func() {
+				one, isFirst := all, slices.Contains(first, lang)
+				one.Languages = []string{lang}
+				var file <-chan core.StreamInfo
+				if lookup && a.subtitles.SearchNeedsFile(one) {
+					file = a.matchSubtitleFile(lease, budget, one, target.Source, lang)
+				}
+				track, ok := a.subtitleAtStart(ctx, budget, one, target.PreparedSource, start, lang, file)
+				if !ok {
+					return
+				}
+				automatic := a.cfg.Read().OpenSubtitles.AutomaticPreferred
+				track.Default = isFirst && automatic
+				if err := attachTrack(ctx, p, track, !isFirst); err != nil {
+					a.subtitles.LogAutomaticSkip(p, lang, "play_changed")
+				} else if !isFirst && automatic && subtitles.IsPreparedTrack(track.ExternalURL) {
+					a.subtitles.StartPreparedTrack(ctx, a.preparedSubtitleWorker(lease.Context), budget, p.Viewer, p.Title.Key, start.SourceID, target.PreparedSource, track.ExternalURL)
+				}
+			})
+		}
+		languages.Wait()
 		return
 	}
 	var missing []string
@@ -314,6 +370,93 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 	}
 }
 
+const (
+	// fileMatchGrace is how long a ready offer waits for NapiProjekt's match of
+	// the opened file, which is the better one.
+	fileMatchGrace = 300 * time.Millisecond
+	fileMatchLimit = 30 * time.Second
+	// attachMargin is kept to attach a track before the answer leaves.
+	attachMargin = 100 * time.Millisecond
+)
+
+// subtitleAtStart finds one language's subtitle for the play answer. NapiProjekt
+// is asked beside the other providers. A match that comes too late is stored,
+// so the next play lists it.
+func (a *App) subtitleAtStart(ctx context.Context, budget *subtitles.AutomaticBudget, p subtitles.AutomaticPlayback, src subtitles.PreparedTrackSource, start sessions.PlayingSubtitleSession, lang string, file <-chan core.StreamInfo) (core.StreamInfo, bool) {
+	answer := start.StartDeadline
+	if answer.IsZero() {
+		answer = time.Now().Add(fileMatchGrace)
+	}
+	offered := make(chan []core.StreamInfo, 1)
+	go func() {
+		offered <- a.subtitles.PrepareTracks(ctx, a.background.Start, budget, p, src, answer)
+	}()
+	var tracks []core.StreamInfo
+	limit := time.NewTimer(time.Until(answer.Add(-attachMargin)))
+	defer limit.Stop()
+	for expired := false; !expired && (offered != nil || file != nil); {
+		select {
+		case track, ok := <-file:
+			if ok {
+				return track, true
+			}
+			file = nil
+		case tracks = <-offered:
+			offered = nil
+			if left := min(fileMatchGrace, time.Until(answer.Add(-attachMargin))); len(tracks) != 0 {
+				limit.Reset(max(left, 0))
+			}
+		case <-limit.C:
+			// An offer search that is still running ends at the answer.
+			expired = offered == nil
+			file = nil
+		case <-ctx.Done():
+			return core.StreamInfo{}, false
+		}
+	}
+	if len(tracks) == 0 {
+		reason := a.subtitles.PreparedSearchOutcome(p, src, lang)
+		a.subtitles.LogAutomaticSkip(p, lang, reason)
+		if reason != "search_still_running" {
+			return core.StreamInfo{}, false
+		}
+		// Too late for this answer, but the next play can have the file.
+		tracks = a.subtitles.PrepareTracks(ctx, a.background.Start, budget, p, src, time.Now().Add(45*time.Second))
+		if len(tracks) == 0 {
+			return core.StreamInfo{}, false
+		}
+	}
+	if !a.subtitles.CanSelectPreparedTrack(ctx, budget, p.Viewer, p.Title.Key, start.SourceID, src, tracks[0].ExternalURL) {
+		a.subtitles.LogAutomaticSkip(p, lang, "download_used_or_backoff")
+		return core.StreamInfo{}, false
+	}
+	return tracks[0], true
+}
+
+// matchSubtitleFile asks NapiProjekt for the leased file's subtitle and stores
+// it. It outlives the start worker, but not the source.
+func (a *App) matchSubtitleFile(lease *playback.SubtitleSource, budget *subtitles.AutomaticBudget, p subtitles.AutomaticPlayback, source *subtitles.AutomaticSource, lang string) <-chan core.StreamInfo {
+	_, _, release, ok := lease.Hold()
+	if !ok {
+		return nil
+	}
+	found := make(chan core.StreamInfo, 1)
+	if !a.background.Start(func(ctx context.Context) {
+		defer release()
+		defer close(found)
+		ctx, cancel := context.WithTimeout(ctx, fileMatchLimit)
+		defer cancel()
+		defer context.AfterFunc(lease.Context, cancel)()
+		if track, ok := a.subtitles.FileMatchTrack(ctx, budget, p, source, lang); ok {
+			found <- track
+		}
+	}) {
+		release()
+		return nil
+	}
+	return found
+}
+
 // automaticSubtitleSource lets NapiProjekt read the leased file's
 // hash ranges through the playback reader (background priority, shared block
 // cache, no read-ahead). Nothing is read unless such a provider asks.
@@ -346,6 +489,20 @@ func (a *App) subtitleLeaseAccess(lease *playback.SubtitleSource, release string
 		access.FFmpeg = a.transcoder.FFmpegPath()
 	}
 	return access
+}
+
+// primarySubtitleLanguage is the language the viewer's track is chosen in. The
+// other preferred languages are only listed.
+func primarySubtitleLanguage(p subtitles.AutomaticPlayback) string {
+	if p.Remembered != nil {
+		return langtag.Normalize(p.Remembered.Language)
+	}
+	for _, lang := range p.Languages {
+		if primary := langtag.Normalize(lang); primary != "" {
+			return primary
+		}
+	}
+	return ""
 }
 
 func preferredTranslationLanguage(p subtitles.AutomaticPlayback) string {

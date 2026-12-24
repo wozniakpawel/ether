@@ -46,8 +46,12 @@ func ProjectSourceTracks(ctx context.Context, subtitles SubtitleCatalog, request
 	return request.Media
 }
 
+// StartupTrackLimit is the longest a play response waits for subtitles after the
+// request. Tests on a loaded machine raise it.
+var StartupTrackLimit = 3 * time.Second
+
 func StartupTrackDeadline(requested, opened time.Time) time.Time {
-	deadline := requested.Add(3 * time.Second)
+	deadline := requested.Add(StartupTrackLimit)
 	if afterOpen := opened.Add(time.Second); afterOpen.After(deadline) {
 		deadline = afterOpen
 	}

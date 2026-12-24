@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
 // AutomaticSource is the playing file as the automatic worker may read it:
@@ -28,8 +29,17 @@ type AutomaticSource struct {
 	ReadAt func(context.Context, []byte, int64) (int, error)
 }
 
-// One 10 MiB range from the start, which playback reads first.
-var automaticNapiHashTimeout = 20 * time.Second
+// One 10 MiB range from the start, which playback reads first. The other
+// providers wait behind this read, so a slow source gives up the hash.
+var automaticNapiHashTimeout = 5 * time.Second
+
+// automaticFileMatchKey marks FileMatchTrack, behind which nobody waits: its
+// read may take as long as its context allows.
+type automaticFileMatchKey struct{}
+
+// automaticUnreadableFor is how long a file whose start could not be read is
+// left alone.
+const automaticUnreadableFor = 10 * time.Minute
 
 type automaticSourceKey struct{}
 
@@ -90,13 +100,20 @@ func (s *Service) automaticNapiHash(ctx context.Context, title *core.Title, rele
 		}
 	}
 	key := "autohash:napi:" + strconv.FormatInt(int64(title.Key), 10) + ":" + strings.ToLower(release) + ":" + strconv.FormatInt(src.Size, 10)
+	if s.negativeHit(key) {
+		return ""
+	}
+	alone := ctx.Value(automaticFileMatchKey{}) != nil
+	if !alone {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, automaticNapiHashTimeout)
+		defer cancel()
+	}
 	hash, err := s.flights.Do(ctx, key, func(ctx context.Context) (string, error) {
 		if hash := s.lookupNapiHash(title, release); hash != "" {
 			return hash, nil
 		}
-		ctx, cancel := context.WithTimeout(core.WithSubtitleRead(ctx), automaticNapiHashTimeout)
-		defer cancel()
-		hash, err := NapiHash(sourceReader{ctx: ctx, read: src.ReadAt}, src.Size)
+		hash, err := NapiHash(sourceReader{ctx: core.WithSubtitleRead(ctx), read: src.ReadAt}, src.Size)
 		if err != nil {
 			return "", err
 		}
@@ -107,7 +124,13 @@ func (s *Service) automaticNapiHash(ctx context.Context, title *core.Title, rele
 		return hash, nil
 	})
 	if err != nil {
-		s.log.Debug("automatic napiprojekt hash unavailable", "key", title.Key, "error", err)
+		// A stopped play says nothing about the file.
+		if alone && !errors.Is(err, context.Canceled) {
+			s.mu.Lock()
+			s.negative[key] = s.now().Add(automaticUnreadableFor)
+			s.mu.Unlock()
+		}
+		s.log.Info("automatic napiprojekt hash unavailable", "key", title.Key, "error", logredact.SourceError(err))
 		return ""
 	}
 	return hash
@@ -121,4 +144,41 @@ func napiHashOf(r io.ReaderAt, n int64) (string, error) {
 	}
 	sum := md5.Sum(buf)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+// FileMatchTrack asks NapiProjekt for the opened file's own subtitle and stores
+// it. The answer is the text itself and costs no quota, so it needs no
+// reservation. The hash, a miss and an unreadable file are remembered. Give it a
+// context that outlives the play answer: a read cut short is lost.
+func (s *Service) FileMatchTrack(ctx context.Context, budget *AutomaticBudget, p AutomaticPlayback, source *AutomaticSource, lang string) (core.StreamInfo, bool) {
+	if s == nil || p.Title == nil || !s.searchNeedsFile(lang) {
+		return core.StreamInfo{}, false
+	}
+	ctx = withAutomaticSource(context.WithValue(ctx, automaticHTTPKey{}, budget), source)
+	ctx = context.WithValue(ctx, automaticFileMatchKey{}, true)
+	searched := time.Now()
+	// The read may take a while. Do not ask a provider switched off meanwhile.
+	generation := s.preparedProviderGeneration()
+	s.automaticNapiHash(ctx, p.Title, p.Release)
+	if ctx.Err() != nil || !s.searchNeedsFile(lang) || s.preparedProviderGeneration() != generation {
+		return core.StreamInfo{}, false
+	}
+	candidates, err := s.searchNapiProjekt(ctx, p.Title, lang, p.Release)
+	s.log.Info("automatic subtitle searched by file", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "matches", len(candidates), "duration_ms", time.Since(searched).Milliseconds(), "error", logredact.SourceError(err))
+	chosen, _ := automaticCandidate(p.Release, lang, p.Preferences, candidates)
+	if err != nil || chosen == nil {
+		return core.StreamInfo{}, false
+	}
+	id := cacheID(p.Title, chosen.languageMatch.actual, chosen.FileID)
+	if _, err = s.fetchAndCache(ctx, id, *chosen, p.Title.Key); err != nil {
+		s.log.Warn("subtitle for the opened file not stored", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "error", logredact.SourceError(err))
+		return core.StreamInfo{}, false
+	}
+	hash, _ := s.lookupVideoHash(p.Title, p.Release)
+	sel, err := s.recordAutomaticSelection(p.Title, lang, subtitleCacheRelease(p.Release, hash), p.Preferences, *chosen, id)
+	if err != nil {
+		s.log.Warn("subtitle for the opened file not stored", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "error", logredact.SourceError(err))
+		return core.StreamInfo{}, false
+	}
+	return sidecarStream(0, sel.languageOr(lang), sel), true
 }

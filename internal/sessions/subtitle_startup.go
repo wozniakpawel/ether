@@ -37,6 +37,7 @@ type earlyStartupSubtitle struct {
 	result chan struct{}
 	gate   chan struct{}
 	state  atomic.Int32
+	ready  atomic.Bool // a found track waits at the gate
 
 	logOnce    sync.Once
 	stopMu     sync.Mutex
@@ -56,7 +57,7 @@ func (b *Broker) StartPreferredSubtitle(ctx context.Context, a frontend.SessionA
 	var s brokerSession
 	// The same session checks as the wait point, except the format that
 	// StartStream has not set yet. The wait point rechecks all of them.
-	if live != nil && !live.live && !live.queued && !live.manualSubtitle && (live.startupEarly == nil || live.startupEarly.state.Load() != earlyStartupPending) &&
+	if live != nil && !live.live && !live.queued && live.listsSubtitlesAtStart() && (live.startupEarly == nil || live.startupEarly.state.Load() != earlyStartupPending) &&
 		live.public.ViewerID == a.Viewer.ID && live.public.Device.ID == a.Device.ID && live.public.Protocol == a.Protocol {
 		s = *live
 	}
@@ -72,7 +73,7 @@ func (b *Broker) StartPreferredSubtitle(ctx context.Context, a frontend.SessionA
 	if opened := frontend.StartupSourceOpenedAt(ctx); !requested.IsZero() && !opened.IsZero() {
 		early.deadline = frontend.StartupTrackDeadline(requested, opened)
 	}
-	if !b.startSubtitleWork(&s, a, revision, early.result, early) {
+	if !b.startSubtitleWork(&s, a, revision, early.result, early, early.deadline) {
 		return false
 	}
 	stop := context.AfterFunc(ctx, func() { b.abortEarlyStartup(early) })
@@ -99,6 +100,7 @@ func (b *Broker) StartPreferredSubtitle(ctx context.Context, a frontend.SessionA
 // other sessions' workers start as they did before early starts existed.
 func (e *earlyStartupSubtitle) awaitPublication(b *Broker) func(context.Context) error {
 	return func(ctx context.Context) error {
+		e.ready.Store(true)
 		e.finished(b, "track_ready")
 		select {
 		case <-e.gate:
@@ -188,7 +190,7 @@ func (b *Broker) openEarlyStartup(e *earlyStartupSubtitle, s *brokerSession, rev
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	live := b.sessions[e.sessionID]
-	if live == nil || live != e.session || epoch == 0 || e.epoch != epoch || live.autoSubtitleIdentity != e.identity || live.playID != e.playID || live.manualSubtitle ||
+	if live == nil || live != e.session || epoch == 0 || e.epoch != epoch || live.autoSubtitleIdentity != e.identity || live.playID != e.playID || !live.listsSubtitlesAtStart() ||
 		!e.state.CompareAndSwap(earlyStartupPending, earlyStartupOpened) {
 		return false
 	}

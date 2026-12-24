@@ -198,6 +198,15 @@ func (s surface) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 	return core.StreamInfo{}, false
 }
 
+func (s surface) OfferedSubtitlesAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) []core.StreamInfo {
+	if a.Protocol == s.protocol {
+		if lister, ok := s.broker.(frontend.StartupSubtitleLister); ok {
+			return lister.OfferedSubtitlesAtStart(ctx, a, id, revision)
+		}
+	}
+	return nil
+}
+
 func (s surface) StartPreferredSubtitle(ctx context.Context, a frontend.SessionAccess, id, revision string, requested time.Time) bool {
 	if a.Protocol == s.protocol {
 		if starter, ok := s.broker.(frontend.StartupSubtitleStarter); ok {
