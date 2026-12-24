@@ -250,6 +250,7 @@ func (s *Session) watch(r *run, stderr *lineWriter) {
 			collect(false)
 			s.mu.Lock()
 			s.advanceHandoffLocked(r)
+			s.reportRejectedCopyLocked(r)
 			s.observeEncodeSpeedLocked(r)
 			if warm := s.adjacentWarm; warm != nil && warm.run == r && r.maxDone >= warm.through && !r.paused && r.proc.Pause() == nil {
 				r.paused = true

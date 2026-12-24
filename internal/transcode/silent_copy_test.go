@@ -29,10 +29,14 @@ const silentCopyReplacement = "http://127.0.0.1:1/source/b"
 // nothing: the fake muxer never gets to its first segment.
 func silentCopySession(t *testing.T, id string, opts ...Option) (*Session, *fakeRunner, *countingEncoderInput, core.HLSRequest) {
 	t.Helper()
+	return startSilentCopy(t, remuxRequest(t, id, time.Hour), opts...)
+}
+
+func startSilentCopy(t *testing.T, req core.HLSRequest, opts ...Option) (*Session, *fakeRunner, *countingEncoderInput, core.HLSRequest) {
+	t.Helper()
 	fr := newFakeRunner()
 	fr.segDelay = time.Hour
 	m := newTestManager(t, fr, config.Transcode{HWAccel: "none"}, append([]Option{WithSegmentPadLimit(1200 * time.Millisecond)}, opts...)...)
-	req := remuxRequest(t, id, time.Hour)
 	req.Decision.Container = ContainerMPEGTS
 	req.Info.BitrateKbps = 8000 // 1 MB per second of film
 	lease := &countingEncoderInput{testEncoderInput: newTestEncoderInput(req.InputURL, false)}

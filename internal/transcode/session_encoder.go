@@ -1364,6 +1364,9 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 			r.rtxConfirmed.Store(true)
 		}
 		corruption.observe(l)
+		if rejectedVideoPacket(l) {
+			r.rejectedPackets.Add(1)
+		}
 		r.stderr.add(l)
 		runLog.Debug("ffmpeg", "line", l)
 	}}

@@ -484,6 +484,7 @@ type run struct {
 	hardwareFailure     string
 	inputWait           interface{ EncoderInputWaitingForData() bool }
 	copyInput           copyInput
+	rejectedPackets     atomic.Int32 // video packets a bitstream filter refused
 	textBurn            bool
 	burnInput           consumedInput
 	decodeFallback      string // guarded by Session.mu
