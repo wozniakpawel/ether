@@ -344,7 +344,7 @@ func (i *instance) shapeJellyfinItem(r *http.Request, viewer *frontend.Viewer, i
 	}
 	if fields["genres"] || !jellyfinListFile(r) {
 		if len(title.Genres) > 0 {
-			setMissing(item, "Genres", title.Genres)
+			setMissing(item, "Genres", i.viewerGenres(r, title.Genres))
 		} else {
 			setMissing(item, "Genres", []string{})
 		}
@@ -569,7 +569,7 @@ func (i *instance) genreItems(r *http.Request, viewer *frontend.Viewer, title fr
 				wireID = compact
 			}
 		}
-		out = append(out, map[string]any{"Id": wireID, "Name": name})
+		out = append(out, map[string]any{"Id": wireID, "Name": i.viewerGenre(r, name)})
 	}
 	return out
 }

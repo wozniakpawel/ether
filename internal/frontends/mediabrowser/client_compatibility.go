@@ -234,8 +234,9 @@ func (i *instance) queryFilters(w http.ResponseWriter, r *http.Request) {
 	genreNames, studioNames, tags, ratings := []string{}, []string{}, []string{}, []string{}
 	genreItems, studioItems := []any{}, []any{}
 	for _, value := range genres {
-		genreNames = append(genreNames, value.Title)
-		genreItems = append(genreItems, map[string]any{"Name": value.Title, "Id": value.ID})
+		name := i.viewerGenre(r, value.Title)
+		genreNames = append(genreNames, name)
+		genreItems = append(genreItems, map[string]any{"Name": name, "Id": value.ID})
 	}
 	for _, value := range studios {
 		studioNames = append(studioNames, value.Title)

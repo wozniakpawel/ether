@@ -38,6 +38,7 @@ const (
 
 // titleTextJob is one TMDB request: a film, a show, or a whole season.
 // language matters only for a season; films and shows return every language.
+// Without a key it is the genre names of language (genre_text.go).
 type titleTextJob struct {
 	language string
 	key      core.RatingKey
@@ -53,6 +54,7 @@ type titleTextState struct {
 	wake    chan struct{}
 	mu      sync.Mutex
 	pending map[titleTextJob]bool
+	genres  map[string]genreText
 }
 
 func (s *titleTextState) init() {
@@ -60,6 +62,7 @@ func (s *titleTextState) init() {
 		s.queue = make(chan titleTextJob, titleTextQueue)
 		s.wake = make(chan struct{}, 1)
 		s.pending = map[titleTextJob]bool{}
+		s.genres = map[string]genreText{}
 	})
 }
 
@@ -123,6 +126,9 @@ func (c *Catalog) RunTitleTexts(ctx context.Context) {
 	s := &c.titleText
 	s.init()
 	ctx = tmdb.Background(store.WithBackgroundDB(ctx))
+	for _, language := range c.viewerLanguages(ctx) {
+		c.GenreNames(language)
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -261,6 +267,9 @@ type seasonTextSource interface {
 }
 
 func (c *Catalog) fetchTitleText(ctx context.Context, job titleTextJob) error {
+	if job.key == 0 {
+		return c.fetchGenreNames(ctx, job.language)
+	}
 	rows, err := c.readTitleText(ctx, job)
 	if err != nil {
 		return err

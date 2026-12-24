@@ -112,7 +112,7 @@ func (i *instance) facets(kind string) http.HandlerFunc {
 					id = ids.Decimal(int64(compact))
 				}
 			}
-			items = append(items, map[string]any{"Id": id, "Name": facet.Title, "Type": typeName, "ServerId": i.info.ID})
+			items = append(items, map[string]any{"Id": id, "Name": i.viewerFacet(r, kind, facet.Title), "Type": typeName, "ServerId": i.info.ID})
 		}
 		jsonReply(w, i.queryResult(items, total, offset))
 	}
@@ -187,6 +187,7 @@ func (i *instance) resolveBrowseFilters(r *http.Request, v *frontend.Viewer, q *
 }
 
 func (i *instance) resolveItemFacetFilters(r *http.Request, q *frontend.ItemQuery, artistIDs bool, resolve func(string, string) (frontend.FacetValue, error)) error {
+	q.Filter.Genres = i.storedGenres(r, q.Filter.Genres)
 	var studios []string
 	var people []int64
 	if q.Filter.Person != 0 {
@@ -359,7 +360,7 @@ func (i *instance) writeFacetItem(w http.ResponseWriter, r *http.Request, v *fro
 		http.NotFound(w, r)
 		return
 	}
-	i.writeFacetDetail(w, id, title, kind)
+	i.writeFacetDetail(w, id, i.viewerFacet(r, kind, title), kind)
 }
 
 func (i *instance) lookupFacetName(r *http.Request, viewer *frontend.Viewer, kind, name string) (string, bool) {
@@ -378,7 +379,17 @@ func (i *instance) facetByName(kind string) http.HandlerFunc {
 			http.Error(w, "Unauthorized", 401)
 			return
 		}
-		title, ok := i.lookupFacetName(r, v, kind, r.PathValue("name"))
+		names := []string{r.PathValue("name")}
+		if kind != "studio" {
+			names = i.storedGenres(r, names)
+		}
+		var title string
+		var ok bool
+		for _, name := range names {
+			if title, ok = i.lookupFacetName(r, v, kind, name); ok {
+				break
+			}
+		}
 		if !ok {
 			http.NotFound(w, r)
 			return
@@ -387,7 +398,7 @@ func (i *instance) facetByName(kind string) http.HandlerFunc {
 		if compact, err := i.embyFacetNumber(r.Context(), kind, title); err == nil && compact > 0 {
 			id = ids.Decimal(int64(compact))
 		}
-		i.writeFacetDetail(w, id, title, kind)
+		i.writeFacetDetail(w, id, i.viewerFacet(r, kind, title), kind)
 	}
 }
 

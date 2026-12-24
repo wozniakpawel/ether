@@ -25,8 +25,12 @@ func textTMDB(t *testing.T) (*tmdb.Client, *atomic.Int64) {
 	t.Helper()
 	var requests atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
 		w.Header().Set("Content-Type", "application/json")
+		if strings.HasPrefix(r.URL.Path, "/genre/") { // genre_text_test.go
+			fmt.Fprint(w, `{"genres":[]}`)
+			return
+		}
+		requests.Add(1)
 		var id int64
 		season := strings.Contains(r.URL.Path, "/season/")
 		switch {
