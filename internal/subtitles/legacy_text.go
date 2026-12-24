@@ -6,6 +6,7 @@ package subtitles
 // those into SubRip so the normal normalise and cache pipeline can read them.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
@@ -62,6 +63,24 @@ func legacySubtitleSRT(text string, fps float64) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// normalizeDownload is NormalizeLang for a provider's file, which may also be in
+// one of the old formats. MicroDVD without its own frame rate uses the rate
+// the provider lists, or the playing file's when the subtitle matches its hash.
+func normalizeDownload(ctx context.Context, raw []byte, c Candidate) (srt, vtt string, err error) {
+	if srt, vtt, err = NormalizeLang(raw, c.Language); err == nil {
+		return srt, vtt, nil
+	}
+	fps := c.FPS
+	if fps == 0 && c.HashMatch {
+		fps = automaticFPS(ctx)
+	}
+	text, ok := legacySubtitleSRT(toUTF8Lang(raw, c.Language), fps)
+	if !ok {
+		return "", "", err
+	}
+	return NormalizeLang([]byte(text), c.Language)
 }
 
 // legacyLine turns "|" line breaks and a leading "/" (italics) into SubRip text.

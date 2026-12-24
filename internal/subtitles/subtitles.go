@@ -1219,7 +1219,7 @@ func (s *Service) fetchAndCache(ctx context.Context, id string, c Candidate, key
 		if err != nil {
 			return "", err
 		}
-		srt, vtt, err := NormalizeLang(raw, c.Language)
+		srt, vtt, err := normalizeDownload(ctx, raw, c)
 		if err != nil {
 			return "", err
 		}

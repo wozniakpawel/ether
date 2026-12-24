@@ -2,9 +2,14 @@ package subtitles
 
 import (
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/text/encoding/charmap"
+
+	"github.com/braedonsaunders/ether/internal/config"
 )
 
 func TestLegacySubtitleSRT(t *testing.T) {
@@ -62,5 +67,53 @@ func TestLegacySubtitleSRTLimits(t *testing.T) {
 	}
 	if out, good := legacySubtitleSRT(ok.String(), 0); !good || !strings.Contains(out, "Linia 2999") {
 		t.Fatal("a normal file must convert")
+	}
+}
+
+// Any provider can hold a file in one of the old formats, not only Napisy24 and
+// NapiProjekt.
+func TestDownloadReadsOldFormats(t *testing.T) {
+	const line = "Zażółć gęślą jaźń"
+	const cue = "00:00:01,000 --> 00:00:02,000\n" + line
+	for _, tc := range []struct {
+		name, body string
+		fps        float64
+		want       string
+	}{
+		{"SubRip", "1\r\n00:00:01,000 --> 00:00:02,000\r\n" + line + "\r\n\r\n", 0, cue},
+		{"MicroDVD with its own rate", "{1}{1}25\r\n{25}{50}" + line + "|/dwa\r\n", 0, cue + "\n<i>dwa</i>"},
+		{"MicroDVD with the listed rate", "{25}{50}" + line + "\r\n", 25, cue},
+		{"MicroDVD without a rate", "{25}{50}" + line + "\r\n", 0, ""},
+		{"MPL2", "[10][20]" + line + "\r\n", 0, cue},
+		{"TMPlayer", "00:00:01:" + line + "\r\n00:00:02:Dwa\r\n", 0, cue},
+		{"web page", "<html>Sorry</html>", 25, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := charmap.Windows1250.NewEncoder().String(tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := newOSFake(t)
+			f.body = func(int64) []byte { return []byte(raw) }
+			svc := newSvc(t, f, config.OpenSubtitles{}, t.TempDir())
+			_, err = svc.fetchAndCache(t.Context(), "id", Candidate{FileID: 11, Language: "pl", FPS: tc.fps}, episode.Key)
+			if tc.want == "" {
+				if err == nil || svc.cached("id", "srt") {
+					t.Fatalf("stored a file that cannot be timed: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, _, err := svc.OpenFormat("id", "srt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			if got, err := io.ReadAll(r); err != nil || !strings.Contains(string(got), tc.want) {
+				t.Fatalf("got %q, %v", got, err)
+			}
+		})
 	}
 }
