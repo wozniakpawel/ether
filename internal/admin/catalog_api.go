@@ -616,20 +616,36 @@ func knownCommandTitles(query string, items []core.Title) []core.Title {
 
 // keepKnownCommandTitles gives up to half the cards, from the last one up, to
 // well-known titles the page left out: many little-known films and episodes
-// are called "Home", and Home Alone is a likelier answer than the fifth.
+// are called "Home", and Home Alone is a likelier answer than the fifth, or
+// than Hope, which only the spelling check suggests.
 func keepKnownCommandTitles(page, known []core.Title) []core.Title {
-	known = slices.DeleteFunc(known, func(t core.Title) bool {
-		return slices.ContainsFunc(page, func(p core.Title) bool { return p.Key == t.Key })
-	})
-	var at []int
-	for i := len(page) - 1; i > 0 && len(at) < min(len(known), len(page)/2); i-- {
-		if page[i].VoteCount < commandKnownVotes {
-			at = append(at, i)
+	place := func(in []core.Title, t core.Title) int {
+		return slices.IndexFunc(in, func(o core.Title) bool { return o.Key == t.Key })
+	}
+	var missing []core.Title
+	for _, t := range known {
+		if place(page, t) < 0 {
+			missing = append(missing, t)
 		}
 	}
-	slices.Reverse(at)
+	missing = missing[:min(len(missing), len(page)/2)]
+	first := len(page)
+	for i := len(page) - 1; i > 0 && len(missing) > 0; i-- {
+		if place(known, page[i]) < 0 {
+			page[i], missing, first = missing[len(missing)-1], missing[:len(missing)-1], i
+		}
+	}
+	// From the first card given away on, the known titles keep their order.
+	var at []int
+	var kept []core.Title
+	for i := first; i < len(page); i++ {
+		if place(known, page[i]) >= 0 {
+			at, kept = append(at, i), append(kept, page[i])
+		}
+	}
+	slices.SortStableFunc(kept, func(a, b core.Title) int { return place(known, a) - place(known, b) })
 	for n, i := range at {
-		page[i] = known[n]
+		page[i] = kept[n]
 	}
 	return page
 }
