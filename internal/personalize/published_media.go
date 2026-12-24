@@ -192,6 +192,7 @@ type outputTitle struct {
 	LandscapeCard               bool                         `json:"landscapeCard,omitzero"`
 	DateDisplay                 string                       `json:"dateDisplay,omitzero"`
 	MBItemType                  string                       `json:"mBItemType,omitzero"`
+	HomeVideo                   bool                         `json:"homeVideo,omitzero"`
 	ParentKey                   core.RatingKey               `json:"parentKey,omitzero"`
 	ParentTitle                 string                       `json:"parentTitle,omitzero"`
 	Audio                       *outputTitleAudio            `json:"audio,omitzero"`
@@ -312,6 +313,7 @@ func encodeOutputTitle(v core.Title) outputTitle {
 		LandscapeCard:               v.LandscapeCard,
 		DateDisplay:                 v.DateDisplay,
 		MBItemType:                  v.MBItemType,
+		HomeVideo:                   v.HomeVideo,
 		ParentKey:                   v.ParentKey,
 		ParentTitle:                 v.ParentTitle,
 		Audio:                       mapOutputPointer(v.Audio, encodeOutputTitleAudio),
@@ -433,6 +435,7 @@ func decodeOutputTitle(v outputTitle) core.Title {
 		LandscapeCard:               v.LandscapeCard,
 		DateDisplay:                 v.DateDisplay,
 		MBItemType:                  v.MBItemType,
+		HomeVideo:                   v.HomeVideo,
 		ParentKey:                   v.ParentKey,
 		ParentTitle:                 v.ParentTitle,
 		Audio:                       mapOutputPointer(v.Audio, decodeOutputTitleAudio),

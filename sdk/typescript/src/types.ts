@@ -819,6 +819,7 @@ export type MediaBrowserItemType =
   | "Season"
   | "Episode"
   | "Video"
+  | "Folder"
   | "MusicArtist"
   | "MusicAlbum"
   | "Audio"

@@ -156,6 +156,7 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 		ContentKind:       contentKind,
 		KindLabel:         kindLabel,
 		MBItemType:        mbItemType,
+		HomeVideo:         mbItemType == "Video" && present.MediaBrowser.CollectionType == "homevideos",
 		LyricsDeclared:    decl.Lyrics && declared && level.Playable && item.Playable && item.Unavailable == nil,
 		RecordingID:       item.Recording,
 		ReleaseGroupMBID:  releaseGroupMBID,

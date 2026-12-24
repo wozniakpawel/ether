@@ -46,3 +46,48 @@ func TestProjectCarriesDeclaredMBItemType(t *testing.T) {
 		t.Fatalf("leaf core type = %q, want episode projection", got.Type)
 	}
 }
+
+// TestProjectHomeVideoFolders proves a kind presented as home videos projects
+// a folder that holds children and plain videos that carry no series, season
+// or episode number.
+func TestProjectHomeVideoFolders(t *testing.T) {
+	var present core.Presentations
+	if err := json.Unmarshal([]byte(`{"mediaBrowser":{"collectionType":"homevideos","itemTypes":{"playlist":"Folder","video":"Video"}}}`), &present); err != nil {
+		t.Fatal(err)
+	}
+	decl := plugins.MediaKindMeta{
+		Key: "clips", Label: "Clips", Media: "video",
+		Levels: []plugins.KindLevel{
+			{Key: "playlist", Label: "Playlist", Role: "collection"},
+			{Key: "video", Label: "Video", Role: "item", Playable: true},
+		},
+	}
+	folder := Project(core.KindItem{Level: "playlist", Title: "Workout", Index: 2}, decl, present)
+	if folder.MBItemType != "Folder" || folder.Type != core.TypeShow {
+		t.Fatalf("folder: MBItemType = %q, Type = %q", folder.MBItemType, folder.Type)
+	}
+	video := Project(core.KindItem{Level: "video", Title: "Warm up", Index: 3, ParentID: "p", Playable: true}, decl, present)
+	if video.MBItemType != "Video" || video.Type != core.TypeMovie {
+		t.Fatalf("video: MBItemType = %q, Type = %q", video.MBItemType, video.Type)
+	}
+	if !video.HomeVideo || folder.HomeVideo {
+		t.Fatalf("home video: video %v, folder %v", video.HomeVideo, folder.HomeVideo)
+	}
+	if video.Season != 0 || video.Episode != 0 || video.ItemIndex != 3 {
+		t.Fatalf("video numbers: season %d episode %d index %d", video.Season, video.Episode, video.ItemIndex)
+	}
+	// A Video item of any other library is not a home video, and neither is
+	// another item type in a home-videos library.
+	for _, mb := range []core.MediaBrowserPresentation{
+		{CollectionType: "movies", ItemTypes: map[string]string{"video": "Video"}},
+		{ItemTypes: map[string]string{"video": "Video"}},
+		{CollectionType: "homevideos", ItemTypes: map[string]string{"video": "Movie"}},
+	} {
+		if got := Project(core.KindItem{Level: "video", Playable: true}, decl, core.Presentations{MediaBrowser: &mb}); got.HomeVideo {
+			t.Errorf("%+v made a home video", mb)
+		}
+	}
+	if got := Project(core.KindItem{Level: "video", Playable: true}, decl, core.Presentations{}); got.HomeVideo {
+		t.Error("a library without a Jellyfin presentation made a home video")
+	}
+}

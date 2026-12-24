@@ -167,6 +167,9 @@ type Title struct {
 	ParentKey   RatingKey   `json:"-"`
 	ParentTitle string      `json:"-"`
 	Audio       *TitleAudio `json:"-"`
+	// HomeVideo marks a plugin's Video item whose kind is presented to
+	// Jellyfin and Emby as a homevideos library.
+	HomeVideo bool `json:"-"`
 	// SelfChild marks the synthetic playable-leaf incarnation of a
 	// single-level playable container item (a flat MusicAlbum kind whose
 	// album is one playable item): the title is the item itself, presented

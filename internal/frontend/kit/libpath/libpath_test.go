@@ -41,3 +41,31 @@ func TestDisambiguateIsStableAndAvoidsReservedNames(t *testing.T) {
 		t.Fatalf("names: %+v %+v", a, b)
 	}
 }
+
+func TestMediaFileNamesHomeVideosByTitle(t *testing.T) {
+	video := core.Title{Key: core.PluginKey(1), Type: core.TypeMovie, MBItemType: "Video", HomeVideo: true, ParentTitle: "Hidden folder", Title: "Warm: up?", Year: 2017}
+	if got := MediaFile(&video, "", "", "mp4"); got != "/Videos/Warm up.mp4" {
+		t.Fatal(got)
+	}
+	if got := MediaFile(&video, "Clips", "1080p", "mp4"); got != "/Clips/Warm up - 1080p.mp4" {
+		t.Fatal(got)
+	}
+	// Films, identified videos and videos of any other library keep the film name.
+	for _, film := range []core.Title{
+		{Key: core.PluginKey(2), MBItemType: "Movie"},
+		{Key: core.PluginKey(3), MBItemType: "Video"},
+		{Key: core.PluginKey(6), MBItemType: "Video", HomeVideo: true, IDs: core.IDs{TMDB: 7}},
+		{Key: core.LocalKey(4), KindLevel: "video", MBItemType: "Video", ParentTitle: "Folder"},
+		{Key: core.MovieKey(7)},
+	} {
+		film.Type, film.Title, film.Year = core.TypeMovie, "Film", 2017
+		if got := MediaFile(&film, "", "", "mkv"); got != "/Movies/Film (2017)/Film (2017).mkv" {
+			t.Fatal(got)
+		}
+	}
+	// So do a plugin's episodes.
+	lesson := core.Title{Key: core.PluginKey(5), Type: core.TypeEpisode, MBItemType: "Episode", ShowTitle: "Course", Season: 2, Episode: 4, Title: "Lesson"}
+	if got := MediaFile(&lesson, "", "", "mkv"); got != "/TV Shows/Course/Season 02/Course - S02E04 - Lesson.mkv" {
+		t.Fatal(got)
+	}
+}

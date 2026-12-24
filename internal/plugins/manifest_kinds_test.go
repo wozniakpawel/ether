@@ -1134,3 +1134,22 @@ func TestKindLevelPresentationValidation(t *testing.T) {
 		}
 	}
 }
+
+// A video kind may present as a home-videos library: a folder per group and
+// plain Video items, with no series, season or episode.
+func TestContentManifestAllowsHomeVideoFolders(t *testing.T) {
+	m := contentManifest()
+	k := &m.Ether.Contributes.MediaKinds[0]
+	k.Media = "video"
+	k.Levels = []KindLevel{
+		{Key: "playlist", Label: "Playlist", Role: "collection"},
+		{Key: "video", Label: "Video", Role: "item", Playable: true},
+	}
+	k.Present = core.Presentations{MediaBrowser: &core.MediaBrowserPresentation{
+		CollectionType: "homevideos",
+		ItemTypes:      map[string]string{"playlist": "Folder", "video": "Video"},
+	}}
+	if err := m.Validate(); err != nil {
+		t.Fatalf("home videos kind: %v", err)
+	}
+}

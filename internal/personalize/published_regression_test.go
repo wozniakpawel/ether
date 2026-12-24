@@ -418,3 +418,12 @@ func TestModelReadAheadIsUsedOnceAndOnlyIfCurrent(t *testing.T) {
 		peer.Close() // ends the reading
 	}
 }
+
+// Home serves saved titles, so a saved home video must keep its file name.
+func TestPublishedTitleKeepsHomeVideo(t *testing.T) {
+	for _, want := range []bool{true, false} {
+		if got := decodeOutputTitle(encodeOutputTitle(core.Title{HomeVideo: want})).HomeVideo; got != want {
+			t.Errorf("home video = %v, want %v", got, want)
+		}
+	}
+}

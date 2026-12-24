@@ -433,8 +433,8 @@ type Presentations struct {
 	MediaBrowser *struct {
 		CollectionType string `json:"collectionType,omitempty"` // movies|tvshows|music|audiobooks|books|photos|homevideos
 		// ItemTypes maps each level key to its Jellyfin/Emby item type:
-		// Movie|Series|Season|Episode|Video|MusicArtist|MusicAlbum|Audio|
-		// AudioBook|Book|PhotoAlbum|Photo. Unmapped levels are inferred from
+		// Movie|Series|Season|Episode|Video|Folder|MusicArtist|MusicAlbum|
+		// Audio|AudioBook|Book|PhotoAlbum|Photo. Unmapped levels are inferred from
 		// the kind's media class, level roles, and hierarchy shape.
 		ItemTypes map[string]string `json:"itemTypes,omitempty"`
 		Default   *bool             `json:"default,omitempty"` // optional default on/off suggestion

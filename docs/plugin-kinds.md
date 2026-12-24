@@ -1556,13 +1556,15 @@ unless the plugin explicitly declares a custom mapping.
 - `mediaBrowser: {collectionType?, itemTypes?, default?}` — Jellyfin/Emby.
   `collectionType` is one of `movies, tvshows, music, audiobooks,
   books, photos, homevideos`. `itemTypes` maps each level key to
-  one of `Movie, Series, Season, Episode, MusicArtist, MusicAlbum,
-  Audio, AudioBook, Book, PhotoAlbum, Photo` (anything else is a
-  manifest error). Any unmapped level is inferred from `media`,
+  one of `Movie, Series, Season, Episode, Video, Folder, MusicArtist,
+  MusicAlbum, Audio, AudioBook, Book, PhotoAlbum, Photo` (anything
+  else is a manifest error). `homevideos` with a `Folder` level over a
+  `Video` level is a plain folder library: its videos carry no series,
+  season or episode number. Any unmapped level is inferred from `media`,
   `levels[].role`, and hierarchy shape. The resolved type drives the item's `Type`, its
   `MediaType` (`Audio` for `Audio`/`AudioBook`, `Book` for `Book`,
-  `Photo` for `Photo`, `Video` for `Movie`/`Episode`), `IsFolder`
-  (`MusicArtist`/`MusicAlbum`/`PhotoAlbum`/`Series`/`Season` hold
+  `Photo` for `Photo`, `Video` for `Movie`/`Episode`/`Video`), `IsFolder`
+  (`MusicArtist`/`MusicAlbum`/`PhotoAlbum`/`Series`/`Season`/`Folder` hold
   children), parent links (a track's `Album`/`AlbumId` name its
   album) and `IncludeItemTypes` filtering. Audio
   items serve through the same media routes; their MediaSources
