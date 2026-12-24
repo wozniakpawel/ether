@@ -128,6 +128,45 @@ func TestRokuFirstPlayWarmsRemoteSegments(t *testing.T) {
 	}
 }
 
+// Jellyfin apps other than Roku wait for the markers of the source that the
+// detail names, and never for a title whose source is still an estimate.
+func TestFirstPlayWaitsForRemoteSegments(t *testing.T) {
+	warmer := &rokuMarkerWarmerStub{done: make(chan struct{}), started: make(chan frontend.MediaInfo, 1)}
+	identity := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
+		return &frontend.Viewer{ID: 1}, nil
+	}}
+	media := frontend.MediaInfo{Duration: 18 * time.Minute, Estimated: true}
+	exp := frontendtest.Experience{ItemFunc: func(_ context.Context, _ frontend.ItemRequest) (frontend.ItemDetail, error) {
+		return frontend.ItemDetail{Title: frontend.Title{Key: 5, Type: "episode"}, MarkerMedia: media}, nil
+	}}
+	inst, err := (Jellyfin{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: identity, Experience: exp, SkipMarkers: warmer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	get := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/MediaSegments/"+ids.RatingKeyGUID(5), nil)
+		r.Header.Set("Authorization", `MediaBrowser Client="Infuse-Direct", Version="8", DeviceId="device", Token="grant"`)
+		w := httptest.NewRecorder()
+		inst.Handler().ServeHTTP(w, r)
+		return w
+	}
+	if w := get(); w.Code != 200 || !strings.Contains(w.Body.String(), `"Items":[]`) || len(warmer.started) != 0 {
+		t.Fatalf("estimated source: %d %s", w.Code, w.Body.String())
+	}
+	media.Estimated = false
+	response := make(chan *httptest.ResponseRecorder, 1)
+	go func() { response <- get() }()
+	select {
+	case <-warmer.started:
+		close(warmer.done)
+	case w := <-response:
+		t.Fatalf("answered without a marker lookup: %d %s", w.Code, w.Body.String())
+	}
+	if w := <-response; w.Code != 200 || !strings.Contains(w.Body.String(), `"Type":"Intro"`) || !strings.Contains(w.Body.String(), `"Type":"Outro"`) {
+		t.Fatalf("first-play segments missing: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestRokuMediaSegmentDiscovery(t *testing.T) {
 	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) {
 		return &frontend.Viewer{ID: 1}, nil

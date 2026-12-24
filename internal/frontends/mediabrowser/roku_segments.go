@@ -12,7 +12,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
 )
 
-const rokuSegmentBudget = 2 * time.Second
+// segmentBudget bounds how long a segment request waits for remote markers.
+const segmentBudget = 2 * time.Second
 const rokuSegmentSourceTTL = 30 * time.Second
 
 type rokuSegmentKey struct {
@@ -81,32 +82,46 @@ func (s *rokuSegmentSources) set(key rokuSegmentKey, source rokuSegmentSource) r
 	return previous
 }
 
-func (i *instance) rokuSegmentMarkers(r *http.Request, v *frontend.Viewer, key frontend.RatingKey, detail frontend.ItemDetail) []frontend.Marker {
+func (s *rokuSegmentSources) get(key rokuSegmentKey) rokuSegmentSource {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.items == nil {
+		return rokuSegmentSource{}
+	}
+	source, _ := s.items.Get(key)
+	return source
+}
+
+// segmentMarkers waits a bounded time for the remote markers of the source being
+// played. Apps read the segments once as a play starts, so an answer without
+// them would leave a first play with no skip button.
+func (i *instance) segmentMarkers(r *http.Request, v *frontend.Viewer, key frontend.RatingKey, detail frontend.ItemDetail) []frontend.Marker {
 	markers := detail.Markers
-	if i.protocol != "jellyfin" || !isJellyfinRoku(device(r)) {
+	if i.protocol != "jellyfin" {
 		return markers
 	}
 	warmer, ok := i.host.SkipMarkers.(frontend.RemoteMarkerWarmer)
 	if !ok || !warmer.CanWarmMarkers(detail.Title) {
 		return markers
 	}
-	scope := rokuSegmentKey{v.ID, device(r).ID, strings.ToLower(r.PathValue("itemId"))}
-	i.rokuSegments.mu.Lock()
-	var source rokuSegmentSource
-	if i.rokuSegments.items != nil {
-		source, _ = i.rokuSegments.items.Get(scope)
-	}
-	i.rokuSegments.mu.Unlock()
-	if source.playPending || !time.Now().Before(source.expires) {
-		return markers
+	source := rokuSegmentSource{media: detail.MarkerMedia}
+	roku := isJellyfinRoku(device(r))
+	if roku {
+		source = i.rokuSegments.get(rokuSegmentKey{v.ID, device(r).ID, strings.ToLower(r.PathValue("itemId"))})
+		if source.playPending || !time.Now().Before(source.expires) {
+			return markers
+		}
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), rokuSegmentBudget)
+	ctx, cancel := context.WithTimeout(r.Context(), segmentBudget)
 	defer cancel()
 	// Leave part of the same budget to read any sources already cached.
-	waitCtx, stopWait := context.WithTimeout(ctx, rokuSegmentBudget-100*time.Millisecond)
+	waitCtx, stopWait := context.WithTimeout(ctx, segmentBudget-100*time.Millisecond)
 	defer stopWait()
 	if source.media.Estimated || source.media.Duration <= 0 {
+		if !roku {
+			return markers
+		}
 		plan, ok := i.planRokuSource(r.WithContext(waitCtx), v, key, source.version)
 		if !ok || plan.Media.Duration <= 0 {
 			return markers

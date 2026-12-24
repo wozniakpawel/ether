@@ -39,7 +39,7 @@ func (i *instance) mediaSegments(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	items := []any{}
-	for _, marker := range i.rokuSegmentMarkers(r, v, key, detail) {
+	for _, marker := range i.segmentMarkers(r, v, key, detail) {
 		kind := mediaSegmentKind(marker)
 		if kind == "" || len(filter) > 0 && !filter[strings.ToLower(kind)] {
 			continue

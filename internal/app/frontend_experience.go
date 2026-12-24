@@ -617,6 +617,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				}
 				markerInfo := experience.MarkerMedia(u, device, title.Key, info, markerSession)
 				markerEstimated = markerInfo.Estimated
+				result.MarkerMedia = markerInfo
 				if a.markers != nil {
 					result.Markers = experience.ItemMarkers(ctx, a.markers, title.Key, markerInfo)
 				} else {
@@ -704,6 +705,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			}
 			if markerEstimated && len(result.Markers) == 0 && len(result.Versions) > 0 && !result.Versions[0].Media.Estimated {
 				result.Markers = result.Versions[0].Markers
+				result.MarkerMedia = result.Versions[0].Media
 			}
 		}
 		if !req.MarkersOnly && !req.VersionsOnly {
