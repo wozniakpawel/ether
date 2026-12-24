@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"cmp"
 	"net/http"
 	"strings"
 	"time"
@@ -74,7 +75,13 @@ func (i *instance) applyOpenedDetail(r *http.Request, viewer *frontend.Viewer, i
 		return
 	}
 	dev := device(r)
-	ctx := frontend.WithReaderLanguage(r.Context(), dev.Language)
+	// The header stands beside the title and description, so the language
+	// chosen for those comes before the app's.
+	language := dev.Language
+	if i.host.ViewerLanguage != nil {
+		language = cmp.Or(i.host.ViewerLanguage(r.Context(), viewer), language)
+	}
+	ctx := frontend.WithReaderLanguage(r.Context(), language)
 	if showsJellyfinWebPages(dev.Client) || strings.EqualFold(dev.Client, "Jellyfin for Android") ||
 		strings.EqualFold(dev.Client, "Jellyfin-Web") || strings.EqualFold(dev.Client, "Emby Web") ||
 		isJellyfinRoku(dev) || frontend.JellyfinAndroidTVClient(dev.Client) {

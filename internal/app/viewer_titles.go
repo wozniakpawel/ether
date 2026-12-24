@@ -15,11 +15,16 @@ func (a *App) viewerTitles(ctx context.Context, viewer *core.Viewer, titles []co
 	return a.catalog.LocalizeTitles(ctx, a.viewerLanguages.Language(ctx, viewer.ID), titles)
 }
 
+// viewerLanguage is the language the viewer chose, or "".
+func (a *App) viewerLanguage(ctx context.Context, viewer *core.Viewer) string {
+	if viewer == nil {
+		return ""
+	}
+	return a.viewerLanguages.Language(ctx, viewer.ID)
+}
+
 // viewerGenres maps stored genre names to the names the viewer reads. It is
 // nil for a viewer who follows the server.
 func (a *App) viewerGenres(ctx context.Context, viewer *core.Viewer) map[string]string {
-	if viewer == nil {
-		return nil
-	}
-	return a.catalog.GenreNames(a.viewerLanguages.Language(ctx, viewer.ID))
+	return a.catalog.GenreNames(a.viewerLanguage(ctx, viewer))
 }
