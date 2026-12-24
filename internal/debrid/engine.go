@@ -4680,7 +4680,7 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 	}
 	end := min(off+int64(len(p)), f.size)
 	first, lastBlock := off/f.e.block, (end-1)/f.e.block
-	maxRun, _, _ := f.e.tuning()
+	maxRun, _, fixedAhead := f.e.tuning()
 	// Blocks are published as their bytes arrive, so a long run costs no
 	// first-byte latency. Debrid CDNs rate-limit requests, not bytes: one
 	// request that covers what the reader will want next beats a ramp of
@@ -4780,6 +4780,7 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 			runLen = min(maxRun, max(1, lastBlock-first+1))
 		}
 		pausedNow := s.paused
+		consumption := s.sustain.rate
 		if !sideRead {
 			if !seek && (first < s.last-2 || first > s.last+2) {
 				s.sustain.sequentialBytes = 0
@@ -4832,7 +4833,11 @@ func (s *httpSource) read(ctx context.Context, p []byte, off int64, mode fetchMo
 		}
 		demandBlocks := min(maxRun, max(runLen, lastBlock-first+1))
 		if parallel != nil && foreground && !sideRead {
-			parallel.fill(f, withAccountSample(inheritReadPriority(liveRun, ctx), ctx), first, maxRun)
+			lowWater := int64(0)
+			if fixedAhead >= 0 && !pausedNow {
+				lowWater = refillLowWater(max(consumption, float64(f.bitrateFloor.Load())))
+			}
+			parallel.fill(f, withAccountSample(inheritReadPriority(liveRun, ctx), ctx), first, maxRun, lowWater)
 			fl = parallel.flights[first]
 		} else if !present {
 			runCtx, release := liveRun, context.CancelFunc(nil)

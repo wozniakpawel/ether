@@ -17,6 +17,9 @@ const directPlaybackHeadroom = 1.5
 // A direct HTTP response owns one group of runs at a time. Keep their
 // flights until consumed so a fast later run cannot evict its own bytes
 // before the ordered response reaches them, even with disk caching off.
+// The group slides forward before it runs out: once all of it has arrived
+// and the reader is near its end, the next runs extend it to at most one full
+// group past the reader.
 type directRange struct {
 	end, groupEnd int64
 	flights       map[int64]*blockFlight
@@ -59,8 +62,26 @@ func (s *httpSource) DirectPlaybackCapacity() float64 {
 	return float64(limit) * perConnection
 }
 
-func (r *directRange) fill(f *remoteFile, ctx context.Context, first, maxRun int64) {
-	if first < r.groupEnd || first >= r.end {
+// arriving reports whether a run of the current group is still in flight.
+func (r *directRange) arriving() bool {
+	for _, fl := range r.flights {
+		select {
+		case <-fl.done:
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// fill starts the runs of the group at first. Within a group it does nothing
+// until at most lowWater bytes of it are left; zero waits for the group's end.
+func (r *directRange) fill(f *remoteFile, ctx context.Context, first, maxRun, lowWater int64) {
+	if first >= r.end {
+		return
+	}
+	left := max(0, r.groupEnd-first)
+	if left > 0 && (left*f.e.block > lowWater || r.groupEnd >= r.end || r.arriving() || f.isRateLimited()) {
 		return
 	}
 	limit, rate, bitrate := f.directCapacity()
@@ -74,11 +95,17 @@ func (r *directRange) fill(f *remoteFile, ctx context.Context, first, maxRun int
 	}
 	windowRun := f.e.spanLimit(maxRun)
 	window := max(1, int64(maxReadAheadBytes)/f.e.block)
-	group := min(r.end-first, window, lanes*min(windowRun, window))
+	group := min(window, lanes*min(windowRun, window))
+	if left > group/2 {
+		return // extend by half a group or more, not by a block per read
+	}
+	group = min(r.end-first, group)
 	stride := (group + lanes - 1) / lanes
+	if left == 0 {
+		r.flights = make(map[int64]*blockFlight)
+	}
 	r.groupEnd = first + group
-	r.flights = make(map[int64]*blockFlight)
-	for lo := first; lo < r.groupEnd; lo += stride {
+	for lo := first + left; lo < r.groupEnd; lo += stride {
 		hi := min(lo+stride, r.groupEnd)
 		runCtx := ctx
 		if lo != first {
