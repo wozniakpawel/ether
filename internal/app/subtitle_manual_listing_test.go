@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/trackprefs"
 )
@@ -69,7 +70,7 @@ func (m *manualViewer) read(body string) shownSource {
 	}
 	for _, st := range doc.MediaSources[0].MediaStreams {
 		if st.Type == "Subtitle" && st.IsExternal {
-			out.external[st.Language] = st.Index
+			out.external[langtag.Normalize(st.Language)] = st.Index
 		}
 	}
 	return out
