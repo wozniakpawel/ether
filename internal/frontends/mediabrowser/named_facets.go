@@ -57,7 +57,7 @@ func (i *instance) addNamedFacets(r *http.Request, viewer *frontend.Viewer, deta
 					wireID = n
 				}
 			}
-			result = append(result, map[string]any{"Id": wireID, "Name": name})
+			result = append(result, map[string]any{"Id": wireID, "Name": i.viewerFacet(r, group.kind, name)})
 		}
 		if len(result) > 0 {
 			dto[group.field] = result
