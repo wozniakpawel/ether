@@ -141,20 +141,29 @@ func TestSearchPlannedOnceKeepsEveryViewersPage(t *testing.T) {
 	}
 	for _, viewer := range viewers {
 		compared, short := 0, 0
-		for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode} {
-			t.Run(viewer.name+"/"+string(typ), func(t *testing.T) {
+		for _, types := range [][]core.MediaType{{core.TypeMovie}, {core.TypeShow}, {core.TypeSeason}, {core.TypeEpisode},
+			{core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode}} {
+			if len(types) > 1 && len(viewer.filter.ExcludeKeys)+len(viewer.filter.IncludeKeys) > 0 {
+				continue // the ranked statement binds these keys for every list, more than SQLite takes
+			}
+			t.Run(fmt.Sprint(viewer.name, "/", types), func(t *testing.T) {
 				viewerCtx := core.WithCatalogViewer(ctx, viewer.user)
-				filter := viewer.filter
-				filter.Type, filter.CatalogViewerID = typ, viewer.user.ID
-				visible, visibleArgs, err := c.searchRootAdmission(viewerCtx, []core.Filter{filter}, "t.key")
+				var filters []core.Filter
+				for _, typ := range types {
+					filter := viewer.filter
+					filter.Type, filter.CatalogViewerID = typ, viewer.user.ID
+					filters = append(filters, filter)
+				}
+				visible, visibleArgs, err := c.searchRootAdmission(viewerCtx, filters, "t.key")
 				if err != nil {
 					t.Fatal(err)
 				}
 				for _, text := range []string{"star", "sta", "starlight", "star 12"} {
-					arms, err := c.titlePostingArms(viewerCtx, parseSearchQuery(text), []core.MediaType{typ}, false, false, false)
+					arms, err := c.titlePostingArms(viewerCtx, parseSearchQuery(text), types, false, false, false)
 					if err != nil {
 						t.Fatal(err)
 					}
+					arms = childArmsBelowRoots(arms)
 					source := c.renderStoredPostingRanks(viewerCtx, arms, visible, visibleArgs, 24, false)
 					if source.sql == "" {
 						continue

@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"context"
 	"slices"
 	"testing"
 
@@ -68,6 +69,58 @@ func TestSplitLeavesOutAnEmptyHalf(t *testing.T) {
 			if got := browseFolder(t, instance, "Infuse-Direct", view.ID, ""); !slices.Equal(got, titleNames(left)) {
 				t.Errorf("%s = %v", view.Name, got)
 			}
+		}
+	}
+}
+
+// judgedFolders says which titles the viewer may see now.
+type judgedFolders struct {
+	folderExperience
+	withdrawn frontend.RatingKey
+}
+
+func (e judgedFolders) BatchTitles(_ context.Context, _ *frontend.Viewer, keys []frontend.RatingKey) ([]frontend.Title, error) {
+	var out []frontend.Title
+	for _, key := range keys {
+		if key != e.withdrawn {
+			out = append(out, frontend.Title{Key: key})
+		}
+	}
+	return out, nil
+}
+
+// A title withdrawn while the list was built leaves the folder counted by
+// everything behind the row, not by what is left of the row.
+func TestWithdrawnTitleKeepsTheFolderMeasured(t *testing.T) {
+	key := core.SmartKey(16)
+	films, series := movies(1, 60), shows(1, 40)
+	row := collectionFolderRow(key, slices.Concat(films[:3], series[:2]))
+	picks := folderRow("home.picks", frontend.RowRecommendation, slices.Concat(films[:3], series[:1]))
+	for _, withdrawn := range []frontend.RatingKey{0, films[0].Key, series[0].Key} {
+		exp := judgedFolders{withdrawn: withdrawn}
+		exp.collections = map[frontend.RatingKey][]frontend.Title{key: slices.DeleteFunc(slices.Concat(films, series), func(title frontend.Title) bool { return title.Key == withdrawn })}
+		i := &instance{protocol: "jellyfin", host: frontend.Host{Experience: exp}}
+		viewer, dev := &frontend.Viewer{ID: 1}, frontend.Device{ID: "tv"}
+		shelves := shelvesFromRows(viewer, []frontend.Row{row, picks}, frontend.PlacementHome, "")
+		for n := range shelves {
+			i.measurePersonalShelf(t.Context(), viewer, dev, &shelves[n])
+		}
+		shelves, err := i.allowedShelves(t.Context(), viewer, dev, shelves)
+		if err != nil || len(shelves) != 2 {
+			t.Fatalf("shelves %d, err %v", len(shelves), err)
+		}
+		want, wantPicks, wantParts := 100, 4, 2
+		if withdrawn != 0 {
+			want, wantPicks = 99, 3
+		}
+		if withdrawn == series[0].Key {
+			wantParts = 0 // the picks have no show left
+		}
+		if shelves[0].count != want || len(shelves[0].parts) != 2 {
+			t.Errorf("without %d: collection %d in %d parts, want %d in 2", withdrawn, shelves[0].count, len(shelves[0].parts), want)
+		}
+		if shelves[1].count != wantPicks || len(shelves[1].parts) != wantParts {
+			t.Errorf("without %d: picks %d in %d parts, want %d in %d", withdrawn, shelves[1].count, len(shelves[1].parts), wantPicks, wantParts)
 		}
 	}
 }

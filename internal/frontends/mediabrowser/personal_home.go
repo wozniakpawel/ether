@@ -732,7 +732,7 @@ func (i *instance) allowedShelves(ctx context.Context, v *frontend.Viewer, dev f
 			}
 			if len(shelf.titles) < shown && personalCollectionCount(shelf.row)+personalPlaylistCount(shelf.row) == 0 {
 				// The folder may hold more than the row shows.
-				shelf.count = len(shelf.titles)
+				setPersonalKinds(v, &shelf, personalKindCounts(shelf.titles))
 				i.measurePersonalShelf(ctx, v, dev, &shelf)
 			}
 		}
