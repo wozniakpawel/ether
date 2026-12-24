@@ -736,6 +736,38 @@ describe("Server › Plugins (WS10a)", () => {
     expect(saved).toHaveBeenCalledWith({ settings: { region: "CA" } });
   });
 
+  it.each([
+    { kinds: [{ key: "old", label: "Old" }, "book"], banner: "Adds libraries: Books" },
+    { kinds: [{ key: "old", label: "Old" }], banner: null },
+  ])("opens a plugin that declares a kind without a library ($banner)", async (c) => {
+    const id = "community.plutotv.ether";
+    customIntercept = async (url, init) => {
+      if (url.pathname !== `/ether/api/plugins/${id}` || (init?.method ?? "GET") !== "GET")
+        return null;
+      const detail = await (await fakeServer.fetch(url.toString(), init)).json();
+      detail.manifest.ether.contributes = {
+        ...detail.manifest.ether.contributes,
+        mediaKinds: c.kinds.map((kind) =>
+          kind === "book" ? { key: "book", label: "Book", library: { name: "Books" } } : kind,
+        ),
+      };
+      return Response.json(detail);
+    };
+    render(
+      <MemoryRouter>
+        <InstalledPluginDrawer
+          pluginId={id}
+          onClose={() => {}}
+          onChanged={() => {}}
+          onRemoved={() => {}}
+        />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByRole("tab", { name: "Overview" })).toBeTruthy();
+    if (c.banner) expect(screen.getByText(c.banner)).toBeTruthy();
+    else expect(screen.queryByText(/Adds libraries/)).toBeNull();
+  });
+
   it("preserves passing setup step details per step in SetupWizard", async () => {
     let stepStatus: "pending" | "ok" = "pending";
     let stepDetail = "";

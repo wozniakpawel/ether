@@ -433,6 +433,10 @@ export function InstalledPluginDrawer({
 
   const applied = journal.filter((j) => !j.undone).length;
   const primary = detail ? primaryContribution(detail) : undefined;
+  // A kind may be declared without a library; the server then leaves the field out.
+  const libraryNames = (detail?.manifest.ether?.contributes?.mediaKinds ?? []).flatMap((k) =>
+    k.library ? [k.library.name] : [],
+  );
   const tabs: { key: DrawerTab; label: string }[] = [
     { key: "overview", label: t("Overview") },
     ...(primary ? [{ key: "adds" as const, label: contributionTab(primary) }] : []),
@@ -676,13 +680,11 @@ export function InstalledPluginDrawer({
               }
             />
           ) : null}
-          {detail.manifest.ether?.contributes?.mediaKinds?.length ? (
+          {libraryNames.length ? (
             <Banner
               icon={<Info size={16} className="text-primary" />}
               text={t("Adds libraries: {names}", {
-                names: detail.manifest.ether.contributes.mediaKinds
-                  .map((k) => k.library.name)
-                  .join(", "),
+                names: libraryNames.join(", "),
               })}
               action={
                 <span className="flex gap-2">

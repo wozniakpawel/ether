@@ -245,7 +245,7 @@ export interface PluginManifest {
     contributes?: {
       source?: { class?: string };
       frontendAdapters?: { uploadPaths?: { path: string; maxBytes: number }[] }[];
-      mediaKinds?: { key: string; label: string; library: { name: string } }[];
+      mediaKinds?: { key: string; label: string; library?: { name: string } }[];
       liveFeeds?: LiveFeedContribution[];
       screens?: ScreenContribution[];
       setup?: import("../libraries/api").SetupCopy & {
