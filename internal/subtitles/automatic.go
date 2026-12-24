@@ -251,58 +251,90 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		fail(nil, err)
 		return err
 	}
-	chosen, fallback := automaticCandidate(p.Release, lang, p.Preferences, candidates)
-	if fallback {
-		s.log.Info("automatic subtitle nearest release", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "release", chosen.Release)
+	var spent bool
+	var failed error
+	// One reservation covers the attempt. A file that cannot be fetched or read
+	// gives way to the next match, so one bad file does not leave the viewer
+	// without a subtitle that another provider has.
+	for range maxAutomaticFiles {
+		chosen, fallback := automaticCandidate(p.Release, lang, p.Preferences, candidates)
+		if chosen == nil {
+			break
+		}
+		if fallback {
+			s.log.Info("automatic subtitle nearest release", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "release", chosen.Release)
+		}
+		current, err := target.Current(ctx)
+		if err != nil {
+			finish("cancelled")
+			return err
+		}
+		if !sameAutomaticPlayback(p, current) || !slices.Contains(NeededAutomaticLanguages(current), lang) {
+			finish("cancelled")
+			return core.ErrSourceChanged
+		}
+		id := cacheID(p.Title, chosen.languageMatch.actual, chosen.FileID)
+		if !s.cached(id, "srt") || !s.cached(id, "vtt") {
+			if spent && budget.fallbackPaused(ctx, *chosen, s.now()) {
+				candidates = withoutFailedCandidate(candidates, *chosen)
+				continue
+			}
+			if !spent {
+				spent, err = budget.Spend(ctx, attempt, s.now(), chosen.ProviderID == "opensubtitles")
+				if err != nil || !spent {
+					finish("cancelled")
+					return err
+				}
+			}
+			downloadCtx, err := s.pickPluginSubtitle(ctx, p.Title, *chosen)
+			if err == nil {
+				_, err = s.fetchAndCache(downloadCtx, id, *chosen, p.Title.Key)
+			}
+			if err != nil {
+				s.warnAutomaticFailure(p.Viewer, p.Title.Key, lang, chosen, err)
+				failed = errors.Join(failed, err)
+				if ctx.Err() != nil {
+					break
+				}
+				candidates = withoutFailedCandidate(candidates, *chosen)
+				continue
+			}
+		}
+		sel, err = s.recordAutomaticSelection(p.Title, lang, cacheRelease, p.Preferences, *chosen, id)
+		if err != nil {
+			fail(chosen, err)
+			return err
+		}
+		if err = attach(sidecarStream(0, sel.languageOr(lang), sel)); err != nil {
+			finish("cancelled")
+			return err
+		}
+		finish("attached")
+		return nil
 	}
-	if chosen == nil {
+	switch {
+	case failed == nil:
 		finish("no_match")
 		if target.NoMatch != nil {
 			target.NoMatch(lang)
 		}
-		return nil
+	case errors.Is(failed, ErrQuota):
+		finish("quota")
+	default:
+		finish("error")
 	}
-	current, err := target.Current(ctx)
-	if err != nil {
-		finish("cancelled")
-		return err
-	}
-	if !sameAutomaticPlayback(p, current) || !slices.Contains(NeededAutomaticLanguages(current), lang) {
-		finish("cancelled")
-		return core.ErrSourceChanged
-	}
-	id := cacheID(p.Title, chosen.languageMatch.actual, chosen.FileID)
-	if !s.cached(id, "srt") || !s.cached(id, "vtt") {
-		ok, err = budget.Spend(ctx, attempt, s.now(), chosen.ProviderID == "opensubtitles")
-		if err != nil || !ok {
-			finish("cancelled")
-			return err
-		}
-		downloadCtx, err := s.pickPluginSubtitle(ctx, p.Title, *chosen)
-		if err == nil {
-			_, err = s.fetchAndCache(downloadCtx, id, *chosen, p.Title.Key)
-		}
-		if err != nil {
-			s.warnAutomaticFailure(p.Viewer, p.Title.Key, lang, chosen, err)
-			if errors.Is(err, ErrQuota) {
-				finish("quota")
-			} else {
-				finish("error")
-			}
-			return err
-		}
-	}
-	sel, err = s.recordAutomaticSelection(p.Title, lang, cacheRelease, p.Preferences, *chosen, id)
-	if err != nil {
-		fail(chosen, err)
-		return err
-	}
-	if err = attach(sidecarStream(0, sel.languageOr(lang), sel)); err != nil {
-		finish("cancelled")
-		return err
-	}
-	finish("attached")
-	return nil
+	return failed
+}
+
+// maxAutomaticFiles bounds the files one attempt asks for.
+const maxAutomaticFiles = 3
+
+// withoutFailedCandidate drops the file that failed. OpenSubtitles counts every
+// download against a small daily quota, so one attempt asks it only once.
+func withoutFailedCandidate(candidates []Candidate, failed Candidate) []Candidate {
+	return slices.DeleteFunc(slices.Clone(candidates), func(c Candidate) bool {
+		return c.ProviderID == failed.ProviderID && (c.FileID == failed.FileID || c.ProviderID == "opensubtitles")
+	})
 }
 
 // warnAutomaticFailure logs why an automatic subtitle ended in an error. c is

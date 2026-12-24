@@ -188,6 +188,16 @@ func (b *AutomaticBudget) openSubtitlesPaused(ctx context.Context, now time.Time
 	return paused, err
 }
 
+// fallbackPaused reports a pause that began after the attempt's reservation: it
+// covers only the first match, and a later one may come from OpenSubtitles.
+func (b *AutomaticBudget) fallbackPaused(ctx context.Context, c Candidate, now time.Time) bool {
+	if c.ProviderID != "opensubtitles" {
+		return false
+	}
+	paused, err := b.openSubtitlesPaused(ctx, now)
+	return paused || err != nil
+}
+
 // AutomaticStatus is safe for structured logs and an owner status adapter. No
 // credentials, release names, URLs or raw provider responses are stored here.
 type AutomaticStatus struct {
