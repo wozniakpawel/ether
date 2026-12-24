@@ -56,9 +56,11 @@ type searchTurnCtxKey struct{}
 // so detached sub-work it started (a plugin's remote lookup) can be
 // dropped unless a current search still wants it. Requests for the same
 // query (a client asking for several types at once, or polling a pending
-// search) share one turn. Without a viewer or client nothing can be
-// superseded and ctx is returned as is. leave must be called when the
-// request finishes; a ctx that already entered a search is returned as is.
+// search) share one turn, and so does a query that is a shorter beginning of
+// one still running: requests can arrive out of order. Without a viewer or
+// client nothing can be superseded and ctx is returned as is. leave must be
+// called when the request finishes; a ctx that already entered a search is
+// returned as is.
 func (t *SearchTurnTable) EnterSearch(ctx context.Context, viewerID int64, client, query string) (context.Context, func()) {
 	return t.EnterSearchGeneration(ctx, viewerID, client, query, 0)
 }
@@ -141,7 +143,11 @@ func (t *SearchTurnTable) enter(ctx context.Context, key searchTurnKey, query st
 		cancel(ErrSearchSuperseded)
 		return staleCtx, func() {}
 	}
-	if turn == nil || turn.query != query {
+	// Without numbers, a shorter beginning of the text still being searched is
+	// a keystroke arriving late or a step back; the two look alike. It joins
+	// the turn: both searches answer, and newer text supersedes both.
+	joins := turn != nil && generation == 0 && turn.generation == 0 && len(turn.running) > 0 && strings.HasPrefix(turn.query, query)
+	if turn == nil || turn.query != query && !joins {
 		if turn != nil {
 			turn.supersede()
 			for _, cancel := range turn.running {

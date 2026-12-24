@@ -93,3 +93,48 @@ func TestEnterSearchGenerationLateKeystrokeDoesNotSupersedeNewer(t *testing.T) {
 		t.Fatal("a newer generation must supersede the older search")
 	}
 }
+
+// A client that does not number its queries can have the request for "hom"
+// arrive just after the one for "home".
+func TestEnterSearchLateShorterQueryDoesNotSupersedeRunning(t *testing.T) {
+	var turns SearchTurnTable
+	bg := context.Background()
+	running, leaveRunning := turns.EnterSearch(bg, 7, "tv", "home")
+	defer leaveRunning()
+	late, leaveLate := turns.EnterSearch(bg, 7, "tv", "Hom")
+	defer leaveLate()
+	if SearchWasSuperseded(running) || superseded(SearchSuperseded(running)) {
+		t.Fatal("a late shorter query must not supersede the running search")
+	}
+	if late.Err() != nil || superseded(SearchSuperseded(late)) {
+		t.Fatal("the late query must run, not answer empty")
+	}
+	rest, leaveRest := turns.EnterSearch(bg, 7, "tv", "home")
+	defer leaveRest()
+	if late.Err() != nil || rest.Err() != nil {
+		t.Fatal("the running query's other requests must still share its turn")
+	}
+
+	newer, leaveNewer := turns.EnterSearch(bg, 7, "tv", "homes")
+	defer leaveNewer()
+	for _, ctx := range []context.Context{running, late, rest} {
+		if !SearchWasSuperseded(ctx) || !superseded(SearchSuperseded(ctx)) {
+			t.Fatal("newer text must supersede the running search and the late one")
+		}
+	}
+
+	// Text that is not a beginning of the running one is newer text.
+	other, leaveOther := turns.EnterSearch(bg, 7, "tv", "omen")
+	defer leaveOther()
+	if !SearchWasSuperseded(newer) || other.Err() != nil {
+		t.Fatal("different text must supersede the running search")
+	}
+
+	// Once nothing runs, a shorter query is simply the latest search.
+	leaveOther()
+	shorter, leaveShorter := turns.EnterSearch(bg, 7, "tv", "ome")
+	defer leaveShorter()
+	if !superseded(SearchSuperseded(other)) || shorter.Err() != nil {
+		t.Fatal("a shorter query must replace a finished search")
+	}
+}
