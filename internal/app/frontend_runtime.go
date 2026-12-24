@@ -534,7 +534,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 				return ""
 			}
 			return a.cfg.Read().Catalog.Language
-		}, ViewerTitles: a.viewerTitles, CatalogRegion: func() string {
+		}, ViewerTitles: a.viewerTitles, ViewerGenres: a.viewerGenres, CatalogRegion: func() string {
 			if a.cfg == nil {
 				return ""
 			}

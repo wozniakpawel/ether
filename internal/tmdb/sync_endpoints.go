@@ -36,6 +36,14 @@ func (c *Client) SeasonDetailsInLanguage(ctx context.Context, tvID int64, season
 	return &out, err
 }
 
+// GenresInLanguage returns the genre list for "movie" or "tv" with its names in
+// a language other than the client's.
+func (c *Client) GenresInLanguage(ctx context.Context, mediaType, language string) ([]Genre, error) {
+	var out GenreList
+	err := c.getUncachedJSON(ctx, "/genre/"+mediaType+"/list", url.Values{"language": {language}}, &out)
+	return out.Genres, err
+}
+
 // ChangedID is one entry of a /changes page.
 type ChangedID struct {
 	ID    int64 `json:"id"`

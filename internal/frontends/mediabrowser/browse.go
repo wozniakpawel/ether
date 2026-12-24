@@ -223,7 +223,7 @@ func (i *instance) itemDTO(r *http.Request, t frontend.Title, state frontend.Wat
 		m["PremiereDate"] = wireTime(date)
 	}
 	if len(t.Genres) > 0 {
-		m["Genres"] = t.Genres
+		m["Genres"] = i.viewerGenres(r, t.Genres)
 	}
 	if len(t.Countries) > 0 {
 		m["ProductionLocations"] = t.Countries
