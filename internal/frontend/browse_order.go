@@ -94,11 +94,9 @@ func SortBrowseTitles(items []core.Title, q ItemQuery) {
 				cmp = 1
 			}
 		case core.SortRating:
-			if a.Rating < b.Rating {
-				cmp = -1
-			} else if a.Rating > b.Rating {
-				cmp = 1
-			}
+			// The catalogue's vote-weighted rating; items without vote
+			// counts keep their plain rating.
+			cmp = compare.Compare(core.WeightedRating(a.Type, a.Rating, a.VoteCount), core.WeightedRating(b.Type, b.Rating, b.VoteCount))
 		case core.SortPopularity:
 			if a.Popularity < b.Popularity {
 				cmp = -1

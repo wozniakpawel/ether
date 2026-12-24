@@ -139,8 +139,8 @@ func ratingUnionTallyScope(typ core.MediaType, scopes []titleUnionCountScope, wh
 }
 
 func (c *Catalog) catalogueRatingRanks(q core.BrowseQuery, typ core.MediaType, from, where string, args []any) []titleUnionSource {
-	q.Filter.Type = typ
-	from += c.indexedBy(plexClientCoverIndex(q)) + " WHERE " + where
+	// These ranks read the plain rating, so they walk its index.
+	from += c.indexedBy(plexClientCoverName("rating", q.Desc)) + " WHERE " + where
 	direction := " ASC"
 	if q.Desc {
 		direction = " DESC"

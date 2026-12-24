@@ -94,8 +94,10 @@ func plexClientCoverIndex(q core.BrowseQuery) string {
 	if (q.Filter.Type != core.TypeMovie && q.Filter.Type != core.TypeShow) || len(q.SecondarySorts) != 0 || len(q.SortTerms) != 0 {
 		return ""
 	}
+	// Rating pages walk catalog_titles_rating_weighted_*; the planner
+	// finds them (rating_weighted.go).
 	switch q.Sort {
-	case core.SortTitle, core.SortAdded, core.SortYear, core.SortRating, core.SortDuration, core.SortUpdated:
+	case core.SortTitle, core.SortAdded, core.SortYear, core.SortDuration, core.SortUpdated:
 		column := strings.TrimPrefix(browseSortColumn("t", q.Filter.Type, q.Sort), "t.")
 		return plexClientCoverName(column, q.Desc)
 	default:

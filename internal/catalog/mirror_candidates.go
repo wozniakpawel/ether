@@ -31,7 +31,7 @@ func (m *Mirror) SnapshotCandidates(ctx context.Context, typ core.MediaType, ord
 	case core.SortTitle:
 		column = "sort_title"
 	case core.SortRating:
-		column = "rating"
+		column = "(" + weightedRatingSQL("") + ")"
 	case core.SortReleased:
 		column = "released_ts"
 	case core.SortAdded:
