@@ -183,6 +183,21 @@ func jellyfinAnamorphic(s frontend.StreamInfo) (bool, bool) {
 	return n != d, true
 }
 
+// subtitleLanguageCode spells a two-letter language as Jellyfin does for a
+// subtitle file: ISO 639-2/T. Tracks inside a file carry three letters already,
+// and an app that remembers a pick by this value compares the text. Codes with a
+// region stay as they are.
+func subtitleLanguageCode(code string) string {
+	if len(code) != 2 {
+		return code
+	}
+	base, err := language.ParseBase(code)
+	if err != nil {
+		return code
+	}
+	return base.ISO3()
+}
+
 func jellyfinLanguageName(code string) string {
 	code = strings.TrimSpace(code)
 	if code == "" || strings.EqualFold(code, "und") || strings.EqualFold(code, "undetermined") {

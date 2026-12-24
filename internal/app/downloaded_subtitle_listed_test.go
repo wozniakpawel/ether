@@ -113,7 +113,7 @@ func TestDownloadedSubtitleStaysListedJellyfin(t *testing.T) {
 					}
 					src, dutch, text := doc.MediaSources[0], -1, ""
 					for _, st := range src.MediaStreams {
-						if st.Type == "Subtitle" && strings.HasPrefix(st.Language, "nl") {
+						if st.Type == "Subtitle" && st.Language == "nld" {
 							if dutch >= 0 {
 								t.Fatalf("%s lists Dutch twice: %+v", name, src.MediaStreams)
 							}
@@ -308,7 +308,7 @@ func TestJellyfinAndroidSubtitleMatchesItsCodec(t *testing.T) {
 			}
 			found := false
 			for _, st := range doc.MediaSources[0].MediaStreams {
-				if st.Language != "nl" {
+				if st.Language != "nld" {
 					continue
 				}
 				found = true

@@ -237,7 +237,7 @@ func assertFirstPlaybackTracks(t *testing.T, protocol frontend.Protocol, product
 	}
 	nlAudio, nlSubtitle := source.MediaStreams[2], source.MediaStreams[4]
 	if nlAudio.Index != 2 || nlAudio.Type != "Audio" || nlAudio.Language != "nl" ||
-		nlSubtitle.Index != 4 || nlSubtitle.Type != "Subtitle" || nlSubtitle.Language != "nl" ||
+		nlSubtitle.Index != 4 || nlSubtitle.Type != "Subtitle" || nlSubtitle.Language != "nld" ||
 		nlSubtitle.IsDefault != automatic || nlSubtitle.DeliveryUrl != "/sessions/media/session/scoped/subtitles/4.vtt" {
 		t.Fatalf("first PlaybackInfo lost real tracks or sidecar delivery: %s", w.Body)
 	}

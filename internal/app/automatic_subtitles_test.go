@@ -753,7 +753,7 @@ func assertFirstPlaybackInfoSubtitle(ctx context.Context, t *testing.T, b *sessi
 	w := readPlayback()
 	if awaitLateSidecar != nil {
 		for _, track := range info.MediaSources[0].MediaStreams {
-			if track.Type == "Subtitle" && track.IsExternal && track.Language == "nl" {
+			if track.Type == "Subtitle" && track.IsExternal && track.Language == "nld" {
 				t.Fatal("PlaybackInfo returned the sidecar before the provider was released")
 			}
 		}
@@ -762,7 +762,7 @@ func assertFirstPlaybackInfoSubtitle(ctx context.Context, t *testing.T, b *sessi
 	}
 	source := info.MediaSources[0]
 	for _, track := range source.MediaStreams {
-		if track.Type != "Subtitle" || !track.IsExternal || track.Language != "nl" {
+		if track.Type != "Subtitle" || !track.IsExternal || track.Language != "nld" {
 			continue
 		}
 		if wantMiss {
