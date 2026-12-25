@@ -1764,7 +1764,7 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 	}
 	c.writeGen.Add(1)
 	if textChanged {
-		c.titleText.gen.Add(1)
+		c.titleTextChanged()
 	}
 	c.publishSourceAliases(ctx, aliases, titles)
 	if len(fresh) > 0 {

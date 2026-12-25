@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/auth"
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerlang"
@@ -64,5 +65,41 @@ func TestChoiceDefaultsToTheServerLanguage(t *testing.T) {
 	}
 	if _, err := s.Set(ctx, first, "not a language"); !errors.Is(err, viewerlang.ErrLanguage) {
 		t.Fatal(err)
+	}
+}
+
+// A choice saved on one node of a cluster is the other node's at once: its
+// pages change and its fill is woken, without waiting for the next look.
+func TestAChoiceReachesTheOtherNodes(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	if _, err := auth.New(ctx, db, auth.Options{}); err != nil {
+		t.Fatal(err)
+	}
+	local, _ := identity.NewLocal(db)
+	viewer, err := local.CreateViewer(ctx, "first", "password-1234")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := clusterbus.NewHub()
+	saving := viewerlang.New(db, func() string { return "en-GB" })
+	saving.SetBus(hub.Node("saving"))
+	defer saving.SetBus(nil)
+	leader := viewerlang.New(db, func() string { return "en-GB" })
+	leader.SetBus(hub.Node("leader"))
+	defer leader.SetBus(nil)
+	woken := make(chan struct{}, 1)
+	leader.OnChange(func() { woken <- struct{}{} })
+	// The leader has just looked, so by itself it would not look again yet.
+	if got := leader.Languages(ctx); len(got) != 0 {
+		t.Fatal(got)
+	}
+	gen := leader.Generation()
+	if _, err := saving.Set(ctx, viewer, "pl-PL"); err != nil {
+		t.Fatal(err)
+	}
+	<-woken
+	if got := leader.Languages(ctx); !slices.Equal(got, []string{"pl-PL"}) || leader.Generation() == gen {
+		t.Fatalf("the leader reads %v at generation %d (was %d)", got, leader.Generation(), gen)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
@@ -61,6 +62,9 @@ type titleTextState struct {
 	failures  int       // requests that failed in a row
 	restUntil time.Time // nothing is asked or queued before
 
+	bus      *clusterbus.Invalidator // SetTitleTextBus
+	followed func()                  // tests only: another node's change was applied
+
 	names translatedNames // title_text_search.go
 }
 
@@ -72,7 +76,9 @@ func (s *titleTextState) init() {
 	})
 }
 
-// WakeTitleTexts starts a backfill pass, for a language just chosen.
+// WakeTitleTexts starts a backfill pass, for a language just chosen. The
+// fill runs on the leader: the store of the choices calls this on every node
+// when any of them saved one (viewerlang.Store.SetBus).
 func (c *Catalog) WakeTitleTexts() {
 	c.titleText.init()
 	select {
@@ -428,7 +434,7 @@ func (c *Catalog) storeTitleTexts(ctx context.Context, rows []titleTextRow) erro
 	if err != nil || !changed {
 		return err
 	}
-	c.titleText.gen.Add(1)
+	c.titleTextChanged()
 	c.noteTranslatedNames(ctx, rows)
 	return nil
 }

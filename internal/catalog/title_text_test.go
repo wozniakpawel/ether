@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -432,5 +433,44 @@ func TestRefusedQueueWaitsInsteadOfAskingPerPageView(t *testing.T) {
 	}
 	if wait := c.titleTextStep(ctx, <-c.titleText.queue); wait != 2*time.Minute || requests.Load() != 2 {
 		t.Fatalf("the second refusal waits %v after %d requests", wait, requests.Load())
+	}
+}
+
+// Text the leader stores changes the generation of the other nodes, which
+// drops the pages they cached, and their search finds the new name.
+func TestStoredTextReachesTheOtherNodes(t *testing.T) {
+	ctx := context.Background()
+	leader, _ := textCatalog(t, "pl-PL")
+	seedTextMovies(t, leader, 20)
+	other, err := New(leader.db, nil, config.Catalog{Language: "en-GB", Region: "GB"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.SetViewerLanguages(func(context.Context) []string { return []string{"pl-PL"} })
+	hub := clusterbus.NewHub()
+	leader.SetTitleTextBus(hub.Node("leader"))
+	defer leader.SetTitleTextBus(nil)
+	followed := make(chan struct{}, 1)
+	other.titleText.followed = func() { followed <- struct{}{} }
+	other.SetTitleTextBus(hub.Node("other"))
+	defer other.SetTitleTextBus(nil)
+
+	// The other node has searched before: it holds an index without the name.
+	if roots, err := other.translatedSearchRoots(ctx, parseSearchQuery("Zażółć 20"), true, true, 10); err != nil || len(roots) != 0 {
+		t.Fatal(len(roots), err)
+	}
+	gen := other.TitleTextGeneration()
+	if err := leader.fetchTitleText(ctx, titleTextJob{key: core.MovieKey(20)}); err != nil {
+		t.Fatal(err)
+	}
+	<-followed
+	if other.TitleTextGeneration() == gen {
+		t.Fatal("the other node kept its generation, and with it its cached pages")
+	}
+	if roots, err := other.translatedSearchRoots(ctx, parseSearchQuery("Zażółć 20"), true, true, 10); err != nil || len(roots) != 1 {
+		t.Fatalf("the other node's search finds %d, %v", len(roots), err)
+	}
+	if got := other.LocalizeTitles(ctx, "pl-PL", []core.Title{{Key: core.MovieKey(20), Type: core.TypeMovie, Title: "Film 20"}}); got[0].Title != "Zażółć 20" {
+		t.Fatalf("the other node shows %q", got[0].Title)
 	}
 }
