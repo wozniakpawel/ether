@@ -64,7 +64,9 @@ func TestRejectedCopyMovesToTheNextSourceAtOnce(t *testing.T) {
 			}
 		}))
 	info = req.Info
-	mustContain(t, runner.starts[0], "-c:v copy", "dovi_rpu=strip=1")
+	// Beta strips this copy by unit type. The detector counts the packets any
+	// bitstream filter refuses.
+	mustContain(t, runner.starts[0], "-c:v copy", "filter_units=remove_types=62|63")
 	ready <- s
 	s.ServePlaylist(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/index.m3u8", nil))
 	client := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
