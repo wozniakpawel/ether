@@ -15,13 +15,16 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -61,9 +64,22 @@ func (s *playedSource) Close() error      { return nil }
 type playedEngine struct {
 	size  int64
 	sizes map[string]int64 // by release, where it differs
+	hang  string           // a release that opens only once its caller gives up
+	mu    sync.Mutex
+	opens map[string]int // counted when set
 }
 
-func (e *playedEngine) Open(_ context.Context, id string, _ []byte) (core.MediaSource, error) {
+func (e *playedEngine) Open(ctx context.Context, id string, _ []byte) (core.MediaSource, error) {
+	e.mu.Lock()
+	if e.opens != nil {
+		e.opens[id]++
+	}
+	hang := id == e.hang
+	e.mu.Unlock()
+	if hang {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
 	return &playedSource{id: id, size: cmp.Or(e.sizes[id], e.size)}, nil
 }
 func (e *playedEngine) Prefetch(context.Context, string, []byte, int64, int64) error { return nil }
@@ -674,6 +690,83 @@ func TestLocalFilePlaysAfterAUsenetCopy(t *testing.T) {
 			defer x.mgr.Stop(ps.ID)
 			if got := ps.Resolution.Release.ID; got != want {
 				t.Errorf("Jellyfin plays %s, want %s", got, want)
+			}
+		})
+	}
+}
+
+// The first file can turn out not to have the viewer's language. The app keeps
+// the tracks of its queue, so the queue has to go on to the file that plays. If
+// no file has the language, Play takes the one the queue listed and does not
+// open the others again.
+func TestQueueGoesOnToTheViewersLanguage(t *testing.T) {
+	const firstSize, secondSize, thirdSize = playedLowBitrate + 2<<20, playedLowBitrate + 1<<20, playedLowBitrate
+	for _, tc := range []struct {
+		name   string
+		second string // audio language of the second file
+		slow   bool   // the second file takes longer than a queue may wait
+		tracks int    // audio tracks the queue lists: the first file has one, the second two
+		plays  string // "" where Play may go on by itself, as when a queue had no time
+	}{
+		{name: "the second file has it", second: "en", tracks: 2, plays: "rel-second"},
+		{name: "no file has it", second: "fr", tracks: 1, plays: "rel-first"},
+		{name: "no time to find it", second: "en", slow: true, tracks: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newPlayedLab(t, 0, thirdSize)
+			offer := func(id, height string, size int64) core.Release {
+				name := "Fjord.Harbor.1999." + height + ".WEB-DL.DDP5.1.H.264-GRP"
+				return core.Release{ID: id, GUID: id, Indexer: "offline", Name: name, Size: size, PubDate: fixedNow.Add(-24 * time.Hour), NZBURL: "offline", Info: releaseparse.Parse(name)}
+			}
+			x.engine.sizes = map[string]int64{"rel-first": firstSize, "rel-second": secondSize}
+			x.engine.opens = map[string]int{}
+			if tc.slow {
+				x.engine.hang = "rel-second"
+			}
+			x.probe = func(length time.Duration, size int64) core.MediaInfo {
+				info := playedProbe(length, size)
+				info.Streams = info.Streams[:2]
+				info.Streams[1].Language = "fr"
+				if size == secondSize {
+					info.Streams[1].Language = tc.second
+					info.Streams = append(info.Streams, core.StreamInfo{Index: 2, Type: "audio", Codec: "ac3", Language: tc.second, Channels: 6})
+				}
+				return info
+			}
+			offers := []core.Release{offer("rel-first", "1080p", firstSize), offer("rel-second", "720p", secondSize)}
+			for i := range 8 { // more than a queue may try
+				offers = append(offers, offer(fmt.Sprintf("rel-more-%d", i), "480p", thirdSize-int64(i)<<20))
+			}
+			x.setSearch(t, true, offers)
+			uri := url.QueryEscape("server://" + x.f.srv.identity().MachineIdentifier + "/com.plexapp.plugins.library/library/metadata/" + x.title.Key.String())
+			rec := httptest.NewRecorder()
+			x.f.srv.ServeHTTP(rec, playedRequest(http.MethodPost, "/playQueues?type=video&uri="+uri, playedLAN, "Accept", "application/json"))
+			if got := strings.Count(rec.Body.String(), `"streamType":2`); rec.Code != http.StatusOK || got != tc.tracks {
+				t.Fatalf("queue %d lists %d audio tracks, want %d", rec.Code, got, tc.tracks)
+			}
+			x.engine.mu.Lock()
+			x.engine.hang = ""
+			queued := maps.Clone(x.engine.opens)
+			x.engine.mu.Unlock()
+			for x.request(t, x.decisionPath(nil), playedLAN).Code == http.StatusServiceUnavailable {
+				runtime.Gosched() // still preparing: apps ask again
+			}
+			sessions := x.mgr.Sessions()
+			if len(sessions) != 1 {
+				t.Fatalf("%d sessions", len(sessions))
+			}
+			if tc.plays == "" {
+				return
+			}
+			if played := sessions[0].Resolution.Release.ID; played != tc.plays {
+				t.Fatalf("plays %s, want %s", played, tc.plays)
+			}
+			x.engine.mu.Lock()
+			defer x.engine.mu.Unlock()
+			for id, n := range x.engine.opens {
+				if id != tc.plays && n != queued[id] {
+					t.Errorf("Play opened %s again: %d times, %d by the queue", id, n, queued[id])
+				}
 			}
 		})
 	}

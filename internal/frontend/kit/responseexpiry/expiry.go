@@ -30,6 +30,9 @@ type Expiry struct {
 	availabilityFallback bool
 	trackAvailability    bool
 	partial              bool
+	unread               bool
+	// Clock tells Note what is over. Without one nothing is.
+	Clock func() time.Time
 	// epoch is the home-work epoch when tracking began. A partial response
 	// stays valid while it is current (core.HomeWorkEpoch).
 	epoch  uint64
@@ -46,10 +49,37 @@ func From(ctx context.Context) *Expiry {
 	return e
 }
 
+// Never is the end of a response that nobody may keep.
+var Never = time.Unix(1, 0)
+
+// Note limits the response to at. One that has come already says that something
+// could not be read (Unread).
 func Note(ctx context.Context, at time.Time) {
 	if e := From(ctx); e != nil {
+		if !at.IsZero() && e.Clock != nil && !at.After(e.Clock()) {
+			e.MarkUnread()
+		}
 		e.Limit(at)
 	}
+}
+
+// MarkUnread notes that a part of the response could not be read.
+func (e *Expiry) MarkUnread() {
+	if e != nil {
+		e.mu.Lock()
+		e.unread = true
+		e.mu.Unlock()
+	}
+}
+
+// Unread reports whether a part of the response could not be read.
+func (e *Expiry) Unread() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.unread
 }
 
 // ReportScope marks a reader that knows the membership and ordering deadline,
@@ -255,6 +285,9 @@ func Fork(ctx context.Context) (context.Context, *Expiry, func()) {
 		}
 	}
 	ctx, child := Track(ctx, probe)
+	if parent != nil {
+		child.Clock = parent.Clock
+	}
 	return ctx, child, func() {
 		if parent == nil {
 			return
@@ -266,6 +299,7 @@ func Fork(ctx context.Context) (context.Context, *Expiry, func()) {
 		defer parent.mu.Unlock()
 		parent.checks = append(parent.checks, child.checks...)
 		parent.partial = parent.partial || child.partial
+		parent.unread = parent.unread || child.unread
 		parent.scoped = parent.scoped || child.scoped
 		parent.needsFallback = parent.needsFallback || child.needsFallback
 	}

@@ -7,6 +7,9 @@ import (
 	"image"
 	"image/draw"
 	"image/jpeg"
+	"maps"
+	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -670,6 +673,80 @@ func (b *Broker) SourceTrickplay(ctx context.Context, ps *core.PlaySession, requ
 	demand.RequestTrickplay(ctx, src)
 	b.waitForLocalPreview(ctx, src)
 	return !b.trickplayFailed(key, &req)
+}
+
+// storedIndex is the preview index one playback's client reads. The zero value
+// is Ether's own.
+type storedIndex struct {
+	path     string
+	size     int64
+	modified time.Time
+}
+
+// SourceStoredTrickplay opens the preview index another program made for an
+// already authorized local source. Clients read an index in pieces, and the
+// stored one is laid out differently from Ether's own, so the first read
+// decides for the whole playback. A file that has changed since is an error.
+func (b *Broker) SourceStoredTrickplay(ps *core.PlaySession) (*os.File, error) {
+	if b == nil || b.deps.Playback == nil || ps == nil || !previewDemandEnabled(b.deps.Trickplay) {
+		return nil, nil
+	}
+	provider, ok := b.deps.Trickplay.(core.StoredTrickplay)
+	if !ok {
+		return nil, nil
+	}
+	b.mu.Lock()
+	index, decided := b.storedIndexes[ps.ID]
+	b.mu.Unlock()
+	if !decided {
+		input := b.deps.Playback.InputURL(ps.ID)
+		if input == "" {
+			return nil, nil
+		}
+		if path := provider.StoredTrickplayIndex(core.TrickplaySource{InputURL: input, LocalLifetime: b.localPreviewLifetime(input)}); path != "" {
+			if info, err := os.Stat(path); err == nil {
+				index = storedIndex{path: path, size: info.Size(), modified: info.ModTime()}
+			}
+		}
+		index = b.decideStoredIndex(ps.ID, index)
+	}
+	if index.path == "" {
+		return nil, nil
+	}
+	file, err := os.Open(index.path)
+	if err != nil {
+		return nil, err
+	}
+	if info, err := file.Stat(); err != nil || info.Size() != index.size || !info.ModTime().Equal(index.modified) {
+		_ = file.Close()
+		return nil, core.ErrNotFound
+	}
+	return file, nil
+}
+
+// decideStoredIndex keeps the first choice made for a playback and drops those
+// of playbacks that have ended.
+func (b *Broker) decideStoredIndex(id string, index storedIndex) storedIndex {
+	b.mu.Lock()
+	others := slices.Collect(maps.Keys(b.storedIndexes))
+	b.mu.Unlock()
+	ended := slices.DeleteFunc(others, func(other string) bool {
+		_, playing := b.deps.Playback.Session(other)
+		return playing
+	})
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, other := range ended {
+		delete(b.storedIndexes, other)
+	}
+	if first, ok := b.storedIndexes[id]; ok {
+		return first
+	}
+	if b.storedIndexes == nil {
+		b.storedIndexes = make(map[string]storedIndex)
+	}
+	b.storedIndexes[id] = index
+	return index
 }
 
 func (b *Broker) ItemTrickplayBIF(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) ([]byte, error) {

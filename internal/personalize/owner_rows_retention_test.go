@@ -341,3 +341,51 @@ func TestDegradedModelRebuildKeepsLastGoodDiscoveryRows(t *testing.T) {
 	}
 	checkRows(later2, showKey(4, 0))
 }
+
+// Rows of collections are read again every few minutes behind a page that shows them.
+// That moves the version of all screens only when a row has changed.
+func TestOwnerRowsReadAgainMoveTheVersionOnlyWhenTheyDiffer(t *testing.T) {
+	cols := &scriptedCollections{rows: map[string]core.CollectionRow{}}
+	var first, second []core.Title
+	h := newHarness(t, func(o *Options) {
+		cat := o.Catalog.(*fakeCatalog)
+		for j := range 5 {
+			first, second = append(first, cat.titles[showKey(1, j)]), append(second, cat.titles[showKey(2, j)])
+		}
+		cols.rows["mine"] = core.CollectionRow{CollectionID: "mine", Hub: core.Hub{ID: "collection.mine", Title: "Mine", Type: core.TypeShow, Items: first}}
+		o.Collections = cols
+	})
+	u := core.User{ID: 1, IsOwner: true}
+	h.rebuild(u)
+	mustSavePage(t, h.e, rpage(libPage(2), prow(KindCollectionPrefix+"mine", core.PlacementPinned, 1)))
+	at := testNow
+	open := func() uint64 {
+		t.Helper()
+		for range 2 { // the first reads the rows behind it, the second shows them
+			at = at.Add(ownerRowsTTL + time.Minute)
+			h.clock.Set(at)
+			hc := hubContext(at, core.DeviceDesktop)
+			hc.SectionID = 2
+			if _, err := h.e.SectionHubsFor(t.Context(), &u, core.TypeShow, hc, 12); err != nil {
+				t.Fatal(err)
+			}
+			if idle := h.e.BackgroundIdle(); idle != nil {
+				<-idle
+			}
+		}
+		return h.e.LayoutVersion()
+	}
+	open()
+	version := open()
+	if got := open(); got != version {
+		t.Errorf("version %d after the same rows, want %d", got, version)
+	}
+	cols.mu.Lock()
+	row := cols.rows["mine"]
+	row.Hub.Items = second
+	cols.rows["mine"] = row
+	cols.mu.Unlock()
+	if got := open(); got == version {
+		t.Error("the version stands although the row has other titles")
+	}
+}

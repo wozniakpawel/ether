@@ -117,6 +117,34 @@ func TestChannelSourceAdmission(t *testing.T) {
 		t.Fatal("stale delivery poisoned selection")
 	}
 
+	t.Run("copies a channel doesn't open are told apart from none, and are its last resort", func(t *testing.T) {
+		for _, tc := range []struct {
+			release core.Release
+			over    bool
+			runtime time.Duration
+		}{{rel("large", "The.Signal.1999.1080p.BluRay.H.264-GRP", 9000), true, title.Runtime}, {rel("remux", "The.Signal.1999.1080p.BluRay.REMUX.H.264-GRP", 30000), true, title.Runtime},
+			{rel("length", "The.Signal.1999.1080p.BluRay.H.264-GRP", 9000), true, 0}, {rel("other", "Another.Film.2004.1080p.BluRay.H.264-GRP", 9000), false, title.Runtime}} {
+			title := *title
+			title.Runtime = tc.runtime
+			cfg := testCfg()
+			cfg.Quality.Default = "4K" // it allows a remux
+			svc := New(&fakeIndexer{releases: []core.Release{tc.release}}, fakeHealth{}, nil, cfg, Options{})
+			_, err := svc.Resolve(t.Context(), core.ResolveRequest{Title: &title, Client: caps})
+			var limit *core.ChannelSourceLimitError
+			if !errors.Is(err, core.ErrNotAvailable) || errors.As(err, &limit) != tc.over {
+				t.Fatalf("%s: %v", tc.release.ID, err)
+			}
+			if tc.over {
+				last := caps
+				last.BroadcastBitrateKbps, last.MaxBitrateKbps, last.BroadcastLastResort = limit.NeedsKbps, limit.NeedsKbps, true
+				if res, err := svc.Resolve(t.Context(), core.ResolveRequest{Title: &title, Client: last}); err != nil || res.Release.ID != tc.release.ID {
+					t.Fatalf("%s as the last resort at %d kbps: %v", tc.release.ID, limit.NeedsKbps, err)
+				}
+			}
+			svc.Close()
+		}
+	})
+
 	t.Run("substitution requires fresh verified budget-fitting cached source", func(t *testing.T) {
 		idx := &fakeIndexer{}
 		svc := New(idx, fakeHealth{}, nil, testCfg(), Options{})

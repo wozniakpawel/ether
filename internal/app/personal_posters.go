@@ -21,6 +21,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
@@ -433,7 +434,7 @@ func runPersonalPosterFFmpeg(ctx context.Context, ffmpegPath, inputPath, outputP
 	runCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	seekSec := strconv.FormatFloat(seek.Seconds(), 'f', 3, 64)
-	cmd := exec.CommandContext(
+	cmd := encguard.Guard(exec.CommandContext(
 		runCtx,
 		ffmpegPath,
 		"-nostdin",
@@ -447,7 +448,7 @@ func runPersonalPosterFFmpeg(ctx context.Context, ffmpegPath, inputPath, outputP
 		"-q:v", "4",
 		"-f", "image2",
 		outputPath,
-	)
+	))
 	if err := cmd.Run(); err != nil {
 		return false
 	}

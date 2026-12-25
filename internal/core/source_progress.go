@@ -60,6 +60,9 @@ func (t *SourceTransfer) Watch(ctx context.Context) func() {
 	}
 }
 
+// Watched reports that a caller waits for the transfer.
+func (t *SourceTransfer) Watched() bool { return t.active.Load() }
+
 func (t *SourceTransfer) Receive(n int) {
 	if n <= 0 || !t.active.Load() {
 		return

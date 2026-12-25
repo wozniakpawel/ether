@@ -31,6 +31,7 @@ func (h *Handler) handleLogsDownload(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintln(bw, "# Known credential fields are redacted. Review before sharing; unrecognized secrets may remain. Settings and database files are not included.")
 	var files []string
 	if h.deps.LogDir != "" {
+		logfile.Flush()
 		files = logfile.Files(h.deps.LogDir)
 	}
 	mainContributed := false

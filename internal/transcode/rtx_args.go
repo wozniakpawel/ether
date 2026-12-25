@@ -74,7 +74,7 @@ func buildRTXArgs(s runSpec) (args []string, keyframes []byte, err error) {
 	args = []string{"--avhw", "--device", "0", "--video-track", "1", "-i", s.Input,
 		"--input-option", "format_whitelist:" + vodInputFormats,
 		"--input-option", "protocol_whitelist:http,https,tcp,tls,crypto",
-		"--input-option", "rw_timeout:15000000",
+		"--input-option", "rw_timeout:30000000",
 		"--input-analyze", "5", "--input-probesize", "5000000"}
 	if s.BigProbe {
 		args = append(args, "--input-analyze", "20", "--input-probesize", "20000000")

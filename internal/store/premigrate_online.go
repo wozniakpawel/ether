@@ -56,8 +56,13 @@ type fencedSnapshot struct {
 	path    string
 	mark    string
 	copying atomic.Pointer[chan struct{}] // the serving copier's completion signal
+	gone    chan struct{}                 // closed when the fence comes down
 	mu      sync.Mutex                    // one copier
 	hold    *sql.DB
+}
+
+func newFencedSnapshot(path, mark string) *fencedSnapshot {
+	return &fencedSnapshot{path: path, mark: mark, gone: make(chan struct{})}
 }
 
 func (g *writeGate) snapshotFenced() bool {
@@ -93,7 +98,7 @@ func fenceInterruptedSnapshot(path string) *writeGate {
 		return nil
 	}
 	if gate.snapshot.Load() == nil {
-		gate.snapshot.Store(&fencedSnapshot{path: path, mark: string(state)})
+		gate.snapshot.Store(newFencedSnapshot(path, string(state)))
 	}
 	return gate
 }
@@ -245,6 +250,26 @@ func UpgradeSnapshotPending(ctx context.Context, db *sql.DB) bool {
 	return gateOfDB(ctx, db).snapshotFenced()
 }
 
+// UpgradeSnapshotGone returns a channel that is closed once no copy of db's
+// file from before an online upgrade is left to write: it is written, was
+// given up, or none was needed. Work that starts by itself and writes or reads
+// much begins only then. Beside the copy both take several times as long on an
+// ordinary disk, and what clients want to store waits for both.
+func UpgradeSnapshotGone(ctx context.Context, db *sql.DB) <-chan struct{} {
+	if gate := gateOfDB(ctx, db); gate != nil {
+		if f := gate.snapshot.Load(); f != nil {
+			return f.gone
+		}
+	}
+	return noSnapshot
+}
+
+var noSnapshot = func() chan struct{} {
+	none := make(chan struct{})
+	close(none)
+	return none
+}()
+
 // FinishUpgradeSnapshot writes the pre-migrate snapshot an online upgrade
 // fenced, publishes it and lets the upgrade's backfills start. A server calls
 // it once it listens. A resting upgrade (RestOnlineUpgrade) copies when its
@@ -335,6 +360,7 @@ func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, mark
 		storeLog().Info("store: wrote pre-migrate snapshot", "path", dst, "method", "background copy", "duration", time.Since(start), "waited_for_clients", yield.waited)
 	}
 	gate.snapshot.Store(nil)
+	close(f.gone)
 	// Checkpoints may run again. No hold begins under the fence, so the
 	// next chunk is what measures the WAL the copy left behind; this is for
 	// a hold that the fence found already there (wal_hold.go).

@@ -265,7 +265,7 @@ func (s *Service) ChannelSourceAllowed(ctx context.Context, r core.Release, caps
 	// Pack and direct-link listings may not have an individual file size.
 	// Playback rechecks this gate with the selected file before admission.
 	if r.Size <= 0 || title.Runtime <= 0 {
-		return caps.PreloadsChannelSource() || title.Runtime > 0
+		return caps.PreloadsChannelSource() || caps.BroadcastLastResort || title.Runtime > 0
 	}
 	required := float64(r.Size) / title.Runtime.Seconds()
 	now := s.now()

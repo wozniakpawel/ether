@@ -27,6 +27,7 @@ import { t } from "../../i18n";
 import { ApiError, errorMessage } from "../../lib/api";
 import { databaseApi, type DatabaseAttempt } from "../../lib/database";
 import { formatBytes } from "../../lib/format";
+import { databaseShrink } from "../../lib/health";
 import { useAsync, useInterval } from "../../lib/hooks";
 import { startupStatus } from "../../lib/ops";
 import { DatabaseMaintenanceTask } from "./MaintenanceSchedule";
@@ -39,6 +40,7 @@ export function DatabaseSettings() {
   // The database check below reads this too, so the card and the check say the same.
   const databaseStatus = useDatabaseStatus();
   const checked = databaseStatusHealth(databaseStatus.data?.value);
+  const shrink = databaseShrink(databaseStatus.data?.value);
   const [live, setLive] = useState<DatabaseAttempt>();
   const [open, setOpen] = useState<boolean>();
   const [phase, setPhase] = useState<Phase>();
@@ -183,6 +185,9 @@ export function DatabaseSettings() {
                 ))}
             </div>
             {!running && updateBadge?.step ? <UpgradeStepLine step={updateBadge.step} /> : null}
+            {!running && shrink ? (
+              <p className="text-pretty text-sm text-fg-muted">{shrink}</p>
+            ) : null}
             {moveStatus && (
               <p
                 role="status"
@@ -208,8 +213,14 @@ export function DatabaseSettings() {
                   : t("View completed move")}
             </Button>
           ) : data.moveAvailable ? (
-            <Button variant="outline" size="sm" onClick={start}>
-              {t("Move to PostgreSQL")} <ArrowRight size={15} aria-hidden />
+            <Button variant="outline" size="sm" onClick={start} disabled={Boolean(updateBadge)}>
+              {updateBadge ? (
+                t("Move after the update")
+              ) : (
+                <>
+                  {t("Move to PostgreSQL")} <ArrowRight size={15} aria-hidden />
+                </>
+              )}
             </Button>
           ) : null}
         </div>
@@ -258,7 +269,9 @@ export function DatabaseSettings() {
               </Button>
             )}
             {shownPhase === "progress" && move?.state === "failed" && data.moveAvailable && (
-              <Button onClick={start}>{t("Try again")}</Button>
+              <Button onClick={start} disabled={Boolean(updateBadge)}>
+                {updateBadge ? t("Move after the update") : t("Try again")}
+              </Button>
             )}
           </div>
         }

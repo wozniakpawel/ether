@@ -10,6 +10,11 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// fixedTimes reports blocks or pins of the owner. Such a channel plans with the
+// listed lengths: the minutes that real ones gain over a day would come together as
+// one long gap before the next fixed time.
+func (c Channel) fixedTimes() bool { return len(c.Blocks) > 0 || len(c.Pins) > 0 }
+
 // Schedule uses one calendar for epoch loops, dayparts and priority pins.
 // Saved zero-value playout rules retain their original anchors and ordering.
 func Schedule(c Channel, from, until time.Time) []Programme {
@@ -18,6 +23,9 @@ func Schedule(c Channel, from, until time.Time) []Programme {
 	}
 	if c.clipDuration == nil {
 		c.Look = nil
+	}
+	if c.fixedTimes() {
+		c.lengths = nil
 	}
 	if len(c.Clock) > 0 && c.clipDuration != nil {
 		return clockSchedule(c, from, until)
@@ -56,39 +64,81 @@ func emitCycle(out *[]Programme, c Channel, items []Item, seg segment, anchor, e
 		emitSlate(out, c, anchor, end, from, until)
 		return
 	}
-	var cycle time.Duration
 	for _, item := range ordered {
 		if item.DurationMS <= 0 || item.Slate == offAirSlate {
 			return
 		}
-		cycle += time.Duration(item.DurationMS) * time.Millisecond
 	}
-	if cycle <= 0 {
-		return
+	cursor, next, first := anchor, 0, from
+	if seg.endless {
+		if c.lengths.fills() {
+			// Which commercials play depends on what played before. Each day begins
+			// anew, so that every window has the same ones.
+			first = dayStart(from, zoneOf(c.Timezone)).AddDate(0, 0, -1)
+		}
+		cursor, next = c.lengths.loopStart(ordered, anchor, first)
 	}
-	cursor := anchor
-	if from.After(cursor) {
-		cursor = cursor.Add((from.Sub(cursor) / cycle) * cycle)
-	}
-	for cursor.Before(until) && cursor.Before(end) && len(*out) < 20000 {
-		for _, item := range ordered {
-			finish := cursor.Add(time.Duration(item.DurationMS) * time.Millisecond)
-			if finish.After(end) {
-				finish = end
+	day := time.Time{}
+	walkLoop(c.lengths, ordered, cursor, next, first, func(item Item, start time.Time, _ int) (time.Time, bool) {
+		if !start.Before(end) || !start.Before(until) || len(*out) >= 20000 {
+			return start, false
+		}
+		finish := start.Add(time.Duration(item.DurationMS) * time.Millisecond)
+		finish = minTime(finish, end)
+		appendProgramme(out, c, item, start, finish, from, until)
+		fill := c.lengths.fill(item.Key, start)
+		if fill == 0 || !finish.Before(end) {
+			return finish, true
+		}
+		if today := dayStart(start, zoneOf(c.Timezone)); seg.endless && c.momentHistory != nil && !today.Equal(day) {
+			day, *c.momentHistory = today, momentHistory{last: map[string]time.Time{}}
+		}
+		filled := minTime(finish.Add(fill), end)
+		fillGap(out, c, nil, finish, filled, from, until)
+		return filled, true
+	})
+}
+
+// walkLoop goes through a list over and over from a place in it. It calls each for
+// the titles from a little before a moment on, with the length they have at that
+// start, until each says that it was the last.
+func walkLoop(lengths *titleLengths, ordered []Item, cursor time.Time, next int, from time.Time, each func(item Item, start time.Time, index int) (end time.Time, more bool)) {
+	for stuck := false; ; {
+		// While no length changes, whole cycles are skipped in one step.
+		change := lengths.nextChange(cursor)
+		if limit := minTime(from, change); !stuck && limit.After(cursor.Add(6*time.Hour)) {
+			var cycle time.Duration
+			for _, item := range ordered {
+				item = lengths.at(item, cursor)
+				cycle += time.Duration(item.DurationMS)*time.Millisecond + lengths.fill(item.Key, cursor)
 			}
-			appendProgramme(out, c, item, cursor, finish, from, until)
-			cursor = finish
-			if !cursor.Before(end) || !cursor.Before(until) {
+			if cycle > 0 {
+				cursor = cursor.Add(limit.Sub(cursor) / cycle * cycle)
+			}
+		}
+		began := cursor
+		for range ordered {
+			item := lengths.at(ordered[next], cursor)
+			if stuck { // all that is left of the list was left out
+				item = ordered[next]
+			}
+			end, more := each(item, cursor, next)
+			if !more {
+				return
+			}
+			cursor, next = end, (next+1)%len(ordered)
+			if !cursor.Before(change) {
 				break
 			}
 		}
+		stuck = cursor.Equal(began)
 	}
 }
 
 func weeklySchedule(c Channel, from, until time.Time) []Programme {
 	if len(c.Blocks) == 0 && epochCalendar(c) && (c.Look == nil || c.Look.Placement != "insert") {
 		var out []Programme
-		emitCycle(&out, c, c.Items, segment{shuffle: c.Shuffle}, c.Epoch, until.Add(24*time.Hour), from, until, 0)
+		emitCycle(&out, c, c.Items, segment{shuffle: c.Shuffle, endless: true}, c.Epoch, until.Add(24*time.Hour), from, until, 0)
 		return out
 	}
 	return scheduleCalendar(c, from, until, zoneOf(c.Timezone))
@@ -207,6 +257,7 @@ type segment struct {
 	repeat                  int
 	marathon                core.RatingKey
 	offAir                  bool
+	endless                 bool // counted from the channel's epoch, not from a day
 }
 
 func emitSegment(out *[]Programme, c Channel, seg segment, day time.Time, startMin, endMin int, from, until time.Time, loc *time.Location, salt int64, recent programmeHistory) {
@@ -315,12 +366,29 @@ func emitWalk(out *[]Programme, c Channel, items []Item, seg segment, anchor, en
 			cursor = ready
 			continue
 		}
+		listed := time.Duration(item.DurationMS) * time.Millisecond
+		item = c.lengths.at(item, cursor)
 		dur := time.Duration(item.DurationMS) * time.Millisecond
 		if dur <= 0 {
 			step++
 			continue
 		}
 		finish := cursor.Add(dur)
+		// What the real length left of the title's place belongs to commercials.
+		place := time.Time{}
+		if alignStep == 0 && dur < listed {
+			if c.Look != nil && c.Look.BreakPattern != nil && c.Look.BreakPattern.ClockAlignment == "half" && c.reel != nil {
+				place = cursor.Add(listed)
+				if half := 30 * time.Minute; listed%half == 0 { // back to the half hour, if it was lost
+					if place = snapForward(place.Add(-half+time.Nanosecond), half, loc); place.Before(finish) {
+						place = place.Add(half)
+					}
+				}
+				place = minTime(place, end)
+			} else if fill := c.lengths.fill(item.Key, cursor); fill > 0 {
+				place = minTime(finish.Add(fill), end)
+			}
+		}
 		if seg.fit != "pad" && alignStep > 0 {
 			if boundary := snapForward(cursor.Add(time.Nanosecond), alignStep, loc); finish.After(boundary) {
 				finish = boundary
@@ -342,6 +410,9 @@ func emitWalk(out *[]Programme, c Channel, items []Item, seg segment, anchor, en
 		if seg.fit == "shift" && finish.After(podEnd) {
 			podEnd = finish
 		}
+		if !place.IsZero() {
+			podEnd = maxTime(place, finish)
+		}
 		firstPiece := len(*out)
 		finish = emitProgrammeWithPods(out, c, item, cursor, finish, from, until, podEnd)
 		if strip := seg.strips[item.SourceID]; strip.position != nil && len(*out) > firstPiece {
@@ -353,6 +424,11 @@ func emitWalk(out *[]Programme, c Channel, items []Item, seg segment, anchor, en
 		last = item.Key
 		cursor = finish
 		step++
+		if cursor.Before(place) {
+			fillGap(out, c, nil, cursor, place, from, until)
+			cursor = place
+			continue
+		}
 		if alignStep == 0 && c.Look != nil && (c.Look.Placement == "insert" || c.Look.BreakPattern != nil) && (c.Look.BreakPattern == nil || cursor.Before(end)) {
 			for _, clip := range c.momentsWithin(cursor, end.Sub(cursor)) {
 				finish := cursor.Add(time.Duration(clip.DurationMS) * time.Millisecond)
@@ -364,7 +440,7 @@ func emitWalk(out *[]Programme, c Channel, items []Item, seg segment, anchor, en
 			}
 		}
 		if alignStep == 0 && seg.mode != "sources" && len(seg.filler) > 0 && cursor.Before(end) {
-			bump := seg.filler[int(step)%len(seg.filler)]
+			bump := c.lengths.at(seg.filler[int(step)%len(seg.filler)], cursor)
 			bd := time.Duration(bump.DurationMS) * time.Millisecond
 			if bd > 0 {
 				bf := cursor.Add(bd)
@@ -446,8 +522,15 @@ func nextRepeat(ready, next, cursor time.Time) time.Time {
 
 func fillGap(out *[]Programme, c Channel, filler []Item, fromCursor, end, winFrom, winUntil time.Time) {
 	cursor := fromCursor
+	var moments []Item
 	if c.Look != nil && (c.Look.Placement != "insert" || c.programmingFill) {
-		for _, item := range c.momentsWithin(fromCursor, end.Sub(fromCursor)) {
+		moments = c.momentsWithin(fromCursor, end.Sub(fromCursor))
+	}
+	if len(filler) == 0 {
+		moments = c.commercialsWithin(moments, fromCursor, end.Sub(fromCursor))
+	}
+	if len(moments) > 0 {
+		for _, item := range moments {
 			finish := cursor.Add(time.Duration(item.DurationMS) * time.Millisecond)
 			if finish.After(end) {
 				break
@@ -471,12 +554,12 @@ func fillGap(out *[]Programme, c Channel, filler []Item, fromCursor, end, winFro
 		pick := i % len(filler)
 		for k := 0; k < len(filler); k++ {
 			j := (i + k) % len(filler)
-			if d := time.Duration(filler[j].DurationMS) * time.Millisecond; d > 0 && !cursor.Add(d).After(end) {
+			if d := time.Duration(c.lengths.at(filler[j], cursor).DurationMS) * time.Millisecond; d > 0 && !cursor.Add(d).After(end) {
 				pick = j
 				break
 			}
 		}
-		item := filler[pick]
+		item := c.lengths.at(filler[pick], cursor)
 		i = pick + 1
 		dur := time.Duration(item.DurationMS) * time.Millisecond
 		if dur <= 0 {

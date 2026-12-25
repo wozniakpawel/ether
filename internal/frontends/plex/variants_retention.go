@@ -123,24 +123,23 @@ func (p *playIdentities) liveVariantIDs() ([]int64, []variantRef) {
 	return ids, refs
 }
 
-// Prune retires inactive Play Version IDs while preserving their bindings.
-// A live session or a pinned version list keeps its IDs active.
+// Prune deletes the handover of a restart after a day and the old numbers of
+// versions. A live session or a pinned version list keeps its numbers.
 func (s *Server) Prune(ctx context.Context) (int64, error) {
 	if s == nil || s.variantIDs == nil {
 		return 0, nil
 	}
-	ids, refs := s.playIDs.liveVariantIDs()
-	count, err := s.variantIDs.prune(ctx, ids, refs)
-	if err != nil {
-		return count, err
-	}
+	var removed int64
 	if db := s.runtimeDB(); db != nil && s.clusterNode() == nil {
 		result, err := db.ExecContext(ctx, `DELETE FROM plex_restart_hls WHERE saved_at<?`, s.now().Add(-24*time.Hour).UnixMilli())
 		if err != nil {
-			return count, err
+			return 0, err
 		}
-		removed, err := result.RowsAffected()
-		return count + removed, err
+		if removed, err = result.RowsAffected(); err != nil {
+			return 0, err
+		}
 	}
-	return count, nil
+	ids, refs := s.playIDs.liveVariantIDs()
+	count, err := s.variantIDs.prune(ctx, ids, refs)
+	return removed + count, err
 }

@@ -54,6 +54,12 @@ type OfflineDownloadQuota interface {
 
 func WithDownloadRange(ctx context.Context) context.Context { return core.WithDownloadRange(ctx) }
 
+// WithSourceWait tells the reader of a response when its source keeps it
+// waiting and when that is over.
+func WithSourceWait(ctx context.Context, tell func(waiting bool)) context.Context {
+	return core.WithSourceWait(ctx, tell)
+}
+
 // WithDownloadSourceEnded runs ended when a download-range read ends its
 // session on a permanent source failure.
 func WithDownloadSourceEnded(ctx context.Context, ended func()) context.Context {

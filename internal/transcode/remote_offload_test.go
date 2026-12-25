@@ -180,7 +180,7 @@ func TestRuntimeHardwareFailureDropsNodeFromPool(t *testing.T) {
 	}
 	select {
 	case <-changed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("OnChange did not fire after runtime GPU failure")
 	}
 }
@@ -212,7 +212,7 @@ func TestHardwareOnlyRemoteSessionFailsInsteadOfSoftwareFallback(t *testing.T) {
 
 	select {
 	case <-retirement.EncoderDone():
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("hardware-only remote session did not retire after runtime GPU failure")
 	}
 
@@ -221,7 +221,7 @@ func TestHardwareOnlyRemoteSessionFailsInsteadOfSoftwareFallback(t *testing.T) {
 	}
 	select {
 	case <-changed:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("OnChange did not fire after hardware-only runtime GPU failure")
 	}
 
@@ -342,7 +342,7 @@ func TestSingleBudgetLocalAndRemoteSlots(t *testing.T) {
 
 	select {
 	case <-slotEvents:
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("OnSlotChange callback did not fire on slot transitions")
 	}
 

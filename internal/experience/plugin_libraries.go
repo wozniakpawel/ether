@@ -1133,6 +1133,13 @@ func (s *Service) allowedPluginViews(ctx context.Context, v *core.User, views ma
 	}
 	type kind struct{ plugin, key string }
 	pending := make(map[kind][]core.RatingKey)
+	if len(views) > 1 && !s.pluginPolicyPassive(v) {
+		titles := make([]core.Title, 0, len(views))
+		for _, piv := range views {
+			titles = append(titles, piv.Title)
+		}
+		ctx = s.preparePageVisibility(ctx, v, titles)
+	}
 	for key, piv := range views {
 		if piv.Title.Key == 0 || !TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &piv.Title) {
 			continue
@@ -1266,7 +1273,7 @@ func (s *Service) sanitizePluginLibraryQuery(ctx context.Context, lib core.Libra
 // predicates are handled separately by pluginBrowseQuery, which folds them
 // into the query that reaches the store.
 func pluginQuerySQLReady(q frontend.ItemQuery) bool {
-	if q.AdjacentTo != 0 || q.StartAt != 0 || q.Season != nil || q.RegularEpisodesOnly {
+	if q.AdjacentTo != 0 || q.StartAt != 0 || q.Season != nil || q.RegularEpisodesOnly || q.Resumable {
 		return false
 	}
 	if q.Favorite != nil && *q.Favorite {
@@ -1283,6 +1290,7 @@ func pluginQuerySQLReady(q frontend.ItemQuery) bool {
 		len(f.ContentRatings) == 0 && len(f.ExcludeContentRatings) == 0 && f.MinContentRating == "" &&
 		len(f.IncludeCollectionNames) == 0 && len(f.ExcludeCollectionNames) == 0 &&
 		f.Collection == 0 && len(f.Collections) == 0 && len(f.ExcludeCollections) == 0 &&
+		len(f.Tags) == 0 && len(f.TagNames) == 0 &&
 		len(f.Credits) == 0 && len(f.StudioFilters) == 0 && len(f.TitleFilters) == 0 &&
 		f.FirstCharacter == "" &&
 		f.NameStartsWith == "" && f.NameStartsWithOrGreater == "" && f.NameLessThan == "" &&
@@ -2341,6 +2349,9 @@ func (s *Service) filterPluginTitles(ctx context.Context, v *core.User, items []
 	if len(items) == 0 {
 		return nil, nil
 	}
+	if !s.pluginPolicyPassive(v) {
+		ctx = s.preparePageVisibility(ctx, v, items)
+	}
 	var watched map[core.RatingKey]core.WatchStatus
 	if q.Watched != nil {
 		keys := make([]core.RatingKey, len(items))
@@ -2438,12 +2449,40 @@ func (s *Service) pluginLibraryFacetsAtLevel(ctx context.Context, viewer *core.V
 	if lib.IsPluginBacked() && s.pluginTitlesHidden(v) {
 		return []core.FacetValue{}, nil
 	}
-	if level != "" {
-		if lf, ok := s.d.PluginLibraries.(PluginLevelFacetLibraries); ok {
-			return lf.FacetsAtLevel(ctx, lib, level, name)
-		}
+	var values []core.FacetValue
+	if lf, ok := s.d.PluginLibraries.(PluginLevelFacetLibraries); ok && level != "" {
+		values, err = lf.FacetsAtLevel(ctx, lib, level, name)
+	} else {
+		values, err = s.d.PluginLibraries.Facets(ctx, lib, name)
 	}
-	return s.d.PluginLibraries.Facets(ctx, lib, name)
+	return dropBlockedGenres(values, s.blockedGenreFacet(ctx, v, lib, name), func(f core.FacetValue) string { return f.Title }), err
+}
+
+// blockedGenreFacet is the genres that a list of this facet must not name to
+// the viewer, or nil when the facet lists something else.
+func (s *Service) blockedGenreFacet(ctx context.Context, v *core.User, lib core.Library, facet string) []string {
+	if s.d.PageExclusions == nil {
+		return nil
+	}
+	blocked := s.d.PageExclusions(ctx, v, s.d.PluginLibraries.RootMediaType(ctx, lib)).ExcludeGenres
+	kinds, ok := s.d.PluginLibraries.(interface {
+		GenreFacet(context.Context, core.Library, string) bool
+	})
+	if len(blocked) == 0 || ok && !kinds.GenreFacet(ctx, lib, facet) {
+		return nil
+	}
+	return blocked
+}
+
+func dropBlockedGenres[T any](values []T, blocked []string, name func(T) string) []T {
+	if len(blocked) == 0 {
+		return values
+	}
+	return slices.DeleteFunc(slices.Clone(values), func(v T) bool {
+		return slices.ContainsFunc(blocked, func(genre string) bool {
+			return strings.EqualFold(strings.TrimSpace(genre), strings.TrimSpace(name(v)))
+		})
+	})
 }
 
 func (s *Service) filterLibraryFacets(ctx context.Context, viewer *core.Viewer, lib core.Library, name string) ([]core.FacetValue, bool, error) {
@@ -2714,12 +2753,13 @@ func (s *Service) LibraryFacetBucketsAtLevel(ctx context.Context, viewer *core.V
 	if !declared {
 		return nil, core.ErrNotFound
 	}
-	if level != "" {
-		if lf, ok := s.d.PluginLibraries.(PluginLevelFacetLibraries); ok {
-			return lf.FacetBucketsAtLevel(ctx, lib, level, field)
-		}
+	var buckets []frontend.FacetBucket
+	if lf, ok := s.d.PluginLibraries.(PluginLevelFacetLibraries); ok && level != "" {
+		buckets, err = lf.FacetBucketsAtLevel(ctx, lib, level, field)
+	} else {
+		buckets, err = pres.FacetBuckets(ctx, lib, field)
 	}
-	return pres.FacetBuckets(ctx, lib, field)
+	return dropBlockedGenres(buckets, s.blockedGenreFacet(ctx, v, lib, field), func(b frontend.FacetBucket) string { return b.Label }), err
 }
 
 // LibraryFacetCollections implements frontend.LibraryFacetCollections.
@@ -2762,6 +2802,7 @@ func (s *Service) LibraryFacetCollections(ctx context.Context, viewer *core.View
 		if err != nil {
 			return frontend.FacetCollectionPage{}, err
 		}
+		out.Items = dropBlockedGenres(out.Items, s.blockedGenreFacet(ctx, v, lib, field), func(c frontend.FacetCollection) string { return c.Name })
 		publication := map[core.LibraryID]bool{lib.ID: true}
 		for i := range out.Items {
 			if out.Items[i].NewestItem != nil {

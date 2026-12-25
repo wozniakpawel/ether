@@ -44,6 +44,11 @@ func (s *Service) presentOwnerChannels(ctx context.Context, cs []Channel) {
 	for i := range cs {
 		presentLegacyFilterSelectors(&cs[i])
 		cs[i].redactArchiveSource()
+		if cs[i].Kind == "iptv" && cs[i].SourceID != "" {
+			// A save compares the name with this one, to tell a new name
+			// from one the source changed since the page was opened.
+			cs[i].ProviderName = cs[i].sourceName()
+		}
 	}
 	idx, err := s.cachedOwnerGroupIndex(ctx)
 	if err != nil || idx == nil {

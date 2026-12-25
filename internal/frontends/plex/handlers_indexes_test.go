@@ -5,6 +5,8 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -58,6 +60,109 @@ func addIndexSession(f *fixture, key core.RatingKey) {
 		Resolution: &core.Resolution{Release: core.Release{ID: "release-1"}},
 		StartedAt:  fixedNow,
 	}
+}
+
+type storedTrickplay struct {
+	fakeTrickplay
+	path string
+}
+
+func (f *storedTrickplay) TrickplayEnabled() bool                                 { return true }
+func (f *storedTrickplay) RequestTrickplay(context.Context, core.TrickplaySource) {}
+func (f *storedTrickplay) StoredTrickplayIndex(core.TrickplaySource) string {
+	if _, err := os.Stat(f.path); err != nil {
+		return ""
+	}
+	return f.path
+}
+
+func storedIndexFixture(t *testing.T) (f *fixture, path string, stored []byte) {
+	t.Helper()
+	f = newFixture()
+	t.Cleanup(func() { f.srv.Close() })
+	var frames []transcode.BIFFrame
+	for at := time.Duration(0); at < time.Minute; at += 10 * time.Second {
+		frames = append(frames, transcode.BIFFrame{Time: at, JPEG: []byte{0xff, 0xd8, 0xff, 0xd9}})
+	}
+	stored, err := transcode.MarshalBIF(frames)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path = filepath.Join(t.TempDir(), "index-sd.bif")
+	provider := &storedTrickplay{path: path}
+	provider.frame = []byte{0xff, 0xd8, 0xff, 0xd9}
+	f.srv.setTrickplay(provider)
+	addIndexSession(f, fightClub.Key)
+	f.playback.sessions["index-session"].Info = core.MediaInfo{Duration: time.Minute}
+	return f, path, stored
+}
+
+func TestIndexServesStoredPreviewWithEveryFrame(t *testing.T) {
+	f, file, stored := storedIndexFixture(t)
+	if err := os.WriteFile(file, stored, 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := "/library/parts/" + fightClub.Key.String() + "/indexes/sd"
+	if rec := f.get(t, path); rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), stored) {
+		t.Fatalf("index: status=%d, %d bytes, want the stored %d", rec.Code, rec.Body.Len(), len(stored))
+	}
+	rec := f.get(t, path+"?interval=30000")
+	bif, err := transcode.ParseBIF(rec.Body.Bytes())
+	if err != nil || bif.Len() != 2 || bif.Time(1) != 30*time.Second {
+		t.Fatalf("30-second index: status=%d err=%v", rec.Code, err)
+	}
+}
+
+// A client reads an index in pieces, so one playback only ever sees one layout.
+func TestIndexKeepsItsLayoutDuringPlayback(t *testing.T) {
+	index := "/library/parts/" + fightClub.Key.String() + "/indexes/sd"
+	piece := []string{"Range", "bytes=0-79"}
+	restart := func(f *fixture) {
+		f.playback.mu.Lock()
+		defer f.playback.mu.Unlock()
+		ps := *f.playback.sessions["index-session"]
+		delete(f.playback.sessions, "index-session")
+		ps.ID = "index-session-2"
+		f.playback.sessions[ps.ID] = &ps
+	}
+	t.Run("stored index appears", func(t *testing.T) {
+		f, file, stored := storedIndexFixture(t)
+		first := f.get(t, index, piece...)
+		if first.Code != http.StatusPartialContent || bytes.Equal(first.Body.Bytes(), stored[:80]) {
+			t.Fatalf("own index: status=%d", first.Code)
+		}
+		if err := os.WriteFile(file, stored, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if again := f.get(t, index, piece...); !bytes.Equal(again.Body.Bytes(), first.Body.Bytes()) {
+			t.Fatal("the layout changed during playback")
+		}
+		restart(f)
+		if next := f.get(t, index, piece...); !bytes.Equal(next.Body.Bytes(), stored[:80]) {
+			t.Fatal("the next playback does not use the stored index")
+		}
+	})
+	t.Run("stored index is replaced or removed", func(t *testing.T) {
+		f, file, stored := storedIndexFixture(t)
+		if err := os.WriteFile(file, stored, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if first := f.get(t, index, piece...); !bytes.Equal(first.Body.Bytes(), stored[:80]) {
+			t.Fatalf("stored index: status=%d", first.Code)
+		}
+		if err := os.WriteFile(file, append(bytes.Clone(stored), 0), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if again := f.get(t, index, piece...); again.Code != http.StatusNotFound {
+			t.Fatalf("replaced index: status=%d", again.Code)
+		}
+		if err := os.Remove(file); err != nil {
+			t.Fatal(err)
+		}
+		if again := f.get(t, index, piece...); again.Code != http.StatusNotFound {
+			t.Fatalf("removed index: status=%d", again.Code)
+		}
+	})
 }
 
 func TestIndexRoutesPrecedePartRouteAndServeBIFAndFrame(t *testing.T) {

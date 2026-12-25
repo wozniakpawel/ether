@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const maxLibrarySourceIDBytes = 16384
@@ -99,6 +100,18 @@ func (a *App) runCatalogueSync(ctx context.Context) {
 	}
 	tick := time.NewTicker(time.Minute)
 	defer tick.Stop()
+	// Beside the copy from before an upgrade only what somebody asks for is
+	// read. What is due again waits for it.
+	for copying := store.UpgradeSnapshotGone(ctx, a.db); copying != nil; {
+		select {
+		case <-ctx.Done():
+			return
+		case <-copying:
+			copying = nil
+		case <-a.catalogueWake:
+			a.refreshCatalogueSources(ctx, true)
+		}
+	}
 	a.reconcileArrWebhooks(ctx, true)
 	for ctx.Err() == nil {
 		a.refreshArrDownloadClients(ctx)
@@ -113,7 +126,11 @@ func (a *App) runCatalogueSync(ctx context.Context) {
 	}
 }
 
-func (a *App) refreshDueCatalogueSources(ctx context.Context) {
+func (a *App) refreshDueCatalogueSources(ctx context.Context) { a.refreshCatalogueSources(ctx, false) }
+
+// refreshCatalogueSources reads the sources that are due; with askedOnly those
+// somebody asked for and those never read.
+func (a *App) refreshCatalogueSources(ctx context.Context, askedOnly bool) {
 	if a.libraries == nil {
 		return
 	}
@@ -139,6 +156,9 @@ func (a *App) refreshDueCatalogueSources(ctx context.Context) {
 			delete(seen, id)
 			return
 		}
+		if askedOnly && refreshed != 0 && refreshed != arrCatalogueSyncing {
+			return
+		}
 		if time.Since(time.Unix(refreshed, 0)) >= time.Hour {
 			due = append(due, id)
 		}
@@ -161,6 +181,9 @@ func (a *App) refreshDueCatalogueSources(ctx context.Context) {
 			return
 		}
 		_ = a.catalog.BrowseSourceLibrary(withForceCatalogueSync(ctx), batch)
+	}
+	if askedOnly {
+		return
 	}
 	// A connection that no library lists and whose files Ether can't reach only
 	// says what Radarr or Sonarr has.

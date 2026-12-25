@@ -1,6 +1,7 @@
 package releasepolicy
 
 import (
+	"math"
 	"regexp"
 	"strings"
 	"time"
@@ -37,13 +38,37 @@ func ChannelSourceAllowed(r core.Release, duration time.Duration, caps core.Clie
 	if preloadHeight > 0 {
 		return !(r.Info.HDR10 || r.Info.DolbyVision || parsed.HDR10 || parsed.DolbyVision || channelHDR.MatchString(r.Name))
 	}
-	if r.Info.Source == core.SourceRemux || parsed.Source == core.SourceRemux {
+	if !caps.BroadcastLastResort && (r.Info.Source == core.SourceRemux || parsed.Source == core.SourceRemux) {
 		return false
 	}
 	if r.Size <= 0 {
 		return true
 	}
-	return duration > 0 && float64(r.Size)*8/duration.Seconds() <= float64(caps.BroadcastBitrateKbps)*1000*.75
+	if duration <= 0 {
+		return caps.BroadcastLastResort
+	}
+	return channelSourceKbps(r, duration) <= caps.BroadcastBitrateKbps
+}
+
+// unknownSourceKbps stands for a copy whose rate is not known.
+const unknownSourceKbps = 100_000
+
+// channelSourceKbps is the least limit a copy is within.
+func channelSourceKbps(r core.Release, duration time.Duration) int {
+	if duration <= 0 {
+		return unknownSourceKbps
+	}
+	return int(math.Ceil(float64(r.Size) * 8 / duration.Seconds() / 1000 / .75))
+}
+
+// ChannelSourceNeeds is the limit with which a copy that a channel refuses is
+// its last resort, 0 when no limit lets it in.
+func ChannelSourceNeeds(r core.Release, duration time.Duration, caps core.ClientCaps) int {
+	caps.BroadcastBitrateKbps, caps.BroadcastLastResort = channelSourceKbps(r, duration), true
+	if r.Size <= 0 || !ChannelSourceAllowed(r, duration, caps) {
+		return 0
+	}
+	return caps.BroadcastBitrateKbps
 }
 
 func channelContainerAllowed(name, container string) bool {

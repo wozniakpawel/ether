@@ -20,6 +20,7 @@ type libraryMembershipCache struct {
 	pendingMu sync.Mutex
 	pending   map[string]struct{}
 	bus       atomic.Pointer[clusterbus.Invalidator]
+	refreshed atomic.Pointer[func()]
 	mu        sync.Mutex
 	snapshot  atomic.Pointer[map[core.LibraryID]libraryMembers]
 }
@@ -100,8 +101,18 @@ func (c *Catalog) SetLibraryMembershipBus(bus clusterbus.Bus) {
 func (c *Catalog) reloadLibraryMembership(ctx context.Context, changedSource string) error {
 	c.libraryMembership.mu.Lock()
 	defer c.libraryMembership.mu.Unlock()
-	return c.loadLibraryMembership(ctx, changedSource)
+	if err := c.loadLibraryMembership(ctx, changedSource); err != nil {
+		return err
+	}
+	if refreshed := c.libraryMembership.refreshed.Load(); refreshed != nil {
+		(*refreshed)()
+	}
+	return nil
 }
+
+// OnLibraryMembershipRefreshed sets what runs once rules that name a library go
+// by its present titles. What was judged between the change and that is old.
+func (c *Catalog) OnLibraryMembershipRefreshed(fn func()) { c.libraryMembership.refreshed.Store(&fn) }
 
 // loadLibraryMembership requires the membership mutex. A first refresh
 // establishes the base generation before later source-scoped updates.

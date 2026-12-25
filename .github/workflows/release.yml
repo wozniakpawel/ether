@@ -146,7 +146,8 @@ jobs:
     name: GoReleaser (binaries, packages, docker)
     needs: certification
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # Up to 39 minutes; the limit only ends one that hangs.
+    timeout-minutes: 120
     permissions:
       contents: write # draft release
       packages: write # candidate images on ghcr.io

@@ -765,6 +765,40 @@ func TestVanishedAndCorruptFiles(t *testing.T) {
 	checkInvariants(t, c)
 }
 
+// A power cut can leave release.json empty or cut off. The film's pieces are
+// then fetched and stored again, never served as another film's.
+func TestTornReleaseFileStartsTheFilmAgain(t *testing.T) {
+	for name, torn := range map[string][]byte{"empty": nil, "cut off": []byte(`{"version":1,"rel`)} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			c := openT(t, dir, 0)
+			mustPut(t, c, "r", 0, payload("r", 0, 0, 100))
+			meta := filepath.Join(filepath.Dir(segPath(c, "r", 0)), metaFileName)
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(meta, torn, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			c = openT(t, dir, 0)
+			if _, ok := c.Get("r", 0); ok {
+				t.Fatal("served a piece of a folder that names no film")
+			}
+			want := payload("r", 0, 1, 100)
+			mustPut(t, c, "r", 0, want)
+			if err := c.Close(); err != nil {
+				t.Fatal(err)
+			}
+			c = openT(t, dir, 0)
+			if got, ok := c.Get("r", 0); !ok || !bytes.Equal(got, want) {
+				t.Fatal("the film's new piece is not kept")
+			}
+			checkInvariants(t, c)
+		})
+	}
+}
+
 func TestSetBudgetShrinkEvicts(t *testing.T) {
 	c := openT(t, t.TempDir(), 0)
 	for seg := range 10 {

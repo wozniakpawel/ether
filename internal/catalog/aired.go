@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -36,26 +35,10 @@ type airedResult struct {
 	shows   map[core.RatingKey]showAired
 }
 
-type airedCacheKey struct {
-	show       core.RatingKey
-	generation uint64
-	second     int64
-}
-
 type airedShowSnapshot struct {
 	total    showAired
 	found    bool
 	bySeason map[int]seasonAired
-}
-
-func newAiredCache() *lru.Cache[airedCacheKey, airedShowSnapshot] {
-	return lru.New(lru.Options[airedCacheKey, airedShowSnapshot]{
-		MaxEntries: 4096,
-		MaxCost:    8 << 20,
-		Cost: func(_ airedCacheKey, snapshot airedShowSnapshot) int64 {
-			return 128 + int64(len(snapshot.bySeason))*80
-		},
-	})
 }
 
 type airedMemo struct {
@@ -111,7 +94,7 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 		if c == nil {
 			return queryAiredCounts(ctx, db, store.CatalogueReader(ctx, db), now, keys, nil)
 		}
-		return c.loadAiredCounts(ctx, now, keys, generation)
+		return c.loadAiredCounts(ctx, now, keys)
 	}
 
 	// The same show is hydrated through several rows on home, queue and postplay
@@ -165,55 +148,23 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 	return nil
 }
 
-// Share committed counts by show across sections, recommendations and Next
-// Up. Air dates stay exact to the second and a write invalidates the facts.
-// A cache miss gets its own indexed read and never waits for another build.
-func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []core.RatingKey, generation uint64) (airedResult, error) {
-	reader := c.metadataReader(ctx)
-	if c.airedCache == nil || pageTitleSnapshotsEnabled(ctx) {
-		return c.queryAiredCounts(ctx, reader, now, keys)
+// loadAiredCounts shares the counts of a show among pages and viewers
+// (showEpisodeFacts).
+func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []core.RatingKey) (airedResult, error) {
+	facts, err := c.showEpisodeFacts(ctx, now, keys)
+	if err != nil {
+		return airedResult{}, err
 	}
-	second := now.Unix()
-	var missing []core.RatingKey
-	cached := make(map[core.RatingKey]airedShowSnapshot, len(keys))
-	c.cacheMu.Lock()
-	for _, show := range keys {
-		if snapshot, ok := c.airedCache.Get(airedCacheKey{show, generation, second}); ok {
-			cached[show] = snapshot
-		} else {
-			missing = append(missing, show)
-		}
+	if facts == nil {
+		return c.queryAiredCounts(ctx, c.metadataReader(ctx), now, keys)
 	}
-	c.cacheMu.Unlock()
 	res := airedResult{seasons: make(map[airedSeasonID]seasonAired), shows: make(map[core.RatingKey]showAired)}
-	if len(missing) != 0 {
-		var err error
-		res, err = c.queryAiredCounts(ctx, reader, now, missing)
-		if err != nil {
-			return airedResult{}, err
+	for show, e := range facts {
+		if e.counts.found {
+			res.shows[show] = e.counts.total
 		}
-		if c.WriteGeneration() == generation {
-			seasons := make(map[core.RatingKey]map[int]seasonAired, len(missing))
-			for id, facts := range res.seasons {
-				if seasons[id.show] == nil {
-					seasons[id.show] = make(map[int]seasonAired)
-				}
-				seasons[id.show][id.season] = facts
-			}
-			c.cacheMu.Lock()
-			for _, show := range missing {
-				total, found := res.shows[show]
-				c.airedCache.Add(airedCacheKey{show, generation, second}, airedShowSnapshot{total, found, seasons[show]})
-			}
-			c.cacheMu.Unlock()
-		}
-	}
-	for show, snapshot := range cached {
-		if snapshot.found {
-			res.shows[show] = snapshot.total
-		}
-		for season, facts := range snapshot.bySeason {
-			res.seasons[airedSeasonID{show, season}] = facts
+		for season, counts := range e.counts.bySeason {
+			res.seasons[airedSeasonID{show, season}] = counts
 		}
 	}
 	return res, nil

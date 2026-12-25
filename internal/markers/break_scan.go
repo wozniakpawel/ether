@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 const tinyLuma = "scale=160:90:flags=fast_bilinear:out_range=limited,format=yuv420p,extractplanes=y,format=gray,setparams=range=limited"
@@ -235,9 +236,9 @@ func (a *BreakAnalyzer) runBreakCommand(ctx context.Context, args []string, spar
 	args = append([]string{"-progress", "pipe:2", "-stats_period", "1"}, args...)
 	var cmd *exec.Cmd
 	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
-		cmd = exec.CommandContext(ctx, "nice", append([]string{"-n", "10", a.FFmpeg}, args...)...)
+		cmd = encguard.Guard(exec.CommandContext(ctx, "nice", append([]string{"-n", "10", a.FFmpeg}, args...)...))
 	} else {
-		cmd = exec.CommandContext(ctx, a.FFmpeg, args...)
+		cmd = encguard.Guard(exec.CommandContext(ctx, a.FFmpeg, args...))
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {

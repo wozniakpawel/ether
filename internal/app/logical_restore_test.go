@@ -168,6 +168,9 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 				if table == "plugin_catalogue_revision" || table == "plugin_catalogue_schema_revision" {
 					continue
 				}
+				if table == "catalog_show_version" {
+					continue // random numbers, new after a restore
+				}
 				if table == "catalog_facet_ids" || table == "catalog_facet_id_queue" {
 					continue
 				}

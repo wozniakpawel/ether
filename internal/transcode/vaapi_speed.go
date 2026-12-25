@@ -110,6 +110,7 @@ type vaapiSpeedCache struct {
 	wg           sync.WaitGroup
 	runs         map[vaapiSpeedKey]*vaapiSpeedEntry
 	observed     map[vaapiSpeedKey]bool
+	usual        usualSpeeds
 	liveSDR      *vaapiSpeedEntry
 	liveSDRScope context.Context
 	last         *VAAPIToneDecision

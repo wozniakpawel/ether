@@ -85,7 +85,7 @@ func TestShareFilterBrowseSQLAndTotals(t *testing.T) {
 	for _, item := range page.Items {
 		got[item.Title] = true
 	}
-	if page.Total != 2 || !got["PG Marvel"] || !got["PG none"] || got["R Marvel"] || got["PG Other"] || got["R none"] || got["NC-17"] {
+	if page.Total != 1 || !got["PG Marvel"] || got["PG none"] || got["R Marvel"] || got["PG Other"] || got["R none"] || got["NC-17"] {
 		t.Fatalf("sql totals %+v items=%v", page, got)
 	}
 }

@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -18,8 +19,39 @@ import (
 // so it reads first and takes the writer only for the new ones. The write
 // goes ahead of background chunks and can wait up to partsPublishWait.
 func (s *Service) publishSearchParts(ctx context.Context, key core.RatingKey, results []core.Release) bool {
+	if err := s.tryPublishSearchParts(ctx, key, results); err != nil {
+		s.log.Warn("publish search release Parts", "err", err)
+		return false
+	}
+	return true
+}
+
+// publishPlayParts is publishSearchParts for a play that has gone on without
+// waiting: it tries again until the database takes the write.
+func (s *Service) publishPlayParts(ctx context.Context, key core.RatingKey, results []core.Release) bool {
+	for waiting := false; ; {
+		err := s.tryPublishSearchParts(ctx, key, results)
+		if err == nil {
+			return true
+		}
+		if ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) && !store.IsDatabaseWriteContention(err) {
+			s.log.Warn("publish search release Parts", "err", err)
+			return false
+		}
+		if !waiting {
+			waiting = true
+			s.log.Info("the copies of a play wait for the database", "copies", len(results), "err", err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (s *Service) tryPublishSearchParts(ctx context.Context, key core.RatingKey, results []core.Release) error {
 	if s.db == nil || !key.Valid() || len(results) == 0 {
-		return true
+		return nil
 	}
 	ids := make([]string, 0, len(results))
 	for _, release := range results {
@@ -33,11 +65,7 @@ func (s *Service) publishSearchParts(ctx context.Context, key core.RatingKey, re
 	if err == nil && len(missing) > 0 {
 		err = partids.Publish(store.WithSQLiteWriterTurn(ctx), s.db, key, missing)
 	}
-	if err != nil {
-		s.log.Warn("publish search release Parts", "err", err)
-		return false
-	}
-	return true
+	return err
 }
 
 // partsPublishWait bounds a Parts publish. A foreground writer goes ahead

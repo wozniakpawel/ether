@@ -1360,8 +1360,12 @@ func (p *pool) keepAliveOne(now time.Time) bool {
 	_, err := c.Date(ctx)
 	cancel()
 	var pe *ProtocolError
-	if err != nil && errors.As(err, &pe) && !c.Broken() {
+	refused := errors.As(err, &pe) && probeRejecting(pe)
+	if err != nil && pe != nil && !c.Broken() {
 		err = nil // DATE unsupported; the round trip still kept it alive
+	}
+	if err == nil && !refused {
+		p.brk.answered()
 	}
 	if err != nil {
 		if debuggate.Enabled(context.Background(), p.log) {

@@ -81,7 +81,6 @@ type cachedManifest struct {
 }
 
 type inputGrant struct {
-	sweepEvidence       *sweepProbeEvidence
 	policy              streamURLPolicy
 	finite              bool
 	copyInput           *sharedCopyInput
@@ -310,8 +309,6 @@ func (s *Service) grantInputForContext(ctx context.Context, ss *session, src Str
 	if err != nil {
 		return err
 	}
-	// Health sweeps use the same source grant a tune does, so a sweep
-	// judges the channel the way playback will reach it.
 	if _, _, err := policy.authorizeURL(ctx, u); err != nil {
 		return err
 	}
@@ -331,7 +328,7 @@ func (s *Service) grantInputForContext(ctx context.Context, ss *session, src Str
 	if ss.inputSource.ID != "" {
 		histSrc = ss.inputSource
 	}
-	g := &inputGrant{sweepEvidence: ss.sweepEvidence, policy: policy, finite: ss.archiveInput, variantCaps: core.ClientCaps{MaxHeight: ss.caps.MaxHeight, MaxBitrateKbps: ss.caps.MaxBitrateKbps}, login: lease, provider: providerForInput(entry, src, lease), reserve: reserve, lead: lead, steady: steady, service: s, direct: direct, directGen: directGen, histChannel: c.ID, histSrc: histSrc,
+	g := &inputGrant{policy: policy, finite: ss.archiveInput, variantCaps: core.ClientCaps{MaxHeight: ss.caps.MaxHeight, MaxBitrateKbps: ss.caps.MaxBitrateKbps}, login: lease, provider: providerForInput(entry, src, lease), reserve: reserve, lead: lead, steady: steady, service: s, direct: direct, directGen: directGen, histChannel: c.ID, histSrc: histSrc,
 		log:   s.sessionLog(ss).With("input", src.ID),
 		token: base64.RawURLEncoding.EncodeToString(b[:]), origin: relayOrigin(u), headers: headers.Clone(), mediaHeaders: redirectMediaHeaders(src.Headers),
 		ctx: grantCtx, cancel: cancel, releaseSlot: release, inputRef: providerInputRef{source, inputKey}, slots: make(chan struct{}, relayConcurrency), source: source,
@@ -876,13 +873,6 @@ func (s *Service) serveInputRelay(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-		}
-	}
-	if root && g.sweepEvidence != nil {
-		if err != nil {
-			g.sweepEvidence.noteRootStatus(0)
-		} else {
-			g.sweepEvidence.noteRootStatus(res.StatusCode)
 		}
 	}
 	if err == nil && res.StatusCode >= 400 || err != nil && r.Context().Err() == nil {

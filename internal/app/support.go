@@ -359,6 +359,7 @@ func (a *App) supportLogs(q diagnostics.LogQuery) ([]diagnostics.LogRecord, bool
 			add(diagnostics.LogRecord{Time: e.Time, Level: e.Level, Message: e.Message, Attrs: e.Attrs})
 		}
 	}
+	logfile.Flush()
 	path := filepath.Join(a.opts.DataDir, "logs", logfile.MainLogName)
 	f, err := os.Open(path)
 	if err != nil {

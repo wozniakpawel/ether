@@ -431,6 +431,12 @@ func reportMarkdown(rows []reportRow, findings []Finding, extra []archived) []by
 				if entry.Dur != "" {
 					fmt.Fprintf(&b, " (%s)", strconv.Quote(entry.Dur))
 				}
+				if entry.Region != "" {
+					fmt.Fprintf(&b, " in region %s", entry.Region)
+				}
+				if entry.Requests != "" {
+					fmt.Fprintf(&b, ", requests in the last minute: %s", entry.Requests)
+				}
 				fmt.Fprintf(&b, " (logs/capture.log line %d).\n", i+1)
 				printed++
 			}

@@ -166,6 +166,13 @@ func TestPodStartPreparesProgrammeBeyondShortElements(t *testing.T) {
 	if broadcastProgrammeID(a) == broadcastProgrammeID(b) {
 		t.Fatal("runtime identity reused across items")
 	}
+	b.End = b.End.Add(time.Second)
+	c := b
+	b.Item.Key, c.Item.Key = 2, 2
+	c.End = c.End.Add(time.Second)
+	if broadcastProgrammeID(b) != broadcastProgrammeID(c) {
+		t.Fatal("a title is another one when its end moves")
+	}
 	b = a
 	b.End = b.End.Add(time.Second)
 	if broadcastProgrammeID(a) == broadcastProgrammeID(b) {

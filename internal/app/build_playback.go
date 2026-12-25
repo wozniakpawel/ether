@@ -61,6 +61,7 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		AddonSecrets:    a.deliveryProtectedAddonData,
 		AugmentMedia:    a.enrichSubtitles,
 		OnDetailTracks:  a.prepareDetailTracks,
+		OnPlayTracks:    a.beginPlayTracks,
 		NativeProbe: func(ctx context.Context, src core.MediaSource) (*core.MediaInfo, error) {
 			return transcode.ProbeSource(ctx, src, src.Size())
 		},
@@ -313,7 +314,7 @@ func (a *App) buildEncoder(ctx context.Context, cfg config.Config) error {
 			// that no longer moves does not, and must not hold the check back forever.
 			upgrade := store.OnlineUpgrade(context.Background(), a.db)
 			return !upgrade.Pending() || upgrade.Stalled > 0
-		}), transcode.WithSubtitleOpener(a.openTranscodeSubtitle), transcode.WithEncoderObserver(func(sessionID string, started bool, excerpt string) {
+		}), transcode.WithFirstSync(a.firstSyncRuns.Load), transcode.WithSubtitleOpener(a.openTranscodeSubtitle), transcode.WithEncoderObserver(func(sessionID string, started bool, excerpt string) {
 			if !started && excerpt != "" {
 				a.observePlayTimeline(playback.TimelineEvent{
 					SessionID: a.resolvePlayLogSession(sessionID),

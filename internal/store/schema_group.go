@@ -417,7 +417,7 @@ func (p *onlineUpgrade) buildGroup(ctx context.Context, db *sql.DB, builds []onl
 				continue
 			}
 			holdCensusIndexBuild(ctx, op.name)
-			if err := createIndexAnalyzedTx(ctx, tx, SQLiteIndex{Name: op.name, DDL: op.sql}); err != nil {
+			if err := createIndexAnalyzedTx(ctx, tx, op.table, SQLiteIndex{Name: op.name, DDL: op.sql}, nil); err != nil {
 				return false, err
 			}
 			names = append(names, op.name)

@@ -219,6 +219,12 @@ func TestUHDChannelNeedsMemoryNow(t *testing.T) {
 	if p := testService(t, Options{Transcoder: tc}).newLibraryPicture(true, true); p.height != 1080 || p.limit != core.ChannelPictureMemory || p.grant == nil {
 		t.Fatalf("picture with too little memory = %dp limit %q", p.height, p.limit)
 	}
+	// The check leaves 4K out for too little memory. That isn't the processor's fault.
+	tc.measured = measuredAt(12, 9)
+	tc.measured.UHD = 1
+	if p := testService(t, Options{Transcoder: tc}).newLibraryPicture(true, true); p.height != 1080 || p.limit != core.ChannelPictureMemory {
+		t.Fatalf("picture where 4K was left out = %dp limit %q", p.height, p.limit)
+	}
 }
 
 // decidingTranscoder takes the real playback decision, which needs no FFmpeg.
@@ -468,11 +474,14 @@ func TestUHDChannelGoesOnAt1080p(t *testing.T) {
 			// The first viewer only goes on asking for its playlist.
 			var body string
 			for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(20 * time.Millisecond) {
-				code, text := get(func(w http.ResponseWriter, r *http.Request) { s.serveBroadcastPlaylist(w, r, first) })
+				// Asked before the playlist: one that was made while the channel changed
+				// over is rightly empty, also when that is done by the time it is here.
 				first.mu.Lock()
 				lease := first.broadcast
 				first.mu.Unlock()
-				if _, err := lease.output(); code == http.StatusOK && err == nil {
+				_, err := lease.output()
+				code, text := get(func(w http.ResponseWriter, r *http.Request) { s.serveBroadcastPlaylist(w, r, first) })
+				if code == http.StatusOK && err == nil {
 					body = text
 					break
 				}

@@ -317,8 +317,9 @@ type Filter struct {
 	// filters). It does not replace MaxContentRating or ContentRatings.
 	MinContentRating string `json:"-"`
 	// IncludeCollectionNames / ExcludeCollectionNames match
-	// Title.CollectionName (plex.tv share label filters). An empty
-	// collection name is unmappable and is not excluded.
+	// Title.CollectionName (plex.tv share label filters). A title
+	// without a collection name passes an exclusion, but not an inclusion:
+	// nothing shows that it carries the label.
 	IncludeCollectionNames []string `json:"-"`
 	ExcludeCollectionNames []string `json:"-"`
 }

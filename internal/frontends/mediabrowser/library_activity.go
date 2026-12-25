@@ -160,8 +160,8 @@ func (i *instance) libraryActivity(w http.ResponseWriter, r *http.Request, lates
 			i.writePersonalActivity(w, r, viewer, n, latest, offset, limit)
 			return
 		}
-		if n, e := strconv.ParseInt(view, 10, 64); e == nil && (n == collectionsViewNumber || n == liveTVViewNumber) {
-			// The Collections and Live TV folders are this frontend's own
+		if n, e := strconv.ParseInt(view, 10, 64); e == nil && (n == collectionsViewNumber || n == liveTVViewNumber || n == catchUpViewNumber) {
+			// The Collections, Live TV and Catch-up folders are this frontend's own
 			// views, not libraries: nothing in them is recently added or
 			// resumable (Jellyfin answers an empty list). Findroid asks
 			// Latest for every movies/tvshows/boxsets view on Home and shows

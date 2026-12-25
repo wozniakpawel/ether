@@ -122,6 +122,16 @@ from the start, middle, and end, or the whole file if it is 48 KiB or smaller.
 A background pass with ffprobe also learns things like running time and
 available tracks.
 
+If an rclone, nzbdav or other network mount hangs, Ether waits about 15 seconds
+for the file and then plays another copy, if your sources have one. Other films
+and the rest of the server go on meanwhile. The wait is that long so that a
+sleeping disk has time to wake up.
+
+A container that is restarted while a mount hangs may stay off, because Docker
+allows only 10 seconds for stopping. Allow more with `docker stop -t 60`, or
+with `stop_grace_period: 60s` under the service in your compose file. If it
+stayed off, start it again once the mount answers.
+
 ## Put folders and catalogue sources in one library
 
 A movie or TV library can combine folders and catalogue sources. Open the library's **Sources** tab and select **Add

@@ -1074,6 +1074,17 @@ func (x *ownerGroupIndex) groupMemberships(sourceID, group, channelID string, in
 	return out
 }
 
+// sameMembership reports that a renamed or renumbered channel stays in exactly
+// the groups it was in. Groups decide who may watch.
+func (x *ownerGroupIndex) sameMembership(old, saved Channel) bool {
+	for _, g := range x.byID {
+		if g.compiled.matchesChannel(old) != g.compiled.matchesChannel(saved) {
+			return false
+		}
+	}
+	return true
+}
+
 func (x *ownerGroupIndex) inGroup(groupID, sourceID, group, channelID string) bool {
 	if x == nil {
 		return false

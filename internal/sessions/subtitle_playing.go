@@ -23,7 +23,8 @@ type PlayingSubtitleSession struct {
 	StartDeadline time.Time
 	// OnStartTrack publishes the first language's track. The answer leaves when
 	// the worker returns, or at StartDeadline.
-	OnStartTrack func(core.StreamInfo)
+	OnStartTrack  func(core.StreamInfo)
+	OnStartSearch func(began time.Time)
 	// AwaitPublication, when set, must return nil before a startup track is
 	// published. A worker begun at Open waits here for StartStream to finish.
 	AwaitPublication func(context.Context) error
@@ -160,8 +161,20 @@ func (b *Broker) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 	if absolute.IsZero() && early != nil {
 		absolute = early.deadline
 	}
+	extend := func() bool { return false }
 	if !absolute.IsZero() && (b.deps.StartupSubtitleWait <= 0 || absolute.Before(deadline)) {
 		deadline = absolute
+		if searching := early; result != nil {
+			extend = func() bool {
+				later := searching.searchDeadline(absolute)
+				if later.Equal(deadline) || !later.After(time.Now()) {
+					return false
+				}
+				deadline = later
+				return true
+			}
+			extend()
+		}
 	}
 	wait, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -188,14 +201,25 @@ func (b *Broker) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 		}
 		early = nil
 	}
-	select {
-	case <-result:
-	case <-wait.Done():
+	answered := func() bool {
+		select {
+		case <-result:
+			return wait.Err() == nil
+		case <-wait.Done():
+			return false
+		}
+	}
+	found := answered()
+	if !found && ctx.Err() == nil && extend() {
+		longer, stop := context.WithDeadline(ctx, deadline)
+		defer stop()
+		wait = longer
+		found = answered()
 	}
 	// A track found in time is listed even while the worker still looks for
 	// the other languages.
 	if ctx.Err() == nil {
-		if track, ok := b.advertiseStartupSubtitle(ctx, &s, revision); ok || wait.Err() == nil {
+		if track, ok := b.advertiseStartupSubtitle(ctx, &s, revision); ok || found {
 			b.logStartupWait(a, waitStarted, early != nil, startupWaitOutcome(ok))
 			return track, ok
 		}
@@ -403,6 +427,7 @@ func (b *Broker) startSubtitleWork(s *brokerSession, access frontend.SessionAcce
 					b.startPreparedSubtitle(s.playID, revision, missed)
 				}
 				if early != nil {
+					snapshot.OnStartSearch = func(began time.Time) { early.searching.Store(&began) }
 					snapshot.AwaitPublication = early.awaitPublication(b)
 				}
 				snapshot.StartDeadline = answer

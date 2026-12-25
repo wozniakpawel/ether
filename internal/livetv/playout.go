@@ -66,7 +66,6 @@ type session struct {
 	audioShaping         *core.LiveAudioShapingReport // guarded by mu
 	archiveProgress      archiveProgress
 	channelPIN           channelPINGrant
-	sweepEvidence        *sweepProbeEvidence
 	archiveInput         bool // staged relay grants have a finite upstream
 	catchUp              *catchUpSession
 	outputProvider       *providerChange // direct DASH or HTTP input

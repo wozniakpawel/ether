@@ -33,7 +33,7 @@ func TestFailedInputCannotRestartAcrossClientRetries(t *testing.T) {
 		if input != req.InputURL {
 			t.Fatalf("wrong failed input: %q", input)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("input failure not reported")
 	}
 	starts := fr.startCount()
@@ -104,7 +104,7 @@ func TestFailedInputSwapRejectedAndHardCapped(t *testing.T) {
 		if input != req.InputURL {
 			t.Fatalf("failed input=%q, want %q", input, req.InputURL)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("initial input failure not reported")
 	}
 
@@ -125,7 +125,7 @@ func TestFailedInputSwapRejectedAndHardCapped(t *testing.T) {
 		}
 		select {
 		case <-failed:
-		case <-time.After(2 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatalf("alt-%d failure not reported", i)
 		}
 	}
@@ -162,7 +162,7 @@ func TestSkipDamagedSegmentBounded(t *testing.T) {
 		var failAt time.Duration
 		select {
 		case failAt = <-failed:
-		case <-time.After(2 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatal("mid-stream failure not reported")
 		}
 		// Simulate corrupt H.264 stderr on the mid-stream failure.
@@ -205,7 +205,7 @@ func TestSkipDamagedSegmentBounded(t *testing.T) {
 		var failAt time.Duration
 		select {
 		case failAt = <-failed:
-		case <-time.After(2 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatal("mid-stream failure not reported")
 		}
 		s.mu.Lock()

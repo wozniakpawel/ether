@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -102,7 +101,7 @@ func (s *Server) liveViewers(ctx context.Context, viewer *frontend.User) []*fron
 	out := make([]*frontend.PlaySession, 0, len(all))
 	for _, ps := range all {
 		if ps == nil || ps.LiveChannel == nil || ps.Archive != nil || ps.Client.Protocol != "plex" ||
-			strings.HasPrefix(ps.ClientID, "channel-input/") || !frontend.SessionVisible(ps) {
+			frontend.IsChannelInput(ps.ClientID) || !frontend.SessionVisible(ps) {
 			continue
 		}
 		if !viewer.IsOwner && ps.UserID != viewer.ID {

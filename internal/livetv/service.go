@@ -88,6 +88,8 @@ type Service struct {
 	readinessWake         chan struct{}
 	readiness             map[string]channelReadiness
 	readyTitles           map[core.RatingKey]bool
+	awaySearched          map[core.RatingKey]time.Time // titles left out, when somebody was asked for them
+	standInSearches       map[string]placeSearches
 	programmeSubs         map[string]Programme
 	activityWake          chan struct{}
 	noActivitySources     atomic.Bool
@@ -96,12 +98,11 @@ type Service struct {
 	guideCleanupWake      chan struct{} // old guides to remove (guide_generation.go)
 	guideCleanupCancel    context.CancelFunc
 	guideCleanupDone      chan struct{}
-	guideWaits            sync.Map // source ID -> time.Time its refresh waits for that
 	vodWake               chan struct{}
 	maintainWake          chan struct{}
 	breakWake             chan struct{}
 	personalWake          chan struct{}
-	sweepWake             chan struct{}
+	lengthsWake           chan struct{}
 	showcasePendingTotals map[string][2]int
 	lastClientActivity    time.Time            // guarded by mu
 	sourceUsed            map[string]time.Time // guarded by mu
@@ -140,7 +141,11 @@ type Service struct {
 	probeCache            map[string]liveProbeEntry
 	probeWait             map[string]*liveProbeFlight
 	healthMu              sync.RWMutex
-	channelHealth         map[string]sweepResult
+	began                 time.Time         // of the process, by the service's clock
+	goneChannels          map[string]string // channel ID to inputsSignature
+	lengths               lengthsCache
+	onAirTitles           titlesOnAir
+	lengthsLook           lengthsLook
 	healthRev             atomic.Uint64
 	nextHealthExpiry      atomic.Int64 // earliest future UnixNano cooldown/failure expiry, 0 if none
 	sourceMu              sync.Mutex
@@ -175,11 +180,13 @@ type Service struct {
 	lineupIndex      []ChannelSummary
 	lineupOrders     map[string][]int
 	lineupRev        int64
-	coverageMu       sync.Mutex
-	coverageStats    map[guideKey]guideStat
-	coverageAt       time.Time
-	coverageRev      int64
-	nextSubscription int64 // guarded by mu
+	guideEnds        atomic.Pointer[guideEnds]
+	guideEndsBusy    sync.Mutex
+	figuresBusy      sync.Mutex
+	guideCopyMu      sync.Mutex
+	guideCopyAt      string    // how far the copy of the guide was at the last look
+	guideCopyMoved   time.Time // when that last changed
+	nextSubscription int64     // guarded by mu
 	ctxMu            sync.RWMutex
 	ctx              context.Context
 	cancel           context.CancelFunc
@@ -246,6 +253,7 @@ func New(o Options) (*Service, error) {
 	s := &Service{
 		tapRedirects:   lru.New(lru.Options[string, tapRedirect]{MaxEntries: 512}),
 		watchSearch:    watchChannelSearchCache{results: lru.New(lru.Options[watchChannelSearchKey, []string]{MaxEntries: 2048})},
+		began:          o.Now(),
 		breakObserved:  make(chan breakObservation, 64),
 		observedBreaks: map[core.RatingKey]breakObservation{},
 		graphicsWake:   make(chan struct{}, 1),
@@ -270,11 +278,11 @@ func New(o Options) (*Service, error) {
 	s.maintainWake = make(chan struct{}, 1)
 	s.breakWake = make(chan struct{}, 1)
 	s.personalWake = make(chan struct{}, 1)
-	s.sweepWake = make(chan struct{}, 1)
+	s.lengthsWake = make(chan struct{}, 1)
 	s.broadcasts.onAcquire = s.wakeMaintenance
 	s.broadcasts.reclaimViewers = s.reclaimAbandonedBroadcastViewers
 	s.virtualGuide.wake = make(chan struct{}, 1)
-	s.appAvailability = appAvailabilityCache{entries: make(map[appAudience]*appAvailabilityEntry), wake: make(chan struct{}, 1)}
+	s.appAvailability = appAvailabilityCache{entries: make(map[appAudience]*appAvailabilityEntry), wake: make(chan struct{}, 1), wakeAwaited: make(chan struct{}, 2)}
 	s.appAvailabilityContext, s.appAvailabilityCancel = context.WithCancel(context.Background())
 	s.appAvailabilityDone = make(chan struct{})
 	go s.runAppAvailability()
@@ -447,10 +455,10 @@ func (s *Service) ReconcileEnabled() {
 		go s.showcaseLoop()
 	}
 	s.wg.Add(4)
+	go s.lengthsLoop()
 	go s.vodLoop()
 	go s.maintain()
 	go s.refreshLoop()
-	go s.healthSweepLoop()
 	if s.recorder != nil {
 		s.wg.Add(1)
 		go s.dvrLoop()
@@ -809,7 +817,7 @@ func (s *Service) expireSessions() {
 func (s *Service) Channels(ctx context.Context) ([]Channel, error) {
 	cs, err := s.allChannels(ctx)
 	for i := range cs {
-		cs[i].Health = s.sweepState(cs[i])
+		cs[i].Health = s.channelHealth(cs[i])
 	}
 	return cs, err
 }
@@ -1383,9 +1391,9 @@ func (s *Service) saveChannel(ctx context.Context, c Channel, revision *string) 
 			return c, err
 		}
 		s.wakeSourceRefresh()
-		s.wakeHealthSweep()
 		s.wakeBreakLoop()
 		s.wakePersonalLoop()
+		s.wakeLengths()
 		s.bumpLineup()
 	}
 	return c, err
@@ -1411,6 +1419,9 @@ func (s *Service) DeleteChannel(ctx context.Context, id string) error {
 	}
 	var invalidated []string
 	if _, err = tx.ExecContext(ctx, `DELETE FROM livetv_channels WHERE id=?`, id); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM livetv_title_lengths WHERE channel_id=? AND channel_id<>''`, id); err != nil {
 		return err
 	}
 	mergedChanged, inv, err := s.reconcileInputMergesTx(ctx, tx)
@@ -1441,7 +1452,6 @@ func (s *Service) DeleteChannel(ctx context.Context, id string) error {
 			return err
 		}
 		s.wakeSourceRefresh()
-		s.wakeHealthSweep()
 		s.wakeBreakLoop()
 		s.wakePersonalLoop()
 		s.bumpLineup()
@@ -1557,7 +1567,7 @@ func (s *Service) withPolicy(ctx context.Context, u *core.User) (context.Context
 				}
 				pol.UserID = u.ID
 			}
-			return withLoadedPolicy(ctx, u, pol, batch.groups)
+			return s.withLoadedPolicy(ctx, u, pol, batch.groups)
 		}
 	}
 	s.policyReads.Add(1)
@@ -1597,11 +1607,51 @@ func (s *Service) withPolicy(ctx context.Context, u *core.User) (context.Context
 			s.setOwnerGroupCacheState(rev, groupIdx)
 		}
 	}
-	return withLoadedPolicy(ctx, u, pol, groupIdx)
+	return s.withLoadedPolicy(ctx, u, pol, groupIdx)
 }
 
-func withLoadedPolicy(ctx context.Context, u *core.User, pol Policy, groupIdx *ownerGroupIndex) (context.Context, Policy, error) {
+// loadViewerGenres completes a stored policy with the viewer's blocked genres.
+func (s *Service) loadViewerGenres(u *core.User, pol *Policy) {
+	if s.o.BlockedGenres != nil {
+		pol.blockedGenres = s.o.BlockedGenres(u)
+	}
+}
+
+// needsProgramme reports that a channel can't be decided for this viewer
+// without the programme airing on it: an age limit or a blocked genre.
+func (pol Policy) needsProgramme(u *core.User) bool {
+	return u != nil && strings.TrimSpace(u.MaxContentRating) != "" || strings.TrimSpace(pol.MaxRating) != "" || len(pol.blockedGenres) > 0
+}
+
+// limitsRating reports an age limit. Only then is a channel's rating read.
+func (pol Policy) limitsRating(u *core.User) bool {
+	return u.MaxContentRating != "" || pol.MaxRating != ""
+}
+
+// ratingLimit tells whether a rating exceeds this viewer's age limits. It is nil
+// for a viewer without one.
+func (pol Policy) ratingLimit(u *core.User) func(string) bool {
+	if !pol.limitsRating(u) {
+		return nil
+	}
+	return func(rating string) bool {
+		return contentrating.EnforceExceeds(rating, u.MaxContentRating) || contentrating.EnforceExceeds(rating, pol.MaxRating)
+	}
+}
+
+// blocksGenre reports a programme whose guide names a blocked genre. Without
+// a programme, or without a genre, nothing is known to block.
+func (pol Policy) blocksGenre(p *Programme) bool {
+	return p != nil && slices.ContainsFunc(pol.blockedGenres, func(blocked string) bool {
+		return slices.ContainsFunc(p.Item.Genres, func(genre string) bool {
+			return strings.EqualFold(strings.TrimSpace(genre), strings.TrimSpace(blocked))
+		})
+	})
+}
+
+func (s *Service) withLoadedPolicy(ctx context.Context, u *core.User, pol Policy, groupIdx *ownerGroupIndex) (context.Context, Policy, error) {
 	pol.indexChannels()
+	s.loadViewerGenres(u, &pol)
 	ctx = contextWithOwnerGroupIndex(ctx, groupIdx)
 	return context.WithValue(ctx, loadedPolicyKey{}, loadedPolicy{id: u.ID, user: u, pol: pol}), pol, nil
 }
@@ -1642,13 +1692,16 @@ func (s *Service) allowedCurrentProgramme(ctx context.Context, u *core.User, c C
 		return false
 	}
 	var rating string
-	if u.MaxContentRating != "" || pol.MaxRating != "" {
+	if pol.limitsRating(u) {
 		rating = s.channelContentRating(ctx, c, p)
 	}
 	return s.allowedProgrammeContent(ctx, u, c, p, pol, rating, lookup, strict)
 }
 
 func (s *Service) allowedProgrammeContent(ctx context.Context, u *core.User, c Channel, p *Programme, pol Policy, rating string, lookup func(context.Context, core.RatingKey) (*core.Title, error), strict bool) bool {
+	if pol.blocksGenre(p) {
+		return false
+	}
 	if c.Kind != "iptv" && p != nil && strings.HasPrefix(p.Item.Slate, "plugin:") && contentrating.EnforceLevelOf(p.Item.Rating) == contentrating.Unrated && (u.MaxContentRating != "" || pol.MaxRating != "") {
 		return false
 	}
@@ -1790,7 +1843,7 @@ func (s *Service) filterAllowedChannels(ctx context.Context, u *core.User, pol P
 // logos, when supplied, records the full current-airing check required for
 // image grants even when the viewer has no channel rating limit.
 func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs []Channel, logos map[string]bool, guide bool) ([]Channel, error) {
-	rated := u != nil && (strings.TrimSpace(u.MaxContentRating) != "" || strings.TrimSpace(pol.MaxRating) != "")
+	rated := pol.needsProgramme(u)
 	now := s.availabilityNow(ctx)
 	var guided []Channel
 	var positions []int
@@ -1810,7 +1863,7 @@ func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs
 	// reads it. Never wait for a cold virtual schedule here; its build starts
 	// in the background and the channel is decided from durable state by
 	// unknownProgrammeHides and coldCheck.
-	current, cold, err := s.currentProgrammes(ctx, guided, now)
+	current, cold, err := s.currentProgrammes(ctx, guided, now, pol.ratingLimit(u))
 	if err != nil {
 		return nil, err
 	}
@@ -1824,7 +1877,11 @@ func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs
 	}
 	out := []Channel{}
 	for i, c := range cs {
-		if !audience[i] || s.unknownProgrammeHides(u, c, cold) {
+		if !audience[i] {
+			continue
+		}
+		if s.unknownProgrammeHides(u, c, cold) {
+			noteColdChannel(ctx)
 			continue
 		}
 		check := coldCheck(c, cold)
@@ -1849,7 +1906,7 @@ func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs
 			}
 		}
 		if s.allowedProgrammeWithLookup(ctx, u, check, programme, lookup) {
-			c.Health = s.sweepState(c)
+			c.Health = s.channelHealth(c)
 			c.StreamURL = ""
 			c.redactArchiveSource()
 			if !guide {
@@ -1860,6 +1917,8 @@ func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs
 				delete(logos, c.ID)
 			}
 			out = append(out, personal)
+		} else if check.scheduleBound != nil {
+			noteColdChannel(ctx)
 		}
 	}
 	return out, nil
@@ -1920,7 +1979,7 @@ func (s *Service) allowedChannelRecord(ctx context.Context, u *core.User, c Chan
 	if !s.allowedProgramme(ctx, u, c, current) {
 		return Channel{}, core.ErrNotFound
 	}
-	c.Health = s.sweepState(c)
+	c.Health = s.channelHealth(c)
 	c.StreamURL = ""
 	c.redactArchiveSource()
 	c.StreamSources = nil
@@ -1984,7 +2043,7 @@ func (s *Service) PermittedChannels(ctx context.Context, u *core.User, ids []str
 	if u == nil || len(ids) == 0 {
 		return out, nil
 	}
-	ctx, _, err := s.withPolicy(core.WithCatalogViewer(ctx, u), u)
+	ctx, pol, err := s.withPolicy(core.WithCatalogViewer(ctx, u), u)
 	if err != nil {
 		return nil, err
 	}
@@ -2001,7 +2060,7 @@ func (s *Service) PermittedChannels(ctx context.Context, u *core.User, ids []str
 	if len(channels) == 0 {
 		return out, nil
 	}
-	programmes, cold, err := s.currentProgrammes(ctx, channels, s.o.Now())
+	programmes, cold, err := s.currentProgrammes(ctx, channels, s.o.Now(), pol.ratingLimit(u))
 	if err != nil {
 		return nil, err
 	}
@@ -2059,11 +2118,13 @@ func (s *Service) programmeAt(ctx context.Context, c Channel, at time.Time) (Pro
 		}
 		return ps[0], true, nil
 	}
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return Programme{}, false, err
+	}
 	var b []byte
-	err := s.o.DB.QueryRowContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=`+guideStorageParam()+` AND channel_id=? AND start_ms<=? AND end_ms>?
-		AND start_ms > CAST(? AS BIGINT) - COALESCE((SELECT end_ms-start_ms FROM livetv_programmes
-			WHERE source_id=`+guideStorageParam()+` AND channel_id=? ORDER BY end_ms-start_ms DESC LIMIT 1), 0)
-		ORDER BY start_ms DESC LIMIT 1`, guideSource(c), c.GuideID, at.UnixMilli(), at.UnixMilli(), at.UnixMilli(), guideSource(c), c.GuideID).Scan(&b)
+	err = s.o.DB.QueryRowContext(ctx, `SELECT `+form.data()+` FROM `+form.rows("?1", "?2")+` AND p.start_ms<=?3 AND `+form.endsAfter("?3")+`
+		ORDER BY p.start_ms DESC LIMIT 1`, guideSource(c), c.GuideID, at.UnixMilli()).Scan(&b)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Programme{}, false, nil
 	}
@@ -2071,7 +2132,7 @@ func (s *Service) programmeAt(ctx context.Context, c Channel, at time.Time) (Pro
 		return Programme{}, false, err
 	}
 	var p Programme
-	if err = json.Unmarshal(b, &p); err != nil {
+	if err = decodeAiring(b, &p); err != nil {
 		return Programme{}, false, err
 	}
 	if !p.End.After(at) {
@@ -2090,8 +2151,8 @@ func LiveEventStartCeiling(at time.Time) time.Time {
 }
 
 // LiveProgrammes returns every guide programme currently airing on channel c
-// at time at, ordered by start_ms ascending. Uses the (source_id, channel_id,
-// end_ms, start_ms) index so cost depends only on concurrent programmes on c.
+// at time at, ordered by start_ms ascending. The bounds on the start keep the
+// cost to the programmes around at.
 func (s *Service) LiveProgrammes(ctx context.Context, c Channel, at time.Time) ([]Programme, error) {
 	if c.GuideID == "" {
 		return nil, nil
@@ -2100,8 +2161,12 @@ func (s *Service) LiveProgrammes(ctx context.Context, c Channel, at time.Time) (
 	if srcID == "" {
 		return nil, nil
 	}
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.o.DB.QueryContext(ctx,
-		`SELECT data FROM livetv_programmes WHERE source_id=`+guideStorageParam()+` AND channel_id=? AND end_ms>=? AND start_ms<? ORDER BY start_ms ASC`,
+		`SELECT `+form.data()+` FROM `+form.rows("?1", "?2")+` AND `+form.endsAfter("?3")+` AND p.start_ms<?4 ORDER BY p.start_ms ASC`,
 		srcID, c.GuideID, at.UnixMilli(), LiveEventStartCeiling(at).UnixMilli())
 	if err != nil {
 		return nil, err
@@ -2114,7 +2179,7 @@ func (s *Service) LiveProgrammes(ctx context.Context, c Channel, at time.Time) (
 			return nil, err
 		}
 		var p Programme
-		if err := json.Unmarshal(b, &p); err != nil {
+		if err := decodeAiring(b, &p); err != nil {
 			continue
 		}
 		if !p.End.After(at) {
@@ -2143,13 +2208,14 @@ func (s *Service) programmesAt(ctx context.Context, cs []Channel, at time.Time) 
 // currentProgrammes is programmesAt for lineup and permission checks: it
 // reads warm virtual snapshots and never waits for a cold one. A channel whose
 // schedule is still building has no current programme in the result; cold
-// maps it to its schedule rating bound, read from durable state.
-func (s *Service) currentProgrammes(ctx context.Context, cs []Channel, at time.Time) (map[int]Programme, map[string]string, error) {
+// maps it to its schedule rating bound, read from durable state for a viewer
+// with an age limit (exceeds). Everyone else's bound stays empty and unread.
+func (s *Service) currentProgrammes(ctx context.Context, cs []Channel, at time.Time, exceeds func(string) bool) (map[int]Programme, map[string]string, error) {
 	ctx, ready, err := s.withWarmVirtual(ctx, cs)
 	if err != nil {
 		return nil, nil, err
 	}
-	cold, err := s.coldScheduleBounds(ctx, cs, ready)
+	cold, err := s.coldScheduleBounds(ctx, cs, ready, exceeds)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2216,7 +2282,7 @@ func (s *Service) readProgrammesAt(ctx context.Context, cs []Channel, at time.Ti
 			if row, ok := batch.guide[guideKey{k.source, k.channel}]; ok {
 				if row.current != nil {
 					var p Programme
-					if err := json.Unmarshal(row.current, &p); err != nil {
+					if err := decodeAiring(row.current, &p); err != nil {
 						return nil, err
 					}
 					if p.End.After(at) {
@@ -2242,11 +2308,13 @@ func (s *Service) readProgrammesAt(ctx context.Context, cs []Channel, at time.Ti
 	if err != nil {
 		return nil, err
 	}
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.o.DB.QueryContext(ctx, `WITH ch(source_id, channel_id) AS (`+guideKeySet(s.o.DB)+`)
-SELECT ch.source_id, ch.channel_id, (SELECT p.data FROM livetv_programmes p WHERE p.source_id=`+guideStorageFor("ch.source_id")+` AND p.channel_id=ch.channel_id AND p.start_ms<=? AND p.end_ms>?
-	AND p.start_ms > CAST(? AS BIGINT) - COALESCE((SELECT end_ms-start_ms FROM livetv_programmes
-		WHERE source_id=`+guideStorageFor("ch.source_id")+` AND channel_id=ch.channel_id ORDER BY end_ms-start_ms DESC LIMIT 1), 0)
-	ORDER BY p.start_ms DESC LIMIT 1) FROM ch`, string(payload), at.UnixMilli(), at.UnixMilli(), at.UnixMilli())
+SELECT ch.source_id, ch.channel_id, (SELECT `+form.data()+` FROM `+form.rows("ch.source_id", "ch.channel_id")+` AND p.start_ms<=?2 AND `+form.endsAfter("?2")+`
+	ORDER BY p.start_ms DESC LIMIT 1) FROM ch`, string(payload), at.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -2261,7 +2329,7 @@ SELECT ch.source_id, ch.channel_id, (SELECT p.data FROM livetv_programmes p WHER
 			continue
 		}
 		var p Programme
-		if err = json.Unmarshal(b, &p); err != nil {
+		if err = decodeAiring(b, &p); err != nil {
 			return nil, err
 		}
 		if !p.End.After(at) {
@@ -2327,8 +2395,11 @@ func (s *Service) programmes(ctx context.Context, c Channel, from, until time.Ti
 		}
 		return []Programme{p}, nil
 	}
-	// end_ms leads so the guide index can skip programmes that have already ended.
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=`+guideStorageParam()+` AND channel_id=? AND end_ms>? AND start_ms<? ORDER BY start_ms`, guideSource(c), c.GuideID, from.UnixMilli(), ceilMillis(until))
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT `+form.data()+` FROM `+form.rows("?1", "?2")+` AND `+form.endsAfter("?3")+` AND p.start_ms<?4 ORDER BY p.start_ms`, guideSource(c), c.GuideID, from.UnixMilli(), ceilMillis(until))
 	if err != nil {
 		return nil, err
 	}
@@ -2340,7 +2411,7 @@ func (s *Service) programmes(ctx context.Context, c Channel, from, until time.Ti
 		if err = rows.Scan(&b); err != nil {
 			return nil, err
 		}
-		if err = json.Unmarshal(b, &p); err != nil {
+		if err = decodeAiring(b, &p); err != nil {
 			return nil, err
 		}
 		if !p.Start.Before(until) {
@@ -2368,7 +2439,7 @@ func channelFromSummary(c ChannelSummary) Channel {
 		hidden = c.HiddenApps
 	}
 	return Channel{
-		ID: c.ID, Number: c.Number, Name: c.Name, Kind: c.Kind, sweepKey: c.sweepKey,
+		ID: c.ID, Number: c.Number, Name: c.Name, Kind: c.Kind, inputsKey: c.inputsKey,
 		PINLocked: c.PINLocked, PINLockedTitles: c.PINLockedTitles,
 		Private: c.Private, Enabled: c.Enabled, Favorite: c.Favorite, HiddenApps: hidden, ShownApps: c.ShownApps,
 		Rating: c.Rating, Logo: c.Logo, SourceID: c.SourceID,
@@ -2628,23 +2699,26 @@ func (s *Service) guideProgrammes(ctx context.Context, u *core.User, from, until
 }
 
 // programmesForKeys uses bounded channel-key batches for every lineup size.
-// The source/channel/end index skips expired rows and unrelated sources.
 func (s *Service) programmesForKeys(ctx context.Context, wanted map[guideKey][]Channel, from, until time.Time, export bool) (map[guideKey][]Programme, error) {
 	out := make(map[guideKey][]Programme, len(wanted))
 	if len(wanted) == 0 {
 		return out, nil
 	}
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return nil, err
+	}
 	// Return one ordered schedule per guide key. The wire result carries
 	// the source and channel once instead of repeating them per programme.
-	aggregate := "json_agg(CAST(data AS json) ORDER BY start_ms)"
+	aggregate := "json_agg(CAST(" + form.data() + " AS json) ORDER BY p.start_ms)"
 	if store.DialectOf(s.o.DB) == store.SQLite {
-		aggregate = "json_group_array(json(data) ORDER BY start_ms)"
+		aggregate = "json_group_array(json(" + form.data() + ") ORDER BY p.start_ms)"
 	}
 	scan := func(args []any, pairs string) error {
 		rows, err := s.o.DB.QueryContext(ctx, `WITH ch(source_id, channel_id) AS (`+pairs+`)
 			SELECT ch.source_id, ch.channel_id, `+aggregate+`
-			FROM ch CROSS JOIN livetv_programmes p WHERE p.source_id=`+guideStorageFor("ch.source_id")+`
-			AND p.channel_id=ch.channel_id AND end_ms>? AND start_ms<? GROUP BY ch.source_id, ch.channel_id`, args...)
+			FROM ch CROSS JOIN `+form.rows("ch.source_id", "ch.channel_id")+`
+			AND `+form.endsAfter(fmt.Sprintf("?%d", len(args)-1))+` AND p.start_ms<? GROUP BY ch.source_id, ch.channel_id`, args...)
 		if err != nil {
 			return err
 		}
@@ -2655,9 +2729,12 @@ func (s *Service) programmesForKeys(ctx context.Context, wanted map[guideKey][]C
 			if err = rows.Scan(&k.source, &k.guide, &b); err != nil {
 				return err
 			}
-			var schedule []Programme
-			if err = json.Unmarshal(b, &schedule); err != nil {
+			schedule, err := decodeAirings(b)
+			if err != nil {
 				return err
+			}
+			for i := range schedule {
+				schedule[i].ChannelID = k.guide
 			}
 			out[k] = slices.DeleteFunc(schedule, func(p Programme) bool { return !p.Start.Before(until) })
 		}
@@ -2893,7 +2970,7 @@ func (s *Service) guideNowNext(ctx context.Context, cs []Channel, now, until tim
 				continue
 			}
 			var p Programme
-			if err := json.Unmarshal(data, &p); err != nil {
+			if err := decodeAiring(data, &p); err != nil {
 				return nil, err
 			}
 			// The SQL bound rounds up to whole milliseconds; keep the
@@ -2925,16 +3002,16 @@ func (s *Service) readGuideNowNext(ctx context.Context, keys [][2]string, now, u
 	if err != nil {
 		return nil, err
 	}
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return nil, err
+	}
+	airing := form.rows("ch.source_id", "ch.channel_id")
 	rows, err := s.o.DB.QueryContext(ctx, `WITH ch(source_id, channel_id) AS (`+guideKeySet(s.o.DB)+`)
 SELECT ch.source_id, ch.channel_id,
- (SELECT p.data FROM livetv_programmes p WHERE p.source_id=`+guideStorageFor("ch.source_id")+` AND p.channel_id=ch.channel_id
-  AND p.start_ms<=? AND p.end_ms>?
-  AND p.start_ms > CAST(? AS BIGINT) - COALESCE((SELECT end_ms-start_ms FROM livetv_programmes
-   WHERE source_id=`+guideStorageFor("ch.source_id")+` AND channel_id=ch.channel_id ORDER BY end_ms-start_ms DESC LIMIT 1), 0)
-  ORDER BY p.start_ms DESC LIMIT 1),
- (SELECT p.data FROM livetv_programmes p WHERE p.source_id=`+guideStorageFor("ch.source_id")+` AND p.channel_id=ch.channel_id
-  AND p.start_ms>? AND p.start_ms<? AND p.end_ms>? ORDER BY p.start_ms LIMIT 1)
-FROM ch`, string(payload), now.UnixMilli(), now.UnixMilli(), now.UnixMilli(), now.UnixMilli(), ceilMillis(until), now.UnixMilli())
+ (SELECT `+form.data()+` FROM `+airing+` AND p.start_ms<=?2 AND `+form.endsAfter("?2")+` ORDER BY p.start_ms DESC LIMIT 1),
+ (SELECT `+form.data()+` FROM `+airing+` AND p.start_ms>?2 AND p.start_ms<?3 AND p.end_ms>?2 ORDER BY p.start_ms LIMIT 1)
+FROM ch`, string(payload), now.UnixMilli(), ceilMillis(until))
 	if err != nil {
 		return nil, err
 	}
@@ -3194,12 +3271,13 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 		progress.setPhase("saving")
 	}
 	fetched.Guide = g
-	progPlan, err := planProgrammes(g.Programmes)
+	form, err := s.guideForm(ctx)
 	if err != nil {
 		return src, err
 	}
+	progPlan := planProgrammes(g.Programmes)
 	for {
-		result, err := s.saveSourceImport(ctx, src, fetched, progPlan, progress)
+		result, err := s.saveSourceImport(ctx, src, fetched, form, progPlan, progress)
 		if !errors.Is(err, errImportLineupChanged) {
 			return result, err
 		}
@@ -3211,7 +3289,7 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 
 var errImportLineupChanged = errors.New("Live TV lineup changed during source import")
 
-func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetched, progPlan programmePlan, progress *progressTracker) (Source, error) {
+func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetched, form guideForm, progPlan programmePlan, progress *progressTracker) (Source, error) {
 	ctx = store.WithSQLiteBackgroundWriter(ctx)
 	cs, g := slices.Clone(fetched.Channels), fetched.Guide
 	pre, err := readImportSnapshot(ctx, s.o.DB, src.ID)
@@ -3229,7 +3307,6 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 	var reservations []numberReservation
 	var ids []string
 	var encoded [][]byte
-	var gen guideGeneration
 	src.UpdatedAt = s.o.Now()
 	if dialect == store.SQLite {
 		for i := range cs {
@@ -3257,10 +3334,6 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 			if err != nil {
 				return src, err
 			}
-		}
-		gen, err = s.prepareGuideGeneration(ctx, src, progPlan, g, importArchiveWindows(src.ID, src.UpdatedAt, old, stored), savedProgrammes)
-		if err != nil {
-			return src, err
 		}
 	}
 	labels := make(map[string]struct{})
@@ -3295,7 +3368,6 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 	if err := writeCatchUpRatings(ctx, tx, ratings); err != nil {
 		return src, err
 	}
-	var storage string
 	if dialect == store.SQLite {
 		var revision int64
 		if err := tx.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&revision); err != nil {
@@ -3322,13 +3394,10 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 			return src, err
 		}
 		src.KeptChannelCount, src.KeptChannels = len(kept), kept[:min(len(kept), maxKeptChannelNames)]
-		storage, err = currentGuideStorage(ctx, tx, src.ID)
-		if err != nil {
-			return src, err
-		}
-		if err := s.writeLoginStreams(ctx, tx, src, storage); err != nil {
-			return src, err
-		}
+	}
+	storage, err := openGuideStorage(ctx, tx, src.ID)
+	if err != nil {
+		return src, err
 	}
 	// Prepare the channel overrides before a source or channel write takes
 	// the shared viewer-policy row lock.
@@ -3357,18 +3426,6 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 
 	lineupChanged := sourceWritten || writes.changed() || crossChanged
 	guideCommitted, guideFinished := false, false
-	var writeGuide guideImportWriter
-	if dialect == store.SQLite {
-		if err := gen.publish(ctx, tx); err != nil {
-			return src, err
-		}
-		if err := stampImportedSource(ctx, tx, src); err != nil {
-			return src, err
-		}
-		writes.ProgrammesWritten, writes.ProgrammesDeleted, writes.ProgrammesKept = gen.writes.ProgrammesWritten, gen.writes.ProgrammesDeleted, gen.writes.ProgrammesKept
-		writes.GuideChannelsWritten, writes.GuideChannelsDeleted = gen.writes.GuideChannelsWritten, gen.writes.GuideChannelsDeleted
-		lineupChanged = lineupChanged || gen.writes.changed() || gen.loginChanged
-	}
 	if lineupChanged {
 		if err := bumpImportedGuideEpoch(ctx, tx); err != nil {
 			return src, err
@@ -3395,40 +3452,60 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 		}
 		if lineupChanged || guideCommitted {
 			s.RequestGuideRefresh()
-			s.wakeHealthSweep()
+			s.forgetGoneChannels()
 			s.bumpLineup()
 		}
 	}()
 
-	if dialect == store.Postgres {
-		writeGuide = s.postgresGuideWriter(ctx, src.ID)
-		archiveSince := importArchiveWindows(src.ID, src.UpdatedAt, old, stored)
-		pw, err := applyProgrammes(ctx, s.o.DB, writeGuide, batch, 500, storage, progPlan, src.UpdatedAt, archiveSince, savedProgrammes)
-		guideCommitted = pw.changed()
-		writes.ProgrammesWritten, writes.ProgrammesDeleted, writes.ProgrammesKept = pw.ProgrammesWritten, pw.ProgrammesDeleted, pw.ProgrammesKept
-		if err != nil {
-			return src, err
-		}
-		gw, err := writeGuideChannels(ctx, s.o.DB, writeGuide, batch, storage, g)
-		writes.GuideChannelsWritten, writes.GuideChannelsDeleted = gw.GuideChannelsWritten, gw.GuideChannelsDeleted
-		guideCommitted = guideCommitted || gw.changed()
-		if err != nil {
-			return src, err
-		}
-		if err := pruneImportedCatchUpWatch(ctx, writeGuide, src.ID, src.UpdatedAt, batch); err != nil {
-			return src, err
-		}
-	} else {
-		writeGuide = s.sqliteGuideWriter(ctx, src.ID)
-	}
-	autoChanged, autoInvalidated, err := s.finishImportedGuide(ctx, writeGuide, src, stored, batch, guideCommitted, dialect == store.Postgres)
+	writeGuide, guideBatch, page := s.guideWriter(ctx, src.ID)
+	marked := markGuideWrites(ctx, writeGuide, src.ID)
+	loginsChanged, err := s.writeLoginStreams(ctx, marked, guideBatch, src, storage)
+	guideCommitted = loginsChanged
 	if err != nil {
-		if dialect == store.Postgres {
+		return src, err
+	}
+	whole := wholeGuides(src, stored, old)
+	guidePlan, cut := progPlan.excerpt(whole, src.UpdatedAt, excerptEnd(src, src.UpdatedAt))
+	pw, err := guideImport{
+		source: src.ID, storage: storage, form: form, plan: guidePlan, now: src.UpdatedAt,
+		archiveSince: importArchiveWindows(src.ID, src.UpdatedAt, old, stored),
+		first:        s.watchedGuides(src.ID, old, stored), saved: savedProgrammes,
+	}.apply(ctx, s.o.DB, marked, guideBatch, page)
+	guideCommitted = guideCommitted || pw.changed()
+	writes.ProgrammesWritten, writes.ProgrammesDeleted, writes.ProgrammesKept = pw.ProgrammesWritten, pw.ProgrammesDeleted, pw.ProgrammesKept
+	if err != nil {
+		return src, err
+	}
+	gw, err := writeGuideChannels(ctx, s.o.DB, marked, guideBatch, storage, g)
+	writes.GuideChannelsWritten, writes.GuideChannelsDeleted = gw.GuideChannelsWritten, gw.GuideChannelsDeleted
+	guideCommitted = guideCommitted || gw.changed()
+	if err != nil {
+		return src, err
+	}
+	if lean, err := store.Applied(ctx, s.o.DB, airingsComponent, 1); err != nil {
+		return src, err
+	} else if lean {
+		if err := writeWholeGuides(ctx, s.o.DB, writeGuide, guideBatch, src.ID, whole, cut, fetched.cachedLineup); err != nil {
 			return src, err
 		}
-		// The guide and refresh stamp have committed. Backup matching is
-		// derived from that guide and is recalculated on the next refresh.
-		s.logger().Warn("could not update Live TV backup streams", "source", src.ID, "error", err)
+	}
+	if dialect == store.Postgres {
+		if err := pruneImportedCatchUpWatch(ctx, writeGuide, form, src.ID, src.UpdatedAt, batch); err != nil {
+			return src, err
+		}
+	}
+	figures := pw.figures
+	if figures.channels, err = s.countGuideChannels(ctx, src.ID); err != nil {
+		return src, err
+	} else if figures.channels == 0 {
+		figures.channels = pw.guideChannels
+	}
+	if err := writeGuide(0, func(tx *sql.Tx) error { return writeSourceFigures(ctx, tx, src.ID, figures, true) }); err != nil {
+		return src, err
+	}
+	autoChanged, autoInvalidated, err := s.finishImportedGuide(ctx, writeGuide, src, stored, batch)
+	if err != nil {
+		return src, err
 	}
 	guideFinished = true
 	lineupChanged = lineupChanged || autoChanged
@@ -3443,6 +3520,9 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 	s.logger().Info("live TV source imported", "source", src.ID, "programmes_written", writes.ProgrammesWritten, "programmes_deleted", writes.ProgrammesDeleted,
 		"programmes_unchanged", writes.ProgrammesKept, "channels_written", writes.ChannelsWritten, "channels_deleted", writes.ChannelsDeleted,
 		"guide_channels_written", writes.GuideChannelsWritten, "guide_channels_deleted", writes.GuideChannelsDeleted, "source_written", sourceWritten)
+	if _, err := s.readGuideEnds(ctx, nil); err != nil {
+		s.logger().Debug("Live TV guide ends not read", "error", err)
+	}
 	s.wakeSourceRefresh()
 	if dialect == store.SQLite {
 		s.cleanupSQLiteImport(ctx, src, !fetched.cachedLineup && len(cs) > 0)
@@ -3545,6 +3625,11 @@ func (s *Service) prepareImportedChannels(src Source, fetched Fetched, cs []Chan
 				c.NumberOrigin, c.OwnerNumber = previous.NumberOrigin, previous.OwnerNumber
 				c.Group, c.CustomGroup = previous.Group, previous.CustomGroup
 				c.PlaylistIdentity = previous.PlaylistIdentity
+			}
+			if fetched.cachedLineup {
+				c.Name, c.ProviderName = previous.Name, previous.ProviderName
+			} else if previous.ProviderName != "" || typedBeforeUpdate(previous, c) {
+				c.Name, c.ProviderName = previous.Name, c.Name
 			}
 			c.Enabled = previous.Enabled
 			c.HiddenApps = previous.HiddenApps
@@ -3655,6 +3740,22 @@ func importArchiveWindows(sourceID string, now time.Time, old, stored []Channel)
 	return archiveSince
 }
 
+// watchedGuides are the guide channels of a source that somebody watches now.
+func (s *Service) watchedGuides(sourceID string, lineups ...[]Channel) map[string]bool {
+	watched, guides := s.activeWatchedChannels(), map[string]bool{}
+	if len(watched) == 0 {
+		return guides
+	}
+	for _, channels := range lineups {
+		for _, c := range channels {
+			if watched[c.ID] && guideSource(c) == sourceID {
+				guides[c.GuideID] = true
+			}
+		}
+	}
+	return guides
+}
+
 // guidePinned reports whether a stored channel's guide mapping is the owner's
 // rather than the provider's. A cross-source mapping or any edit (including an
 // explicit clear) makes GuideID differ from ProviderGuideID and sticks across
@@ -3758,7 +3859,7 @@ func nameCandidates(cs []Channel, channels map[string]Channel, names map[string]
 			continue
 		}
 		seen := map[string]bool{}
-		for _, n := range []string{c.TvgName, c.Name} {
+		for _, n := range []string{c.TvgName, c.Name, c.ProviderName} {
 			k := normalizeGuideName(n)
 			if k == "" || seen[k] {
 				continue
@@ -3959,7 +4060,28 @@ func (s *Service) DeleteSource(ctx context.Context, id string) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE livetv_guide_generations SET active=0 WHERE source_id=? AND active=1`, id); err != nil {
 			return err
 		}
+		_, lean, err := guideForms(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if lean {
+			// Whoever adds the source again gets channels of its own.
+			if _, err := tx.ExecContext(ctx, `UPDATE livetv_airing_channels SET source_id=?||source_id WHERE source_id=?`, removedAirings+randomID()+":", id); err != nil {
+				return err
+			}
+		}
 	} else {
+		_, lean, err := guideForms(ctx, tx)
+		if err != nil {
+			return err
+		}
+		if lean {
+			for _, q := range []string{`DELETE FROM livetv_airings WHERE channel IN (SELECT id FROM livetv_airing_channels WHERE source_id=?)`, `DELETE FROM livetv_airing_channels WHERE source_id=?`} {
+				if _, err := tx.ExecContext(ctx, q, id); err != nil {
+					return err
+				}
+			}
+		}
 		for _, table := range []string{"livetv_programmes", "livetv_guide_channels", "livetv_login_streams"} {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE source_id=? OR source_id IN
 				(SELECT storage_id FROM livetv_guide_generations WHERE source_id=?)`, id, id); err != nil {
@@ -3970,7 +4092,10 @@ func (s *Service) DeleteSource(ctx context.Context, id string) error {
 			return err
 		}
 	}
-	for _, q := range []string{`DELETE FROM livetv_channels WHERE ` + store.JSONText(d, "data", "sourceId") + `=?`, `DELETE FROM livetv_sources WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id=?`, `DELETE FROM xtream_vod WHERE provider=?`, `DELETE FROM xtream_vod_refresh WHERE provider=?`,
+	if err := deleteSourceFigures(ctx, tx, id); err != nil {
+		return err
+	}
+	for _, q := range []string{`DELETE FROM livetv_channels WHERE ` + store.JSONText(d, "data", "sourceId") + `=?`, `DELETE FROM livetv_sources WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id=?`, `DELETE FROM livetv_source_refresh WHERE id='` + unsignalledGuides + `'||?`, `DELETE FROM xtream_vod WHERE provider=?`, `DELETE FROM xtream_vod_refresh WHERE provider=?`,
 		`UPDATE livetv_channels SET data=` + store.JSONRemove(d, "data", "guideSourceId") + ` WHERE ` + store.JSONText(d, "data", "guideSourceId") + `=?`} {
 		if _, err = tx.ExecContext(ctx, q, id); err != nil {
 			return err
@@ -4004,7 +4129,6 @@ func (s *Service) DeleteSource(ctx context.Context, id string) error {
 		s.invalidate("", id)
 		s.notifySourcesChanged()
 		s.wakeSourceRefresh()
-		s.wakeHealthSweep()
 		s.wakeVODLoop()
 		if s.o.VODChanged != nil {
 			s.o.VODChanged()

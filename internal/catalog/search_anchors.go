@@ -55,12 +55,12 @@ func (c *Catalog) readRankedSearchSlice(ctx context.Context, queryText, scoredSQ
 			SELECT MIN(ordinal) AS at FROM ordered WHERE item_key=?
 		), scoped AS MATERIALIZED (
 			SELECT ordered.* FROM ordered CROSS JOIN anchor WHERE ` + bounds + `
-		), first_inexact AS (
-			SELECT MIN(ordinal) AS at FROM scoped WHERE name_rank<>?
+		), first_other AS (
+			SELECT MIN(ordinal) AS at FROM scoped WHERE name_rank=0
 		), summary AS (
-			SELECT COUNT(*) AS total,COUNT(CASE WHEN first_inexact.at IS NULL OR ordinal<first_inexact.at THEN 1 END) AS exact,
+			SELECT COUNT(*) AS total,COUNT(CASE WHEN name_rank=? AND (first_other.at IS NULL OR ordinal<first_other.at) THEN 1 END) AS exact,
 				CASE WHEN COUNT(CASE WHEN name_rank>0 OR score>=0.83 THEN 1 END)>0 THEN 1 ELSE 0 END AS named
-			FROM scoped CROSS JOIN first_inexact
+			FROM scoped CROSS JOIN first_other
 		), selected AS (
 			SELECT key,name_rank,score,live_index,collection_library,ordinal FROM scoped ORDER BY ordinal LIMIT ? OFFSET ?
 		)

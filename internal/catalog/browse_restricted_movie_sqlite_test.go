@@ -149,7 +149,7 @@ func TestSQLiteRestrictedMovieBrowseLabelPaging(t *testing.T) {
 	exec(`DELETE FROM catalog_owner_tags WHERE tag=? AND key<>?`, tag, core.PluginKeyOffset+1)
 	check(sectionCtx, section, 1, true, named)
 	exec(`DELETE FROM catalog_owner_tags WHERE tag=?`, tag)
-	check(sectionCtx, section, 2, true, blank, named)
+	check(sectionCtx, section, 1, true, named)
 
 	// A second label can fill a deep window. Neither grant source may be
 	// truncated before the global sort and offset.
@@ -326,7 +326,7 @@ func checkSQLiteSparseMovieLabelSeeks(t *testing.T, db *sql.DB, query string, ar
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if names != 2 || parents != 2 || tags != 1 {
-		t.Errorf("expected seeks for blank and named movies, both inherited grants, and the tag label, got:\n%s", strings.Join(plan, "\n"))
+	if names != 1 || parents != 2 || tags != 1 {
+		t.Errorf("expected seeks for named movies, both inherited grants, and the tag label, got:\n%s", strings.Join(plan, "\n"))
 	}
 }

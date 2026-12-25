@@ -137,7 +137,7 @@ func (s *Server) prerollPart(w http.ResponseWriter, r *http.Request, key fronten
 		writeHTTPError(w, http.StatusForbidden)
 		return
 	}
-	f, err := os.Open(clip.Path)
+	f, err := frontend.KeepOpen(os.Open(clip.Path))
 	if err != nil {
 		writeHTTPError(w, http.StatusNotFound)
 		return
@@ -217,7 +217,7 @@ func (s *Server) prerollThumb(w http.ResponseWriter, r *http.Request, key fronte
 		writeArtworkBytes(w, r, data, ct, kitimages.Revalidate)
 		return true
 	}
-	f, err := os.Open(path)
+	f, err := frontend.KeepOpen(os.Open(path))
 	if err != nil {
 		writeHTTPError(w, http.StatusNotFound)
 		return true

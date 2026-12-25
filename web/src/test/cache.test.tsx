@@ -209,7 +209,7 @@ describe("Cache management", () => {
     const info = await screen.findByRole("dialog", { name: "Opening window" }, WAIT);
     expect(within(info).getByRole("heading", { name: "Default" })).toBeVisible();
     expect(
-      within(info).getByText("Automatic: about 40 seconds of the source, capped at 256 MiB."),
+      within(info).getByText("Automatic: about 25 seconds of the source, capped at 256 MiB."),
     ).toBeVisible();
     fireEvent.keyDown(info, { key: "Escape" });
     await pickToolbarOption("Opening window", "Fixed size");

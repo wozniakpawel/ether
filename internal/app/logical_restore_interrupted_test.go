@@ -64,7 +64,9 @@ func schemaShape(t *testing.T, db *sql.DB) map[string]string {
 			// commit markers.
 			"plugin_catalogue_revision", "plugin_catalogue_schema_revision", "catalog_stats_revision",
 			"catalog_commit_revision", "catalog_commit_pending", "viewer_policy_pending",
-			"viewer_policy_epoch", "livetv_channel_epoch", "vault_search_gen":
+			"viewer_policy_epoch", "livetv_channel_epoch", "vault_search_gen",
+			// Its numbers are random.
+			"catalog_show_version":
 			continue
 		}
 		shape["rows "+table] = rows

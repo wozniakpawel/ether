@@ -64,7 +64,7 @@ func TestXtreamVODIndexResolutionAndRange(t *testing.T) {
 	var infos atomic.Int64
 	var fail atomic.Bool
 	var trailing, stall atomic.Bool
-	cancelDone := make(chan struct{})
+	stalled, cancelDone := make(chan struct{}), make(chan struct{})
 	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.UserAgent() != sourceUserAgent {
 			t.Errorf("provider player identity: %q", r.UserAgent())
@@ -92,6 +92,7 @@ func TestXtreamVODIndexResolutionAndRange(t *testing.T) {
 				isCancelledRead = true
 				fmt.Fprint(w, `[`)
 				w.(http.Flusher).Flush()
+				close(stalled)
 				<-r.Context().Done()
 				return
 			}
@@ -185,14 +186,14 @@ func TestXtreamVODIndexResolutionAndRange(t *testing.T) {
 	}
 	trailing.Store(false)
 	stall.Store(true)
-	cancelCtx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	err = s.RefreshVOD(cancelCtx, "vod")
-	cancel()
-	<-cancelDone
-	stall.Store(false)
-	if !errors.Is(err, context.DeadlineExceeded) {
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	go func() { <-stalled; cancel() }() // in the middle of the list
+	if err = s.RefreshVOD(cancelCtx, "vod"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("refresh cancellation lost: %v", err)
 	}
+	<-cancelDone
+	stall.Store(false)
 	fail.Store(true)
 	if err = s.RefreshVOD(t.Context(), "vod"); err == nil || strings.Contains(err.Error(), "secret-pass") {
 		t.Fatalf("unsafe refresh error: %v", err)

@@ -105,11 +105,11 @@ export function TitleSpending({
   const day = new Intl.DateTimeFormat(getLocale(), { dateStyle: "long" });
   const time = new Intl.DateTimeFormat(getLocale(), { timeStyle: "short" });
   return (
-    <section aria-label={t("Spending history")} className="px-5 py-3">
+    <section aria-label={t("Release searches")} className="px-5 py-3">
       {state.error ? <ErrorPanel error={state.error} onRetry={() => void state.reload()} /> : null}
       {!entries.length && !state.error ? (
         <p className="py-4 text-sm text-fg-muted">
-          {t("No spending recorded for this title yet.")}
+          {t("No searches recorded for this title yet.")}
         </p>
       ) : null}
       {entries.length > 0 ? (

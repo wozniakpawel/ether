@@ -33,14 +33,23 @@ CREATE INDEX livetv_programmes_guide_end ON livetv_programmes(source_id, channel
 // guideChannelsCTE lists every source's guide channels. Sources imported
 // before guide channels were persisted fall back to the distinct programme
 // channel ids (named by id) until their next refresh stores the real list.
-const guideChannelsCTE = `WITH gc(source_id, guide_id, name, logo, names) AS (
+func guideChannelsCTE(form guideForm) string {
+	return `WITH gc(source_id, guide_id, name, logo, names) AS (
 	SELECT source_id, guide_id, name, logo, names FROM livetv_active_guide_channels
 	UNION ALL
-	SELECT DISTINCT p.source_id, p.channel_id, p.channel_id, '', '[]'` + guideProgrammeChannels + `)
+	SELECT DISTINCT p.source_id, p.channel_id, p.channel_id, '', '[]'` + guideProgrammeChannels(form) + `)
 `
+}
 
-const guideProgrammeChannels = ` FROM livetv_active_programmes p
+func guideProgrammeChannels(form guideForm) string {
+	from := form.view()
+	if form.lean {
+		from = `(SELECT k.source_id, k.guide_id AS channel_id FROM livetv_airing_channels k
+			WHERE k.source_id NOT LIKE 'removed:%' AND EXISTS (SELECT 1 FROM livetv_airings a WHERE a.channel=k.id))`
+	}
+	return ` FROM ` + from + ` p
 	WHERE NOT EXISTS (SELECT 1 FROM livetv_active_guide_channels x WHERE x.source_id=p.source_id)`
+}
 
 const (
 	defaultRefreshInterval = 6 * time.Hour
@@ -112,8 +121,10 @@ type GuideMatchResult struct {
 	Changes        []GuideMatchChange `json:"changes"`
 }
 type GuideCoverage struct {
-	ChannelID  string     `json:"channelId"`
-	Programmes int        `json:"programmes"`
+	ChannelID string `json:"channelId"`
+	// Programmes is how many an own channel airs in the next day, or 0 for any
+	// channel whose guide has nothing more. Others leave it out.
+	Programmes *int       `json:"programmes,omitempty"`
 	Until      *time.Time `json:"until,omitempty"`
 }
 
@@ -312,14 +323,11 @@ func (s *Service) sourceNames(ctx context.Context) (map[string]string, error) {
 	return out, rows.Err()
 }
 
-// fillSourceStats computes read-only source statistics at read time.
+// fillSourceStats adds the read-only statistics of the sources. None of its reads
+// grows with the guide: see guide_figures.go.
 func (s *Service) fillSourceStats(ctx context.Context, srcs []Source) error {
 	if len(srcs) == 0 {
 		return nil
-	}
-	type progStats struct {
-		n          int
-		from, till int64
 	}
 	all, err := s.channelSummaries(ctx)
 	if err != nil {
@@ -329,72 +337,32 @@ func (s *Service) fillSourceStats(ctx context.Context, srcs []Source) error {
 	for _, c := range all {
 		channels[c.SourceID]++
 	}
-	guides := map[string]int{}
-	fallbackGuides := map[string]int{}
-	progs := map[string]progStats{}
-	progEnds := map[guideKey]int64{}
-	scan := func(q string, fn func(*sql.Rows) error) error {
-		rows, err := s.o.DB.QueryContext(ctx, q)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			if err = fn(rows); err != nil {
-				return err
-			}
-		}
-		return rows.Err()
-	}
-	if err := scan(`SELECT source_id, COUNT(*) FROM livetv_active_guide_channels GROUP BY source_id`, func(r *sql.Rows) error {
-		var id string
-		var n int
-		err := r.Scan(&id, &n)
-		guides[id] = n
-		return err
-	}); err != nil {
+	figures, err := s.storedFigures(ctx)
+	if err != nil {
 		return err
 	}
-	if err := scan(`SELECT source_id, channel_id, COUNT(*), MIN(start_ms), MAX(end_ms) FROM livetv_active_programmes GROUP BY source_id, channel_id`, func(r *sql.Rows) error {
-		var id, chID string
-		var cnt int
-		var from, till int64
-		if err := r.Scan(&id, &chID, &cnt, &from, &till); err != nil {
-			return err
-		}
-		progEnds[guideKey{source: id, guide: chID}] = till
-		fallbackGuides[id]++
-		if cur, ok := progs[id]; !ok {
-			progs[id] = progStats{n: cnt, from: from, till: till}
-		} else {
-			cur.n += cnt
-			if from < cur.from {
-				cur.from = from
-			}
-			if till > cur.till {
-				cur.till = till
-			}
-			progs[id] = cur
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
+	var uncounted []string
 	for i := range srcs {
 		src := &srcs[i]
 		src.ChannelCount = channels[src.ID]
-		if n, ok := guides[src.ID]; ok {
-			src.GuideChannelCount = n
-		} else {
-			src.GuideChannelCount = fallbackGuides[src.ID]
+		f, ok := figures[src.ID]
+		if !ok {
+			uncounted = append(uncounted, src.ID)
 		}
-		src.ProgrammeCount, src.GuideFrom, src.GuideUntil = 0, nil, nil
-		if p, ok := progs[src.ID]; ok && p.n > 0 {
-			src.ProgrammeCount = p.n
-			src.GuideFrom, src.GuideUntil = msTime(p.from), msTime(p.till)
+		src.GuideChannelCount, src.ProgrammeCount, src.GuideFrom, src.GuideUntil = f.channels, f.programmes, nil, nil
+		if f.programmes > 0 {
+			src.GuideFrom, src.GuideUntil = msTime(f.from), msTime(f.until)
 		}
 	}
-	return s.planRefreshWith(ctx, srcs, progEnds)
+	s.countBehind(uncounted)
+	ends, err := s.knownGuideEnds(ctx)
+	if err != nil {
+		return err
+	}
+	if ends == nil {
+		return s.overlayRefreshStamps(ctx, srcs) // the next refresh isn't known yet
+	}
+	return s.planRefreshWith(ctx, srcs, ends)
 }
 
 // maxGuideSearchWords bounds the per-word predicates one search builds.
@@ -443,11 +411,15 @@ func (s *Service) GuideChannels(ctx context.Context, q, source string, limit int
 	if len(words) > maxGuideSearchWords {
 		words = words[:maxGuideSearchWords]
 	}
-	cte := guideChannelsCTE
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cte := guideChannelsCTE(form)
 	sortName := `lower(g.name)`
 	exact := store.FoldEqExpr(d, "g.guide_id", q, "?3") + ` OR ` + store.FoldEqExpr(d, "g.name", q, "?3")
 	if d == store.Postgres {
-		cte = postgresGuideSearchCTE
+		cte = postgresGuideSearchCTE(form)
 		sortName = `g.search_name`
 		exact = `g.search_id=?3 OR g.search_name=?3`
 	}
@@ -463,8 +435,8 @@ func (s *Service) GuideChannels(ctx context.Context, q, source string, limit int
 	}
 	rows, err := s.o.DB.QueryContext(ctx, cte+` SELECT source_id, guide_id, name, logo, ahead, until_ms FROM (
 		SELECT g.source_id, g.guide_id, g.name, g.logo,
-			(SELECT COUNT(*) FROM livetv_programmes p WHERE p.source_id=`+guideStorageFor("g.source_id")+` AND p.channel_id=g.guide_id AND p.end_ms>?1) AS ahead,
-			(SELECT MAX(end_ms) FROM livetv_programmes p WHERE p.source_id=`+guideStorageFor("g.source_id")+` AND p.channel_id=g.guide_id) AS until_ms,
+			(SELECT COUNT(*) FROM `+form.rows("g.source_id", "g.guide_id")+` AND `+form.endsAfter("?1")+`) AS ahead,
+			`+form.lastEnd("g.source_id", "g.guide_id")+` AS until_ms,
 			CASE WHEN `+exact+` THEN 1 ELSE 0 END AS exact,
 			`+sortName+` AS sort_name
 		FROM gc g
@@ -499,7 +471,11 @@ type guideStat struct {
 
 // guideStats summarizes every stored guide channel with programmes after from.
 func (s *Service) guideStats(ctx context.Context, from, until time.Time) (map[guideKey]guideStat, error) {
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, SUM(CASE WHEN start_ms<? THEN 1 ELSE 0 END), MAX(end_ms) FROM livetv_active_programmes WHERE end_ms>? GROUP BY source_id, channel_id`, until.UnixMilli(), from.UnixMilli())
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, SUM(CASE WHEN start_ms<? THEN 1 ELSE 0 END), MAX(end_ms) FROM `+form.view()+` WHERE end_ms>? GROUP BY source_id, channel_id`, until.UnixMilli(), from.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -516,8 +492,8 @@ func (s *Service) guideStats(ctx context.Context, from, until time.Time) (map[gu
 	return out, rows.Err()
 }
 
-// Coverage reports, for every channel, how many programmes the guide has in
-// the next 24 hours and when its guide data runs out.
+// Coverage reports, for every channel, whether its guide has something to come and
+// when it runs out.
 func (s *Service) Coverage(ctx context.Context) ([]GuideCoverage, error) {
 	all, err := s.channelSummaries(ctx)
 	if err != nil {
@@ -535,7 +511,7 @@ func (s *Service) Coverage(ctx context.Context) ([]GuideCoverage, error) {
 	if err != nil {
 		return nil, err
 	}
-	stats, err := s.guideCoverageStats(ctx)
+	ends, err := s.knownGuideEnds(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -548,14 +524,15 @@ func (s *Service) Coverage(ctx context.Context) ([]GuideCoverage, error) {
 			if len(ps) == 0 && !firstRecurringStripDay(channel, zoneOf(channel.Timezone)).IsZero() {
 				s.noteVirtualGuideDemand(c.ID, false)
 			}
-			v.Programmes = len(ps)
+			v.Programmes = new(len(ps))
 			if len(ps) > 0 {
 				end := ps[len(ps)-1].End.UTC()
 				v.Until = &end
 			}
-		} else if st, ok := stats[guideKey{summaryGuideSource(c), c.GuideID}]; ok && c.GuideID != "" {
-			v.Programmes = st.window
-			v.Until = msTime(st.until)
+		} else if !summaryCovered(c, ends, from) {
+			v.Programmes = new(0)
+		} else if end := ends[guideKey{summaryGuideSource(c), c.GuideID}]; end > 0 {
+			v.Until = msTime(end)
 		}
 		out = append(out, v)
 	}
@@ -702,7 +679,7 @@ func guideIDRegion(id string) string {
 // tvg-name prefix/trailing label first, then its group-title, then its
 // current guide id's suffix.
 func channelRegion(c Channel) string {
-	for _, name := range []string{c.Name, c.TvgName} {
+	for _, name := range []string{c.Name, c.TvgName, c.ProviderName} {
 		if region, _ := guideNameRegion(name); region != "" {
 			return region
 		}
@@ -794,7 +771,11 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 	if err != nil {
 		return res, err
 	}
-	rows, err := s.o.DB.QueryContext(ctx, guideChannelsCTE+`SELECT source_id, guide_id, name, names FROM gc`)
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return res, err
+	}
+	rows, err := s.o.DB.QueryContext(ctx, guideChannelsCTE(form)+`SELECT source_id, guide_id, name, names FROM gc`)
 	if err != nil {
 		return res, err
 	}
@@ -845,7 +826,7 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 			continue
 		}
 		seen := map[string]bool{}
-		for _, n := range []string{c.TvgName, c.Name} {
+		for _, n := range []string{c.TvgName, c.Name, c.ProviderName} {
 			k := normalizeGuideName(n)
 			if k == "" || seen[k] {
 				continue
@@ -1054,11 +1035,11 @@ func (s *Service) MatchGuides(ctx context.Context, req GuideMatchRequest) (Guide
 }
 
 // channelGuideNames lists the normalized labels a playlist channel can match,
-// provider tvg-name first, then its display name.
+// provider tvg-name first, then its display name and the one the owner replaced.
 func channelGuideNames(c Channel) []string {
 	out := make([]string, 0, 2)
 	seen := map[string]bool{}
-	for _, n := range []string{c.TvgName, c.Name} {
+	for _, n := range []string{c.TvgName, c.Name, c.ProviderName} {
 		k := normalizeGuideName(n)
 		if k == "" || seen[k] {
 			continue
@@ -1247,6 +1228,46 @@ func (s *Service) planRefresh(ctx context.Context, srcs []Source) error {
 	return s.planRefreshWith(ctx, srcs, nil)
 }
 
+const (
+	// While an update copies the guide into its new form, the copy and a refresh
+	// take SQLite's one writer from each other: a large guide was copied nine times
+	// as fast alone, and the refresh beside it ran out of time. So a refresh that is
+	// due waits, and looks again after guideCopyRetry. For guideCopyFirst after a
+	// start it does so while most channels have guideCopyLeast of guide left, which
+	// is enough for the copy, and after that while they have guideCopyLeft, for
+	// guideCopyWait at most: a copy can also stand, for want of room on the disk. A
+	// source of a guide alone that no channel uses waits as long: nobody sees that
+	// one run out. A list of channels whose guide comes from elsewhere doesn't
+	// wait, because its addresses age, and neither does a source that is read only
+	// while somebody uses it.
+	guideCopyFirst = 30 * time.Minute
+	// On a hard disk the copy takes longer, and beside a refresh it hardly gets on
+	// while both keep everybody else from writing. So it goes first for up to
+	// guideCopyLong as long as it moves, that is unless it stood for guideCopyStands.
+	guideCopyLong   = 3 * time.Hour
+	guideCopyStands = 10 * time.Minute
+	guideCopyLeast  = 2 * time.Hour
+	guideCopyLeft   = 24 * time.Hour
+	guideCopyRetry  = 5 * time.Minute
+	guideCopyWait   = 24 * time.Hour
+)
+
+// guideCopyMoves reports that the copy of the guide into its new form got on within
+// the last guideCopyStands. It looks how far the copy is each time it is asked.
+func (s *Service) guideCopyMoves(ctx context.Context) bool {
+	var cursor string
+	if err := s.o.DB.QueryRowContext(ctx, `SELECT cursor FROM schema_migration_progress WHERE component=? AND version=?`, airingsComponent, airingsCopied).Scan(&cursor); err != nil {
+		return false // done, not begun, or not to be read
+	}
+	s.guideCopyMu.Lock()
+	defer s.guideCopyMu.Unlock()
+	now := s.o.Now()
+	if cursor != s.guideCopyAt || s.guideCopyMoved.IsZero() {
+		s.guideCopyAt, s.guideCopyMoved = cursor, now
+	}
+	return now.Sub(s.guideCopyMoved) < guideCopyStands
+}
+
 // refreshGuideKeys is the guide channels enabled IPTV channels follow
 // (guideSource, GuideID). The refresh planner reads just these columns: it
 // never decodes the lineup, nor fills the decoded lineup requests share, so a
@@ -1290,9 +1311,13 @@ func (s *Service) lastProgrammeEnds(ctx context.Context, keys map[guideKey]bool)
 	if store.DialectOf(s.o.DB) == store.Postgres {
 		set = `SELECT value->>0 AS source, value->>1 AS guide FROM json_array_elements(CAST(? AS json))`
 	}
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT k.source, k.guide,
-		(SELECT MAX(p.end_ms) FROM livetv_programmes p WHERE p.source_id=`+guideStorageFor("k.source")+` AND p.channel_id=k.guide)
-		FROM (`+set+`) k`, string(arg))
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT c.source, c.guide,
+		`+form.lastEnd("c.source", "c.guide")+`
+		FROM (`+set+`) c`, string(arg))
 	if err != nil {
 		return nil, err
 	}
@@ -1311,6 +1336,29 @@ func (s *Service) lastProgrammeEnds(ctx context.Context, keys map[guideKey]bool)
 	return ends, rows.Err()
 }
 
+// storedWholeGuides are the guide channels whose whole guide is stored, or nil
+// while that is not known.
+func (s *Service) storedWholeGuides(ctx context.Context, used map[guideKey]bool) (map[guideKey]bool, error) {
+	form, err := s.guideForm(ctx)
+	if err != nil || !form.lean || len(used) == 0 {
+		return nil, err
+	}
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id,guide_id FROM livetv_airing_channels WHERE whole<>0`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	whole := map[guideKey]bool{}
+	for rows.Next() {
+		var k guideKey
+		if err := rows.Scan(&k.source, &k.guide); err != nil {
+			return nil, err
+		}
+		whole[k] = true
+	}
+	return whole, rows.Err()
+}
+
 func (s *Service) planRefreshWith(ctx context.Context, srcs []Source, progEnds map[guideKey]int64) error {
 	if err := s.overlayRefreshStamps(ctx, srcs); err != nil {
 		return err
@@ -1325,11 +1373,28 @@ func (s *Service) planRefreshWith(ctx context.Context, srcs []Source, progEnds m
 	}
 	horizons := map[string]int64{}
 	covered := map[guideKey]bool{}
+	lasts := map[string]int{} // channels with enough of their guide left, less those without
+	followed := map[string]bool{}
+	for k := range used {
+		followed[k.source] = true
+	}
+	enough := guideCopyLeft
+	if since := s.o.Now().Sub(s.began); since < guideCopyFirst {
+		s.guideCopyMoves(ctx)
+		enough = guideCopyLeast
+	} else if since < guideCopyLong && s.guideCopyMoves(ctx) {
+		enough = guideCopyLeast
+	}
 	if len(used) > 0 {
 		nowMS := s.o.Now().UnixMilli()
 		recordEnd := func(k guideKey, end int64) {
 			if end > nowMS {
 				covered[k] = true
+			}
+			if used[k] && end > nowMS+enough.Milliseconds() {
+				lasts[k.source]++
+			} else if used[k] {
+				lasts[k.source]--
 			}
 			at, ok := updated[k.source]
 			if !ok || !used[k] || end <= at {
@@ -1341,19 +1406,32 @@ func (s *Service) planRefreshWith(ctx context.Context, srcs []Source, progEnds m
 		}
 		if progEnds != nil {
 			for k, end := range progEnds {
-				recordEnd(k, end)
+				if end > 0 {
+					recordEnd(k, end)
+				}
 			}
 		} else {
-			ends, err := s.lastProgrammeEnds(ctx, used)
+			ends, err := s.readGuideEnds(ctx, used)
 			if err != nil {
 				return err
 			}
 			for k, end := range ends {
-				recordEnd(k, end)
+				if end > 0 {
+					recordEnd(k, end)
+				}
 			}
 		}
 	}
+	whole, err := s.storedWholeGuides(ctx, used)
+	if err != nil {
+		return err
+	}
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return err
+	}
 	now := s.o.Now()
+	copying := !form.lean && store.DialectOf(s.o.DB) == store.SQLite && now.Before(s.began.Add(guideCopyWait))
 	for i := range srcs {
 		srcs[i].NextRefresh = nil
 		if od := s.onDemandInterval(srcs[i]); od > 0 {
@@ -1368,9 +1446,12 @@ func (s *Service) planRefreshWith(ctx context.Context, srcs []Source, progEnds m
 			horizon = msTime(h)
 		}
 		if next, ok := nextRefresh(srcs[i], horizon); ok {
-			if s.sourceGuideFeatures(srcs[i]).Remote && (srcs[i].LastErrorAt == nil || !srcs[i].LastErrorAt.After(srcs[i].UpdatedAt)) {
+			if srcs[i].LastErrorAt == nil || !srcs[i].LastErrorAt.After(srcs[i].UpdatedAt) {
+				remote := s.sourceGuideFeatures(srcs[i]).Remote
 				for key := range used {
-					if key.source == srcs[i].ID && !covered[key] {
+					// A channel that was switched on or mapped since the last
+					// refresh has an excerpt of its guide at most.
+					if key.source == srcs[i].ID && (remote && !covered[key] || whole != nil && !whole[key]) {
 						if earlier := srcs[i].UpdatedAt.Add(minRefreshInterval); earlier.Before(next) {
 							next = earlier
 						}
@@ -1378,8 +1459,9 @@ func (s *Service) planRefreshWith(ctx context.Context, srcs []Source, progEnds m
 					}
 				}
 			}
-			if until, waits := s.guideWaits.Load(srcs[i].ID); waits && next.Before(until.(time.Time)) {
-				next = until.(time.Time) // old guides are still being removed
+			waits := lasts[srcs[i].ID] > 0 || !followed[srcs[i].ID] && !srcs[i].UpdatedAt.IsZero() && (guideOnlyKind{}).Matches(srcs[i])
+			if later := now.Add(guideCopyRetry); copying && waits && next.Before(later) {
+				next = later
 			}
 			srcs[i].NextRefresh = &next
 		}
@@ -1429,7 +1511,7 @@ func (s *Service) refreshSource(ctx context.Context, id, reason string) (Source,
 		if reason == "activity" {
 			due = s.activityRefreshDue(src, s.o.Now())
 		}
-		if !due || s.waitForGuideCleanup(ctx, id) {
+		if !due {
 			return src, nil
 		}
 	}
@@ -1621,6 +1703,9 @@ func (s *Service) refreshLoop() {
 		ticker := s.newTicker(time.Minute)
 		defer ticker.Stop()
 		reclaim = ticker.C
+	}
+	if err := s.signalUnfinishedGuides(s.serviceContext()); err != nil && s.serviceContext().Err() == nil {
+		s.logger().Warn("Could not refresh the Live TV guide after an interrupted import", "error", err)
 	}
 	for {
 		wait, armed := s.nextSourceRefreshWait(s.serviceContext())

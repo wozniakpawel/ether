@@ -42,7 +42,6 @@ type compactStatus struct {
 }
 
 var errCompactPlaying = errors.New("stop playback first: compacting pauses database writes while it runs")
-var errCompactionDeferred = errors.New("automatic database compaction deferred until the next maintenance window")
 
 func (a *App) compactionStatus(ctx context.Context) (any, error) {
 	if a.db == nil {
@@ -101,6 +100,7 @@ func (a *App) startCompaction(ctx context.Context) (any, error) {
 			res.Error = err.Error()
 			a.log.Warn("database compaction failed", "err", err)
 		} else {
+			a.noteShrinkAttempt(nil, res.Finished)
 			a.finishLegacyUpgradeSpace(ctx)
 			a.log.Info("database compacted", "took", time.Since(c.started).Round(time.Second), "before", st.DatabaseBytes, "after", after.DatabaseBytes)
 		}
@@ -122,21 +122,19 @@ func (a *App) startCompaction(ctx context.Context) (any, error) {
 // substantial free pages (for example after the 0.3.6 tier migration or 0.3.7
 // hidden-table cleanup). Once converted, CompactPlan.Incremental is true and
 // daily ReleaseFreePages reclaims space in short steps without full VACUUM.
-func (a *App) maybeAutoCompact(ctx context.Context) bool {
+func (a *App) maybeAutoCompact(ctx context.Context) {
 	if a.db == nil || store.DialectOf(a.db) != store.SQLite {
-		return false
+		return
 	}
 	if a.playback != nil && len(a.playback.Sessions()) > 0 {
-		return false
+		return
 	}
 	plan, err := store.PlanCompact(ctx, a.db)
 	if err != nil || plan.Incremental {
-		return false
+		return
 	}
-	worthIt := plan.ReclaimableBytes >= autoCompactMinBytes ||
-		(plan.ReclaimableBytes >= autoCompactSmallMinBytes && plan.ReclaimableBytes*autoCompactSmallMinDenom >= plan.DatabaseBytes)
-	if !worthIt {
-		return false
+	if !worthShrinking(plan) {
+		return
 	}
 	if !plan.Ready {
 		if a.log != nil {
@@ -145,13 +143,13 @@ func (a *App) maybeAutoCompact(ctx context.Context) bool {
 				"need_bytes", plan.NeedBytes, "free_bytes", plan.DiskFreeBytes,
 				"temp_need_bytes", plan.TempNeedBytes, "temp_free_bytes", plan.TempFreeBytes)
 		}
-		return false
+		return
 	}
 	c := &a.compaction
 	c.mu.Lock()
 	if c.running {
 		c.mu.Unlock()
-		return false
+		return
 	}
 	c.running, c.started = true, time.Now()
 	started := c.started
@@ -159,11 +157,12 @@ func (a *App) maybeAutoCompact(ctx context.Context) bool {
 
 	res := &compactResult{BeforeBytes: plan.DatabaseBytes}
 	after, err := store.CompactWhenIdle(ctx, a.db)
+	a.noteShrinkAttempt(err, time.Now())
 	if errors.Is(err, store.ErrCompactForeground) || ctx.Err() != nil {
 		c.mu.Lock()
 		c.running = false
 		c.mu.Unlock()
-		return true
+		return
 	}
 	res.Finished, res.TookSeconds, res.AfterBytes = time.Now(), time.Since(started).Seconds(), after.DatabaseBytes
 	if err != nil {
@@ -178,5 +177,4 @@ func (a *App) maybeAutoCompact(ctx context.Context) bool {
 	c.mu.Lock()
 	c.running, c.last = false, res
 	c.mu.Unlock()
-	return false
 }

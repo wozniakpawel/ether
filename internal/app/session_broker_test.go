@@ -90,6 +90,7 @@ func TestOwnerActivityHidesPreparedSources(t *testing.T) {
 	p := &activityPlayback{entries: map[string]*core.PlaySession{
 		"prepared": {ID: "prepared", PreparedOnly: true},
 		"playing":  {ID: "playing"},
+		"channel":  {ID: "channel", ClientID: core.ChannelInputClientID("airing", 1), Liveness: core.SessionLivenessPlaying},
 	}}
 	rows := (ownerPlayback{Playback: p, app: &App{}}).Sessions(context.Background())
 	if len(rows) != 1 || rows[0].ID != "playing" {

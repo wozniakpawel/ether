@@ -131,7 +131,7 @@ func (s *Service) logViewerLimit(ss *session, kbps int, step pictureStep) {
 
 // limitTo changes the viewer's limit where they are, if step is that picture. The
 // zero step applies it whatever the picture: with no other to move to, everyone on
-// it gets what this viewer allows.
+// it gets what this viewer allows, but no less than lastShareKbps before the others left.
 func (l *broadcastLease) limitTo(kbps int, step pictureStep) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -144,6 +144,15 @@ func (l *broadcastLease) limitTo(kbps int, step pictureStep) bool {
 	}
 	if step != (pictureStep{}) && (step.height != r.own.height || step.kbps != r.own.kbps) {
 		return false
+	}
+	delete(r.alone, l)
+	if r.viewers > 1 && kbps < lastShareKbps {
+		// Their choice must not spoil the picture of the others on it.
+		if r.alone == nil {
+			r.alone = map[*broadcastLease]int{}
+		}
+		r.alone[l] = kbps
+		kbps = lastShareKbps
 	}
 	l.startBefore = nextSegment(r)
 	b.unlimitLocked(r, l.limit)

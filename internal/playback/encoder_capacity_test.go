@@ -15,6 +15,11 @@ import (
 type copySelectionTranscoder struct {
 	realDecideTranscoder
 	occupiedVideoSlots int
+	toneMapsOnCard     bool
+}
+
+func (t copySelectionTranscoder) ToneMapsOnProcessor(core.MediaInfo, core.Decision) bool {
+	return !t.toneMapsOnCard
 }
 
 func (t copySelectionTranscoder) VideoEncoderBusy(string) bool { return t.occupiedVideoSlots >= 2 }
@@ -62,6 +67,8 @@ func TestAutoPlaybackPrefersVideoCopy(t *testing.T) {
 		disableRemux bool
 		actualHD     int
 		hdLanguage   string
+		hdr          bool // the 4K copy is, and the screen isn't
+		card         bool // the server's graphics card tone-maps
 		want         string
 	}{
 		{name: "free encoder keeps higher score", height: 1080, want: "UHD"},
@@ -70,6 +77,8 @@ func TestAutoPlaybackPrefersVideoCopy(t *testing.T) {
 		{name: "copy mode must be enabled", height: 1080, busy: 2, disableRemux: true, want: "UHD"},
 		{name: "probe must meet quality floor", height: 1080, busy: 2, actualHD: 480, want: "UHD"},
 		{name: "preferred English survives an untagged copy alternate", height: 1080, busy: 2, hdLanguage: "und", want: "UHD"},
+		{name: "4K HDR for the processor waits for a copy", height: 2160, hdr: true, want: "HD"},
+		{name: "4K HDR for a graphics card starts at once", height: 2160, hdr: true, card: true, want: "UHD"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -79,10 +88,12 @@ func TestAutoPlaybackPrefersVideoCopy(t *testing.T) {
 			if tc.actualHD > 0 {
 				hd.Height = tc.actualHD
 			}
+			uhd.HDR = tc.hdr
 			uhd.AudioLanguages, hd.AudioLanguages = []string{"en"}, []string{"en"}
 			var transcoder copySelectionTranscoder
 			h := newHarness(t, []*fakeRelease{uhd, hd}, []string{"UHD", "HD"}, func(h *harness, _ *Options) {
-				transcoder = copySelectionTranscoder{realDecideTranscoder{fakeTranscoder: h.tr}, tc.busy}
+				transcoder = copySelectionTranscoder{realDecideTranscoder: realDecideTranscoder{fakeTranscoder: h.tr}, occupiedVideoSlots: tc.busy}
+				transcoder.toneMapsOnCard = tc.card
 				h.testTranscode = transcoder
 				h.resolver.candidates[0].Score, h.resolver.candidates[1].Score = 100, 10
 				h.resolver.candidates[0].Info = core.ReleaseInfo{Height: 2160, VideoCodec: "hevc"}
@@ -99,7 +110,11 @@ func TestAutoPlaybackPrefersVideoCopy(t *testing.T) {
 				}
 			}
 			h.m.deps.Resolver = copySelectionResolver{h.resolver}
-			h.m.deps.FetchNZB = func(_ context.Context, rel core.Release) ([]byte, error) {
+			h.m.deps.FetchNZB = func(ctx context.Context, rel core.Release) ([]byte, error) {
+				// A copy that has not been opened yet needs its time.
+				if end, ok := ctx.Deadline(); tc.hdr && ok && time.Until(end) <= optionalVideoCopyBudget {
+					return nil, context.DeadlineExceeded
+				}
 				return fmt.Appendf(nil, "nzb-%s", rel.ID), nil
 			}
 			caps := core.ClientCaps{

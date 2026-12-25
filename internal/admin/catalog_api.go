@@ -728,7 +728,9 @@ type musicTrackDetail struct {
 }
 
 type titleDetail struct {
-	IMDBID string `json:"imdbId,omitempty"`
+	IMDBID  string `json:"imdbId,omitempty"`
+	TVDBID  int64  `json:"tvdbId,omitempty"`
+	ShowKey string `json:"showKey,omitempty"` // an episode's show
 	TitleCard
 	Cast       []personCard `json:"cast"`
 	Directors  []personCard `json:"directors"`
@@ -804,10 +806,13 @@ func (h *Handler) handleCatalogTitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	d := titleDetail{IMDBID: t.IDs.IMDB, TitleCard: h.cardFor(r, *t), Cast: people(t.Cast, 20), Directors: people(t.Directors, 5), Keywords: t.Keywords,
+	d := titleDetail{IMDBID: t.IDs.IMDB, TVDBID: t.IDs.TVDB, TitleCard: h.cardFor(r, *t), Cast: people(t.Cast, 20), Directors: people(t.Directors, 5), Keywords: t.Keywords,
 		Tagline: t.Tagline, Language: t.Language, Status: t.Status, Studios: t.Studios, Countries: t.Countries,
 		IsReleased: t.IsReleased(now), ReleaseDate: airDate(t.Released), HomeRelease: airDate(t.HomeReleased), LastAirDate: airDate(t.LastAirDate),
 		Seasons: t.ChildCount, Episodes: t.LeafCount}
+	if t.Type == core.TypeEpisode && !key.IsPluginKey() && t.ShowKey.Valid() {
+		d.ShowKey = t.ShowKey.String()
+	}
 	if key.IsPluginKey() {
 		episodeNumbering := t.HasEpisodeNumbering()
 		d.EpisodeNumbering = &episodeNumbering

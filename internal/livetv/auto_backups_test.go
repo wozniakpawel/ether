@@ -618,7 +618,7 @@ func TestAutoBackupsRequestPathCostDoesNotScaleWithChannelCount(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, st := range statsList.Statements() {
-			if strings.Contains(st.SQL, "livetv_programmes") {
+			if strings.Contains(st.SQL, "livetv_airings") {
 				t.Fatalf("lineup request queried livetv_programmes: %s", st.SQL)
 			}
 		}
@@ -630,7 +630,7 @@ func TestAutoBackupsRequestPathCostDoesNotScaleWithChannelCount(t *testing.T) {
 		}
 		_ = s.orderedSourceCandidates(got)
 		for _, st := range statsGet.Statements() {
-			if strings.Contains(st.SQL, "livetv_programmes") {
+			if strings.Contains(st.SQL, "livetv_airings") {
 				t.Fatalf("channel lookup/candidate order queried livetv_programmes: %s", st.SQL)
 			}
 		}
@@ -643,7 +643,7 @@ func TestAutoBackupsRequestPathCostDoesNotScaleWithChannelCount(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, st := range statsSave.Statements() {
-			if strings.Contains(st.SQL, "livetv_programmes") {
+			if strings.Contains(st.SQL, "livetv_airings") {
 				t.Fatalf("SaveChannel queried livetv_programmes: %s", st.SQL)
 			}
 		}

@@ -143,13 +143,13 @@ func TestPostgresEmbyMovieLatestLiveLabels(t *testing.T) {
 	exec(`UPDATE collections_members SET shared=0 WHERE spec_id=71 AND key=?`, member)
 	check(userPath, 6)
 	exec(`DELETE FROM catalog_owner_tags WHERE tag='featured clips'`)
-	check(userPath, 0, unnamed, named)
-	check(userPath, 2, alternate, ownManual)
-	check(userPath, 4, inheritedMember)
+	check(userPath, 0, named, alternate)
+	check(userPath, 2, ownManual, inheritedMember)
+	check(userPath, 4)
 
 	// A live upgrade can still be building the optional index.
 	exec(`DROP INDEX catalog_titles_latest_movie_label`)
-	check(userPath, 0, unnamed, named)
+	check(userPath, 0, named, alternate)
 }
 
 func assertPostgresMovieLabelPlan(t *testing.T, db *sql.DB, stats *store.QueryStats, marker string, want int) {

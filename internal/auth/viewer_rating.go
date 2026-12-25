@@ -41,7 +41,7 @@ func (s *Service) setViewerMaxRating(ctx context.Context, id int64, rating strin
 	if n != 1 {
 		return core.ErrUnauthorized
 	}
-	s.gen.Add(1)
+	s.accessChanged()
 	if err = s.reload(ctx); err != nil {
 		return err
 	}

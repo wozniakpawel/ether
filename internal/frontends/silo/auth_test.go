@@ -199,7 +199,15 @@ func TestDevicePairing(t *testing.T) {
 			return "refresh", nil
 		},
 	}
-	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: testDeviceIdentity(ident, &frontend.Viewer{ID: 7, Username: "alice"}), ViewerPortalURL: func(context.Context, *http.Request) (string, error) { return "https://ether.example/ether/me", nil }})
+	devices, locked := testDeviceIdentity(ident, &frontend.Viewer{ID: 7, Username: "alice"}), false
+	answer := devices.resolveDevice
+	devices.resolveDevice = func(ctx context.Context, token string, d frontend.Device) (*frontend.Viewer, time.Time, error) {
+		if locked {
+			return nil, time.Time{}, frontend.ErrIdentityUnavailable
+		}
+		return answer(ctx, token, d)
+	}
+	inst, err := (Frontend{MachineID: "test"}).Mount(context.Background(), frontend.Host{Identity: devices, ViewerPortalURL: func(context.Context, *http.Request) (string, error) { return "https://ether.example/ether/me", nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +232,11 @@ func TestDevicePairing(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"pending"`) {
 		t.Fatalf("pending %d %s", w.Code, w.Body.String())
 	}
-	approved = true
+	approved, locked = true, true // the database can't say whose sign-in it is
+	if w = call("/api/v2/auth/device/poll", `{"device_code":"secret"}`); w.Code != 503 {
+		t.Fatalf("locked database %d %s", w.Code, w.Body.String())
+	}
+	locked = false
 	w = call("/api/v2/auth/device/poll", `{"device_code":"secret"}`)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"refresh_token":"refresh"`) {
 		t.Fatalf("approved %d %s", w.Code, w.Body.String())

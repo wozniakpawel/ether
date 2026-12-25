@@ -131,15 +131,31 @@ func (c *Catalog) hasExactStoredRoot(ctx context.Context, query searchQuery, typ
 	return exists, err
 }
 
+// storedSearchLibraryKeys returns those of keys whose titles the library holds.
 // This is bounded by the provider contributions. It avoids using the old
 // heap lexicon's membership when ranking a live reply after a restart.
+// A stored row alone does not put a title into the library: every title that a
+// search or a list showed once is stored too, outside the browsable catalogue.
+// It does when it is browsable, kept, or a member of a library of own files or
+// one that somebody put it into by hand.
 func (c *Catalog) storedSearchLibraryKeys(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
+	local, err := c.storedSearchKeys(ctx, keys, " AND ("+c.orPlaybackPin(ctx, "t", browsableTitlePredicate)+
+		" OR EXISTS (SELECT 1 FROM libraries_catalogue_members m WHERE m.key=t.key AND (m.source_id LIKE 'local:%' OR m.source_id LIKE 'manual:%')))")
+	if err != nil && ctx.Err() == nil {
+		// Without an answer the search keeps the order it would have had.
+		c.log.Warn("catalog: read which found titles the library holds", "err", err)
+		return c.storedSearchKeys(ctx, keys, "")
+	}
+	return local, err
+}
+
+func (c *Catalog) storedSearchKeys(ctx context.Context, keys []core.RatingKey, held string) (map[core.RatingKey]bool, error) {
 	where, args := c.keyMembership("t.key", false, keys)
 	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), "SELECT t.key FROM catalog_titles t WHERE "+where+
-		" AND t.adult=0 AND t.type IN ('movie','show') AND "+searchWithoutAlias("t.key"), args...)
+		" AND t.adult=0 AND t.type IN ('movie','show') AND "+searchWithoutAlias("t.key")+held, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -163,6 +163,25 @@ export function LanguageModelSettings({
               </SettingsRow>
             </>
           ) : null}
+          {provider || usingBuiltIn ? (
+            <MoreOptions
+              label={t("More options: {title}", { title: t("Language model") })}
+              hasError={Boolean(errors["llm.answerTokens"])}
+            >
+              <SchemaField
+                def={{
+                  key: "answerTokens",
+                  label: t("Token limit per answer"),
+                  kind: "number",
+                  emptyLabel: t("No limit"),
+                }}
+                value={value.answerTokens}
+                path="llm.answerTokens"
+                error={errors["llm.answerTokens"]}
+                onChange={(n) => set({ answerTokens: Number(n) })}
+              />
+            </MoreOptions>
+          ) : null}
         </SettingsSection>
       </div>
       <div id="speech-to-text">

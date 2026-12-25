@@ -47,7 +47,21 @@ func (s *Service) AppAvailabilityMany(ctx context.Context, viewers []*core.User)
 	}
 	inputs, err := s.appAvailabilityInputs(ctx)
 	cache := &s.appAvailability
+	app := core.LiveApp(ctx)
 	for page := range slices.Chunk(viewers, availabilityViewerBatch) {
+		var fresh []int64
+		cache.mu.Lock()
+		for _, viewer := range page {
+			if viewer != nil && cache.entries[availabilityAudience(ctx, viewer)] == nil {
+				fresh = append(fresh, viewer.ID)
+			}
+		}
+		cache.mu.Unlock()
+		var last map[int64]*liveOffer
+		if err == nil && inputs.available {
+			// Without the saved answers the viewers get those without a memory.
+			last, _ = s.loadOffers(ctx, app, fresh)
+		}
 		cache.mu.Lock()
 		var work []appAvailabilityWork
 		for _, viewer := range page {
@@ -58,7 +72,7 @@ func (s *Service) AppAvailabilityMany(ctx context.Context, viewers []*core.User)
 				visible[viewer.ID] = inputs.available
 				continue
 			}
-			value, _, _ := s.readAppAvailabilityLocked(viewer, availabilityAudience(ctx, viewer), inputs.revision, func(check appAvailabilityWork) {
+			value, _, _ := s.readAppAvailabilityLocked(viewer, availabilityAudience(ctx, viewer), inputs.revision, last[viewer.ID], func(check appAvailabilityWork) {
 				work = append(work, check)
 			})
 			visible[viewer.ID] = value.visible
@@ -175,11 +189,11 @@ func (b *appAvailabilityBatch) loadGuide(ctx context.Context, s *Service) {
 			// Later checks must read afresh if a slot starts or finishes
 			// while this page is being checked.
 			var current, next Programme
-			if row.current != nil && json.Unmarshal(row.current, &current) == nil {
+			if row.current != nil && decodeAiring(row.current, &current) == nil {
 				b.stopAt(current.Start)
 				b.stopAt(current.End)
 			}
-			if row.next != nil && json.Unmarshal(row.next, &next) == nil {
+			if row.next != nil && decodeAiring(row.next, &next) == nil {
 				b.stopAt(next.Start)
 			}
 		}

@@ -36,7 +36,7 @@ func (s *Service) DescribeCollectionForMedia(ctx context.Context, query, mediaTy
 	case collections.MediaMovie, collections.MediaShow, collections.MediaMixed:
 		ctx = collections.WithDescribeScope(ctx, mediaType, nil)
 	}
-	ctx, cancel := context.WithTimeout(ctx, s.timeout)
+	ctx, cancel := context.WithTimeout(ctx, unattendedTurnLimit)
 	defer cancel()
 	p := tools.Principal{IsOwner: true, Surface: "console"}
 	catalogue := tools.NewCatalogue()
@@ -53,7 +53,7 @@ func (s *Service) DescribeCollectionForMedia(ctx context.Context, query, mediaTy
 	// Share the configured model, prompts, token budget and actual tools. Cap
 	// this headless turn at four model steps, keeping its last successful draft.
 	runner := New(Options{Model: s.model, Catalogue: catalogue, Store: s.store, Logger: s.log,
-		MaxSteps: min(s.maxSteps, 4), TurnTimeout: s.timeout, TokenBudget: s.budget})
+		MaxSteps: 4, TokenBudget: s.budget})
 	runner.headlessDescribe = true
 	thread, err := s.store.CreateThread(ctx, threadTitle(query))
 	if err != nil {

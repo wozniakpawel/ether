@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/store"
 	"golang.org/x/image/font/opentype"
 	"image"
@@ -261,7 +262,7 @@ func (s *Service) extractAssetAudio(ctx context.Context, input, format string) (
 		args = append(args, "-format_whitelist", "matroska,webm,mov,avi,mpegts,asf,mpeg,mpegvideo,ogg,flv,mp3")
 	}
 	args = append(args, "-i", input, "-map", "0:a:0", "-vn", "-t", "31", "-ac", "2", "-ar", "48000", "-c:a", "aac", "-b:a", "192k", "-threads", "1", out)
-	if err := exec.CommandContext(ctx, ffmpeg, args...).Run(); err != nil {
+	if err := encguard.Guard(exec.CommandContext(ctx, ffmpeg, args...)).Run(); err != nil {
 		return nil, assetProblem{copy: soundUnavailable}
 	}
 	return os.ReadFile(out)

@@ -94,19 +94,35 @@ func (c *Client) reserveDBBudget(ctx context.Context, ep quotaEndpoint, day, kin
 		settle := func(parent context.Context, timeout time.Duration) (bool, error) {
 			wctx, cancel := context.WithTimeout(parent, timeout)
 			defer cancel()
-			return c.settleBudgetLease(wctx, lease, ep.id, day, kind, feed, sent)
+			billed, err := c.settleBudgetLease(wctx, lease, ep.id, day, kind, feed, sent)
+			return billed, withDeadline(wctx, err)
 		}
-		if !c.playbackAccounting(ctx) || store.DialectOf(c.db) != store.SQLite {
+		// A viewer waiting for this answer does not wait for its accounting:
+		// the reservation already counts against the budget.
+		if !c.playbackAccounting(ctx) {
 			return settle(context.WithoutCancel(ctx), 2*time.Second)
 		}
 		// Use a fresh context. The immediate admission policy must not be
 		// inherited by the background settlement retry.
-		billed, err := settle(context.Background(), 250*time.Millisecond)
+		parent := context.Background()
+		if store.DialectOf(c.db) != store.SQLite {
+			parent = context.WithoutCancel(ctx) // no such policy; keep the request's query accounting
+		}
+		billed, err := settle(parent, 250*time.Millisecond)
 		if store.IsWriteContention(err) {
 			c.queueUsageJob(func(ctx context.Context) error { _, err := settle(ctx, 2*time.Second); return err })
 		}
 		return billed, err
 	}, nil
+}
+
+// withDeadline names an ended deadline as the cause of err. Between the last
+// statement and the commit database/sql reports only sql.ErrTxDone for it.
+func withDeadline(ctx context.Context, err error) error {
+	if err == nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return err
+	}
+	return errors.Join(err, context.DeadlineExceeded)
 }
 
 func (c *Client) settleBudgetLease(ctx context.Context, lease, id, day, kind string, feed, sent bool) (bool, error) {

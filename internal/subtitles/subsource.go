@@ -328,7 +328,7 @@ func (s *Service) subsourceDo(ctx context.Context, mk func() (*http.Request, err
 		if now.Before(blockedUntil) {
 			wait := blockedUntil.Sub(now)
 			if attempt > 0 || automaticBudget(ctx) != nil || wait > s.maxWait {
-				return nil, fmt.Errorf("subsource: rate limited (HTTP 429)")
+				return nil, &refusedError{err: fmt.Errorf("subsource: rate limited (HTTP 429)"), until: blockedUntil, unasked: attempt == 0}
 			}
 			t := time.NewTimer(wait)
 			select {
@@ -374,7 +374,7 @@ func (s *Service) subsourceDo(ctx context.Context, mk func() (*http.Request, err
 					return nil, ctx.Err()
 				}
 			}
-			return nil, fmt.Errorf("subsource: rate limited (HTTP 429)")
+			return nil, &refusedError{err: fmt.Errorf("subsource: rate limited (HTTP 429)"), until: resetAt}
 		}
 
 		// Proactively honour X-RateLimit-Remaining: 0 for subsequent calls.
@@ -986,7 +986,7 @@ func (s *Service) downloadSubSource(ctx context.Context, c Candidate) ([]byte, e
 	}
 	defer resp.Body.Close()
 	if err := checkSubSourceStatus(resp.StatusCode, "download"); err != nil {
-		return nil, err
+		return nil, refusedResponse(err, resp, s.now())
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSubtitleBytes+1))
 	if err != nil {

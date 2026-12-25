@@ -257,7 +257,11 @@ func (c *Catalog) foldLibraryTallies(ctx context.Context) (int64, error) {
 				break
 			}
 			limit := tallyWriteRows
-			n, err := c.foldTallyChunk(ctx, tally, limit)
+			var n int64
+			err = store.GiveWayToSaves(ctx, c.db, func(ctx context.Context) (err error) {
+				n, err = c.foldTallyChunk(ctx, tally, limit)
+				return err
+			})
 			if err != nil {
 				return moved, err
 			}

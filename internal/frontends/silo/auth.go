@@ -60,6 +60,9 @@ func (i *instance) resolveDevice(ctx context.Context, token string, d frontend.D
 		return nil, 0, errors.New("device authentication unavailable")
 	}
 	v, expiry, err := identity.ResolveDevice(ctx, token, d)
+	if errors.Is(err, frontend.ErrIdentityUnavailable) {
+		return nil, 0, err
+	}
 	seconds := i.grantSeconds(expiry)
 	if err != nil || v == nil || seconds <= 0 || i.viewerWireID(ctx, v.ID) == "" {
 		return nil, 0, errors.New("invalid device grant")
@@ -148,6 +151,10 @@ func (i *instance) login(w http.ResponseWriter, r *http.Request) {
 	v, ttl, err := i.resolveDevice(r.Context(), token, device(r))
 	if err != nil || v == nil {
 		_ = i.host.Identity.Revoke(r.Context(), token)
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			http.Error(w, "Unavailable", 503)
+			return
+		}
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
@@ -303,6 +310,10 @@ func (i *instance) devicePoll(w http.ResponseWriter, r *http.Request) {
 	v, ttl, err := i.resolveDevice(ctx, access, details.Device)
 	if err != nil || v == nil {
 		_ = i.host.Identity.Revoke(ctx, access)
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			http.Error(w, "Unavailable", 503)
+			return
+		}
 		http.Error(w, "Unauthorized", 401)
 		return
 	}

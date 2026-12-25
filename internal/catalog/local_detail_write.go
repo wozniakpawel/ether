@@ -21,6 +21,11 @@ import (
 // episode chunks and publishes detail=1 with the final chunk.
 func (c *Catalog) writeLocalPage(ctx context.Context, items []upsertItem, warmSnapshots bool) error {
 	writeChunk := func(chunk []upsertItem) error {
+		leave, err := c.enterShowTurn(ctx, chunk)
+		if err != nil {
+			return err
+		}
+		defer leave()
 		var aliasLocks sourceAliasLocks
 		return c.retryCatalogWrite(ctx, func(ctx context.Context) error {
 			return c.tryWriteLocalPage(ctx, chunk, warmSnapshots, &aliasLocks)

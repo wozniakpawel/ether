@@ -19,6 +19,13 @@ type Guide interface {
 	DVRGuide(ctx context.Context, userID int64, from, until time.Time) ([]Programme, error)
 }
 
+// MovedGuide is a Guide whose programmes can move further than DriftWindow. It
+// tells what ID a programme has now.
+type MovedGuide interface {
+	PlanMoves(channelID string) bool
+	MovedProgrammeID(id string) string
+}
+
 // Planner expands every user's rules into jobs. The Live TV service runs it
 // after a guide refresh, after a rule changes and on a timer.
 type Planner struct {
@@ -31,6 +38,9 @@ type Planner struct {
 // lookback keeps recent jobs in an expansion so an episode just recorded,
 // failed or skipped is not scheduled again at a nearby airing.
 const lookback = 48 * time.Hour
+
+// returning is how long a one-off waits for a programme that left the guide.
+const returning = 30 * 24 * time.Hour
 
 // Run expands all rules. A user whose guide cannot be read is left as it
 // is; the error is returned after the other users are planned.
@@ -95,7 +105,7 @@ func (p *Planner) RunViewer(ctx context.Context, userID int64) error {
 
 func (p *Planner) runUser(ctx context.Context, now time.Time, userID int64, rules []Rule) (Plan, error) {
 	from, until := now.Add(-12*time.Hour), now.Add(Horizon)
-	query := JobQuery{UserID: userID, From: now.Add(-lookback), Until: until}
+	query := JobQuery{UserID: userID, From: now.Add(-lookback), Until: until, Returning: now.Add(-returning)}
 	for attempt := 0; attempt < 2; attempt++ {
 		var guide []Programme
 		var ids []string
@@ -151,6 +161,9 @@ func (p *Planner) reconcile(ctx context.Context, now time.Time, query JobQuery, 
 	if err != nil {
 		return Plan{}, err
 	}
+	if jobs, err = withoutSuperseded(ctx, tx, jobs, now); err != nil {
+		return Plan{}, err
+	}
 	leased, statuses, err := s.lockPlanJobs(ctx, tx, jobs)
 	if err != nil {
 		return Plan{}, err
@@ -165,6 +178,7 @@ func (p *Planner) reconcile(ctx context.Context, now time.Time, query JobQuery, 
 	recorded := make(map[string]bool)
 	var findRecording func(string) (bool, error)
 	var lookupErr error
+	moves, _ := p.Guide.(MovedGuide)
 	plan := expand(now, p.Location, rules, guide, jobs, leased, func(key string) bool {
 		if found, checked := recorded[key]; checked {
 			return found
@@ -182,7 +196,7 @@ func (p *Planner) reconcile(ctx context.Context, now time.Time, query JobQuery, 
 		lookupErr = err
 		recorded[key] = found
 		return found
-	})
+	}, moves)
 	if lookupErr != nil {
 		return Plan{}, lookupErr
 	}
@@ -217,6 +231,24 @@ func (p *Planner) reconcile(ctx context.Context, now time.Time, query JobQuery, 
 	return plan, nil
 }
 
+// withoutSuperseded drops the one-offs that wait for their programme to return when
+// the viewer has asked for the same one since, whatever became of that.
+func withoutSuperseded(ctx context.Context, tx *sql.Tx, jobs []Job, now time.Time) ([]Job, error) {
+	at := slices.IndexFunc(jobs, returns)
+	if at < 0 {
+		return jobs, nil
+	}
+	since, err := queryJobs(ctx, tx, JobQuery{UserID: jobs[at].UserID, From: now.Add(-returning)})
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(jobs, func(j Job) bool {
+		return returns(j) && slices.ContainsFunc(since, func(later Job) bool {
+			return later.ID != j.ID && later.Created.After(j.Created) && sameContent(later.Programme, j)
+		})
+	}), nil
+}
+
 // The recorder and manual job edits also take the job lease lock. Re-read
 // each editable job after acquiring it in case capture or cancellation won.
 func (s *Store) lockPlanJobs(ctx context.Context, tx *sql.Tx, jobs []Job) (map[string]bool, map[string]JobStatus, error) {
@@ -224,7 +256,7 @@ func (s *Store) lockPlanJobs(ctx context.Context, tx *sql.Tx, jobs []Job) (map[s
 	statuses := make(map[string]JobStatus)
 	order := make([]int, 0, len(jobs))
 	for i, j := range jobs {
-		if j.Status.Pending() || revivable(j) || j.Status == JobRecording {
+		if j.Status.Pending() || revivable(j) || goesAlong(j) || j.Status == JobRecording {
 			order = append(order, i)
 		}
 	}
@@ -267,7 +299,8 @@ func sameScheduleRevision(a, b Job) bool {
 }
 
 func (s *Store) pendingOneOffUsers(ctx context.Context, now time.Time) ([]int64, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT user_id FROM livetv_dvr_jobs WHERE rule_id='' AND status IN (?,?) AND end_ms>?`, string(JobScheduled), string(JobConflict), now.UnixMilli())
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT user_id FROM livetv_dvr_jobs WHERE rule_id='' AND (status IN (?,?) AND end_ms>? OR status=? AND end_ms>?)`,
+		string(JobScheduled), string(JobConflict), now.UnixMilli(), string(JobSkipped), now.Add(-returning).UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -297,7 +330,7 @@ func planChannels(rules []Rule, jobs []Job) []string {
 		channels[rule.ChannelID] = true
 	}
 	for _, job := range jobs {
-		if job.RuleID == "" && job.Status.Pending() {
+		if job.RuleID == "" && (job.Status.Pending() || returns(job)) {
 			channels[job.Programme.ChannelID] = true
 		}
 	}

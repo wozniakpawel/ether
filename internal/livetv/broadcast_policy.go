@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"reflect"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/transcode"
@@ -52,9 +53,10 @@ func (s *Service) broadcastPolicyContext(ctx context.Context, ss *session, u *co
 	return s.readBroadcastPolicy(ctx, ss, u, false)
 }
 
-// A tune can arrive after a lineup edit commits but before the guide worker
-// publishes the new lineup. Read the one channel with its policy in the same
-// database snapshot so a tune neither fails on that gap nor uses stale rules.
+// A tune, or the next segment of a viewer, can arrive after a lineup edit commits
+// but before anything has read the new lineup. Read the one channel with its
+// policy in the same database snapshot so neither fails on that gap nor uses
+// stale rules.
 func (s *Service) readBroadcastPolicy(ctx context.Context, ss *session, u *core.User, opening bool) (context.Context, error) {
 	if cached, ok := ctx.Value(broadcastPolicyContextKey{}).(broadcastPolicyRequest); ok && cached.session == ss {
 		return ctx, nil
@@ -92,10 +94,21 @@ func (s *Service) readBroadcastPolicy(ctx context.Context, ss *session, u *core.
 	s.virtualGuide.mu.RLock()
 	revision := s.virtualGuide.revision
 	s.virtualGuide.mu.RUnlock()
+	var genres Policy
+	s.loadViewerGenres(u, &genres)
+	stale := func(cache broadcastViewerPolicy) bool {
+		return cache.decisions == nil || !slices.Equal(cache.policy.blockedGenres, genres.blockedGenres) || cache.epoch != epoch || cache.revision != revision || cache.raw != raw || !reflect.DeepEqual(cache.user, *u)
+	}
+	ss.mu.Lock()
+	missing := stale(ss.broadcastPolicy) && s.chanSnap.atGeneration(epoch) == nil
+	ss.mu.Unlock()
+	if missing && !opening {
+		return s.readBroadcastPolicy(ctx, ss, u, true)
+	}
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	cache := ss.broadcastPolicy
-	if cache.decisions == nil || cache.epoch != epoch || cache.revision != revision || cache.raw != raw || !reflect.DeepEqual(cache.user, *u) {
+	if stale(cache) {
 		var c Channel
 		s.chanSnap.mu.Lock()
 		current := s.chanSnap.generation == epoch
@@ -107,7 +120,7 @@ func (s *Service) readBroadcastPolicy(ctx context.Context, ss *session, u *core.
 		if !current {
 			s.wakeVirtualGuide()
 			if !opening {
-				return ctx, core.ErrNotAvailable
+				return ctx, core.ErrNotAvailable // changed again just now
 			}
 			if len(rawChannel) == 0 {
 				return ctx, core.ErrNotFound
@@ -124,6 +137,7 @@ func (s *Service) readBroadcastPolicy(ctx context.Context, ss *session, u *core.
 			return ctx, err
 		}
 		pol.indexChannels()
+		pol.blockedGenres = genres.blockedGenres
 		cache = broadcastViewerPolicy{epoch: epoch, revision: revision, raw: raw, user: *u, channel: c, policy: pol, decisions: map[*broadcastPolicyTag]bool{}}
 	}
 	// An earlier lookup that finishes late can serve its own snapshot but

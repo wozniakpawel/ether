@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -128,6 +130,13 @@ type swapPlan struct {
 	Kept    []swapIndex `json:"kept,omitempty"`
 	Built   []swapIndex `json:"built"`
 	Dropped []string    `json:"dropped,omitempty"`
+	// Hold is how many nanoseconds per row an index build held the writer
+	// (writeGate.noteIndexHold) when the swap was begun for it. A process that
+	// finds the copy knows by it that the copy is worth finishing.
+	Hold float64 `json:"hold,omitempty"`
+	// Schema is the registered schema the swap was begun under
+	// (registeredSchema). Only a process with the same one goes on with it.
+	Schema string `json:"schema,omitempty"`
 }
 
 func (p swapPlan) withoutRowid() bool { return len(p.Keys) != 0 }
@@ -177,8 +186,16 @@ func (g *writeGate) swapTurn(ctx context.Context, db *sql.DB, table string, requ
 		g.noteSwapProgress()
 		if !g.mustSwap(table) {
 			// Another run began it. A copy is worth its time only for a table
-			// whose own builds hold the writer for too long, and none has here.
-			return false, w.abandon(ctx, db, "its indexes are built in place first")
+			// whose own builds hold the writer for too long. None has here, so
+			// what that run measured counts, by the rule of this release.
+			needed, err := g.resumesSwap(ctx, db, w)
+			if err != nil {
+				return false, err
+			}
+			if !needed {
+				return false, w.abandon(ctx, db, "its indexes are built in place first")
+			}
+			storeLog().Info("store: going on with the rebuild of a table that an earlier start began", "table", table)
 		}
 		return false, w.continueSwap(ctx, db)
 	}
@@ -206,7 +223,43 @@ func (g *writeGate) swapTurn(ctx context.Context, db *sql.DB, table string, requ
 		return false, err
 	}
 	g.noteSwapProgress()
-	return false, w.begin(ctx, db, creates, drops)
+	g.swaps.mu.Lock()
+	hold := g.swaps.holds[table]
+	g.swaps.mu.Unlock()
+	return false, w.begin(ctx, db, creates, drops, hold)
+}
+
+// registeredSchema names the migrations this program knows.
+func registeredSchema() string {
+	hash := sha256.New()
+	for _, m := range registered() {
+		fmt.Fprintf(hash, "%s %d\n", m.component, m.version)
+	}
+	return hex.EncodeToString(hash.Sum(nil))
+}
+
+// resumable reports whether an earlier start with the same schema measured that
+// the copy is needed.
+func (p *swapPlan) resumable() bool {
+	return p != nil && p.Hold > 0 && p.Schema == registeredSchema()
+}
+
+// resumesSwap reports whether a copy that an earlier start began is needed by the
+// rule of this release, and then takes over what that start measured.
+func (g *writeGate) resumesSwap(ctx context.Context, db *sql.DB, w tableSwap) (bool, error) {
+	plan, _, _, err := w.load(ctx, db)
+	if err != nil || !plan.resumable() {
+		return false, err
+	}
+	var rows int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+quoteIdent(w.table)).Scan(&rows); err != nil {
+		return false, err
+	}
+	if time.Duration(plan.Hold*float64(rows)) <= longestIndexHold {
+		return false, nil
+	}
+	g.noteIndexHold(w.table, rows, time.Duration(plan.Hold*float64(rows)))
+	return g.mustSwap(w.table), nil
 }
 
 type indexWantedKey struct{}
@@ -590,7 +643,7 @@ func swapRoom(ctx context.Context, q queryer, table string) (ok bool, need int64
 // creates[0] is the index the caller asked for; any other that the copy
 // cannot hold (a column a later migration adds, say) is left for a later
 // swap.
-func (w tableSwap) begin(ctx context.Context, db *sql.DB, creates []SQLiteIndex, drops []string) error {
+func (w tableSwap) begin(ctx context.Context, db *sql.DB, creates []SQLiteIndex, drops []string, hold float64) error {
 	_, err := runOnlineStep(ctx, db, func(ctx context.Context, tx *sql.Tx) (bool, error) {
 		// The index the swap is begun for may no longer be wanted
 		// (withIndexWanted): then nothing begins.
@@ -600,7 +653,7 @@ func (w tableSwap) begin(ctx context.Context, db *sql.DB, creates []SQLiteIndex,
 			}
 		}
 		conn := tx
-		var plan swapPlan
+		plan := swapPlan{Hold: hold, Schema: registeredSchema()}
 		if err := conn.QueryRowContext(ctx, `SELECT sql FROM main.sqlite_schema WHERE type='table' AND name=?`, w.table).Scan(&plan.Create); err != nil {
 			return false, err
 		}
@@ -916,6 +969,13 @@ func (w tableSwap) analyzeSwapTable(ctx context.Context, db *sql.DB) error {
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
+		}
+		if large && errors.Is(err, errNoScratchRoom) {
+			// With both tables stored the disk is as full as it gets, and the
+			// swap is what frees it. The indexes the table had keep their
+			// statistics (installSwapStats), and maintenance takes the others.
+			storeLog().Warn("store: swapping a table without new statistics", "table", w.table, "err", err)
+			return nil
 		}
 		// Preserve in-place analysis for small swaps if scratch analysis
 		// cannot complete. Large swaps keep their existing error handling.
@@ -1323,7 +1383,8 @@ func freeIndexNames(ctx context.Context, tx *sql.Tx, table string) error {
 
 // settleTableSwaps gives up every swap that a release before this one left,
 // whatever it had come to, before the first migration of this one: no migration
-// finds an index on a table that is going away. What is left of each is a
+// finds an index on a table that is going away. A copy this release began
+// before a restart is left for swapTurn to go on with. What is left of each is a
 // retired table, which online work drops (resumeSwaps).
 func settleTableSwaps(ctx context.Context, db *sql.DB) error {
 	tables, err := swapTables(ctx, db)
@@ -1337,6 +1398,12 @@ func settleTableSwaps(ctx context.Context, db *sql.DB) error {
 	defer tx.Rollback()
 	for _, table := range tables {
 		w := newTableSwap(table)
+		// No migration of this program is new to a copy it began itself.
+		if plan, _, _, err := w.load(ctx, tx); err != nil {
+			return err
+		} else if plan.resumable() {
+			continue
+		}
 		if err := w.dropCopy(ctx, tx, true); err != nil {
 			return fmt.Errorf("give up the rebuild of %s: %w", table, err)
 		}
@@ -1550,6 +1617,18 @@ type swapRegistry struct {
 	// holds is how many nanoseconds per row the last index build on each
 	// table held the writer (noteIndexHold).
 	holds map[string]float64
+	// indexStats are the statistics taken ahead for indexes still to be
+	// built, by name in lower case; nil for one that has to take its own.
+	indexStats map[string]*statRows
+	// kept is what of them is on disk; keptRead that it was looked for.
+	kept     keptIndexStats
+	keptRead bool
+	// putOff is when a build first waited for viewers (putOffForViewers), and
+	// putOffIndex and putOffSeen which one did last, and when.
+	putOff, putOffSeen time.Time
+	putOffIndex        string
+	// built are the indexes this process built one by one.
+	built map[string]bool
 	// progress is when a swap last took a turn.
 	progress time.Time
 }

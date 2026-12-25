@@ -366,7 +366,7 @@ func TestPinWorkerPersistsOnFollowerAndRetriesMissingItem(t *testing.T) {
 	awaitPin := func() {
 		t.Helper()
 		s.PinItemAsync(ref)
-		deadline := time.Now().Add(time.Second)
+		deadline := time.Now().Add(time.Minute)
 		for time.Now().Before(deadline) {
 			s.pinMu.Lock()
 			_, pending := s.pinPending[ref]

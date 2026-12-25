@@ -796,3 +796,88 @@ func TestBroadcastIdentityUsesLocalSchedule(t *testing.T) {
 		})
 	}
 }
+
+// Episodes that one poster uploads on one day are nearly alike in size. What Ether
+// has found out about one of them says nothing about the others, nor about another
+// film, and marks that an older version stored for all of them count for none.
+func TestBadUploadDoesNotShutOutItsNeighbours(t *testing.T) {
+	ctx, now := t.Context(), time.Date(2026, 11, 19, 15, 0, 0, 0, time.UTC)
+	post := func(id, name string) core.Release {
+		return core.Release{ID: id, GUID: id, Name: name, Info: releaseparse.Parse(name), Protocol: core.ProtocolUsenet,
+			Size: 2 << 30, Poster: "bot@usenet.example", UsenetDate: now.Add(-time.Hour)}
+	}
+	dead := post("dead", "Boundary.Bay.S01E01.1080p.WEB-DL.H264-GRP")
+	pack := post("pack", "Boundary.Bay.S01.1080p.WEB-DL.H264-GRP")
+	unnamed := post("unnamed", "Boundary.Bay.1080p.WEB-DL.H264-GRP")
+	same := post("same", "boundary bay S01E01 1080p WEB-DL h264-GRP-xpost") // the same upload, seen by another indexer
+	neighbours := []core.Release{
+		post("next", "Boundary.Bay.S01E02.1080p.WEB-DL.H264-GRP"),
+		post("special", "Boundary.Bay.S01E01E02.1080p.WEB-DL.H264-GRP"),
+		post("film", "The.Signal.1999.1080p.WEB-DL.H264-GRP"),
+		post("pack2", "Boundary.Bay.S02.1080p.WEB-DL.H264-GRP"),
+		post("unnamed2", "Boundary.Bay.1080p.WEB-DL.H264-GRP2"),
+	}
+	for _, tc := range []struct {
+		name string
+		bad  core.Release
+		old  bool // marked by an older version
+		same bool // the other indexer's copy is shut out as well
+	}{
+		{name: "episode", bad: dead, same: true},
+		{name: "season pack", bad: pack},
+		{name: "no episode in the name", bad: unnamed},
+		{name: "marked before the update", bad: dead, old: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := openResolverTestDB(t)
+			opts := Options{Now: func() time.Time { return now }}
+			s := New(nil, nil, db, testCfg(), opts)
+			if tc.old {
+				rough := tc.bad.PreFetchContentID()
+				for _, q := range []string{
+					`INSERT INTO resolver_content_links(release_id, content_id, prefetch_id, updated_at) VALUES (?, '', ?, ?)`,
+					`INSERT INTO resolver_bad(release_id, reason, content_id, created_at, updated_at) VALUES (?, 'missing', ?, 1, ?)`,
+				} {
+					if _, err := db.Exec(q, tc.bad.ID, rough, now.Unix()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, r := range neighbours { // each had such a link of its own
+					if _, err := db.Exec(`INSERT INTO resolver_content_links(release_id, content_id, prefetch_id, updated_at) VALUES (?, '', ?, ?)`, r.ID, rough, now.Unix()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if _, err := db.Exec(`INSERT INTO resolver_failed_grabs(content_id, reason, updated_at) VALUES (?, 'missing', ?)`, rough, now.Unix()); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				bad, keys := s.learnReleaseContent(ctx, 0, tc.bad, sampleNZBXML(tc.bad.Poster, tc.bad.UsenetDate.Unix(), "gone@usenet.example"))
+				s.recordFailedValidation(ctx, bad, validation{rel: bad, err: core.ErrArticleMissing, extraContentKeys: keys, healthChecked: true})
+				if err := s.MarkBad(ctx, bad.ID, "missing"); err != nil {
+					t.Fatal(err)
+				}
+				if err := s.flushBookkeeping(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_ = s.Close()
+			s = New(nil, nil, db, testCfg(), opts)
+			defer s.Close()
+			if !s.isBadRelease(tc.bad) {
+				t.Error("the dead copy itself is not marked")
+			}
+			if s.isBadRelease(same) != tc.same || s.recentlyFailedRelease(same) != tc.same {
+				t.Errorf("the same upload at another indexer: shut out %v, want %v", !tc.same, tc.same)
+			}
+			for _, r := range neighbours {
+				blocked, err := s.ReleaseBlocked(ctx, r.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if blocked || s.isBadRelease(r) || s.recentlyFailedRelease(r) || s.recentlyVerifiedKeys(ctx, s.allVerificationKeys(r)) {
+					t.Errorf("%s is shut out", r.Name)
+				}
+			}
+		})
+	}
+}

@@ -803,7 +803,10 @@ button.catalog-next:hover {
   padding: 11px 4px;
   text-align: left;
 }
-.catalog-episode-row:hover .catalog-episode-title {
+.catalog-episode-row[aria-current] {
+  background: var(--color-elevated);
+}
+.catalog-episode-row:is(:hover, [aria-current]) .catalog-episode-title {
   color: var(--color-primary);
 }
 .catalog-episode-num {
@@ -1698,7 +1701,7 @@ button.catalog-next:hover {
   overflow-y: auto;
 }
 
-.catalog-title-actions button {
+.catalog-title-actions :is(button, a) {
   height: auto;
   min-height: 1.75rem;
   padding-block: 0.375rem;
@@ -1706,12 +1709,12 @@ button.catalog-next:hover {
   text-align: start;
 }
 
-.catalog-title-actions button svg {
+.catalog-title-actions :is(button, a) svg {
   flex-shrink: 0;
 }
 
 @media (max-width: 47.99rem), (max-height: 32rem) {
-  .catalog-title-actions button {
+  .catalog-title-actions :is(button, a) {
     min-height: 2.5rem;
   }
 }

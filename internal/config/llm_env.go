@@ -20,6 +20,12 @@ const (
 	AIModelEnv      = "ETHER_AI_MODEL"
 )
 
+// AIAnswerTokensEnv sets and locks llm.answerTokens, whoever chose the model.
+const AIAnswerTokensEnv = "ETHER_AI_ANSWER_TOKENS"
+
+// MinAnswerTokens is the smallest limit an answer still fits in.
+const MinAnswerTokens = 256
+
 const maxEnvSecretFileBytes = 64 << 10
 
 // EnvAIDefaultSpec holds the default language-model settings from the process
@@ -138,6 +144,7 @@ func (l LLM) Effective() LLM {
 				BaseURL:       env.BaseURL,
 				APIKey:        env.APIKey,
 				Model:         env.Model,
+				AnswerTokens:  l.AnswerTokens,
 				BuiltIn:       true,
 				SpeechBaseURL: l.SpeechBaseURL,
 				SpeechAPIKey:  l.SpeechAPIKey,

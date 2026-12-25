@@ -864,8 +864,13 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 				s.queueOwnerLibraryOpen(ctx, v, lib)
 			}
 			pq := s.sanitizePluginLibraryQuery(ctx, lib, q)
-			if q.MediaBrowserTypes && (lib.Source == core.LibraryCollection || indexedStudioReleaseQuery(q)) {
+			if q.MediaBrowserTypes && (lib.Source == core.LibraryCollection || indexedStudioReleaseQuery(q) || titleFilterDropped(q.Filter, pq.Filter)) {
 				pq = s.rootPluginLibraryQuery(ctx, lib, q)
+			}
+			// Plugin titles keep no resume list of their own (see Resume) and
+			// carry no owner tags: nothing matches, not everything.
+			if strings.TrimSpace(q.Filter.Query) == "" && (q.Resumable || len(q.Filter.Tags)+len(q.Filter.TagNames) > 0) {
+				return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
 			}
 			// A studio or genre page asks every library for its facet. A
 			// plugin that cannot apply it answers empty, not its whole
@@ -5271,6 +5276,17 @@ func facetFilterDropped(asked, kept core.Filter) bool {
 		return true
 	}
 	return (asked.Studio != "" || len(asked.Studios) > 0) && kept.Studio == "" && len(kept.Studios) == 0
+}
+
+// titleFilterDropped reports a filter on a title's own facts that the plugin
+// doesn't declare. The store applies it to the facts every title has.
+func titleFilterDropped(asked, kept core.Filter) bool {
+	asked.Genres, asked.Studio, asked.Studios = nil, "", nil
+	if len(kept.Facets["year"]) > 0 {
+		asked.YearFrom, asked.YearTo, asked.Years = 0, 0, nil
+	}
+	dropped, _ := core.SplitPluginTitleFilter(asked)
+	return dropped != nil
 }
 
 // facetListingTypes narrows a facet listing to the library's titles.

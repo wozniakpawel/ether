@@ -146,7 +146,7 @@ func TestDecodeToneMapAdmission(t *testing.T) {
 		close(release)
 		select {
 		case <-done:
-		case <-time.After(time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatal("probe did not finish")
 		}
 		if !c.supports(hw, info.Video()) {

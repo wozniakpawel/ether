@@ -122,17 +122,35 @@ func TestPlexAutoTapHandsOffWhileSearchPartsWaitForWriter(t *testing.T) {
 	prep := newSearchPreparation(ctx, s, core.ResolveRequest{Title: title, Client: caps}, search, SelectProfile(cfg.Quality, caps, nil), "", false)
 	defer prep.close()
 	rows, _, err := s.searchCached(context.WithValue(ctx, searchPreparationKey{}, prep), search, false)
-	if err != nil || len(rows) != 1 || rows[0].ID != row.ID || !prep.partial.Load() {
+	if err != nil || len(rows) != 1 || rows[0].ID != row.ID {
 		t.Fatalf("Auto handoff while the writer is held: rows=%v err=%v", rows, err)
 	}
+	live := s.activeLiveSearch(searchCacheKey(search))
+	if live == nil {
+		t.Fatal("the search ended before its Parts were published")
+	}
 	cancel()
+	// Somebody else plays the same title, or presses Play again.
+	again, stopAgain := context.WithTimeout(tap, 5*time.Second)
+	defer stopAgain()
+	second := newSearchPreparation(again, s, core.ResolveRequest{Title: title, Client: caps}, search, SelectProfile(cfg.Quality, caps, nil), "", false)
+	defer second.close()
+	rows, _, err = s.searchCached(context.WithValue(again, searchPreparationKey{}, second), search, false)
+	if err != nil || len(rows) != 1 || rows[0].ID != row.ID {
+		t.Fatalf("a second Play while the writer is held: rows=%v err=%v", rows, err)
+	}
+	// Whoever has tried every copy hears at once that there are no more.
+	second.live = live
+	if extra := second.nextResults(again, rows, true); len(extra) != 0 || again.Err() != nil {
+		t.Fatalf("after the last copy: %v more, %v", len(extra), again.Err())
+	}
 	if rows := s.peekLiveSearch(searchCacheKey(search)); len(rows) != 0 {
 		t.Fatalf("live offers included uncommitted Parts: %v", rows)
 	}
 	if _, ok := s.searchEntryFor(search); ok {
 		t.Fatal("cache exposed the result while its Part was still uncommitted")
 	}
-	_, _, done, changed := prep.live.snapshot()
+	_, _, done, changed := live.snapshot()
 	if done {
 		t.Fatal("the live search finished before its Parts were published")
 	}
@@ -145,7 +163,7 @@ func TestPlexAutoTapHandsOffWhileSearchPartsWaitForWriter(t *testing.T) {
 		case <-guard.Done():
 			t.Fatalf("waiting for Parts and final search publication: %v", guard.Err())
 		}
-		_, _, done, changed = prep.live.snapshot()
+		_, _, done, changed = live.snapshot()
 	}
 	entry, ok := s.searchEntryFor(search)
 	if !ok || len(entry.results) != 1 || entry.results[0].ID != row.ID {
@@ -233,6 +251,18 @@ func TestFailedFinalPartsStayPrivateToAutoPlayback(t *testing.T) {
 	answer, err := prep.waitForPlaySearch(ctx, ls)
 	if err != nil || answer == nil || len(answer.results) != 2 || answer.results[1].ID != failed.ID {
 		t.Fatalf("Auto follower lost the final candidate: answer=%+v err=%v", answer, err)
+	}
+	// Those who play don't wait for the Parts. The search ends after them.
+	for {
+		_, _, done, changed := ls.snapshot()
+		if done {
+			break
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			t.Fatal("the search never ended")
+		}
 	}
 	if rows, _, done, _ := ls.snapshot(); !done || len(rows) != 1 || rows[0].ID != committed.ID {
 		t.Fatalf("final public snapshot: rows=%v done=%v", rows, done)

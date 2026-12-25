@@ -116,14 +116,10 @@ func sqliteMovieLabelKeys(labels []string, hint, bounds string, boundArgs []any)
 	}
 	foldedName := "(" + sqliteMovieLabelName("t.collection_name") + ")"
 	titles := "catalog_titles t" + hint + " WHERE " + bounds + " AND "
-	// A matching tag on any key disables the unnamed-title fallback.
-	// Drive the blank lookup from this global test so there is no title
-	// range to read when the lookup is disabled.
-	keys := `SELECT t.key FROM (SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM movie_allow_tags)) blank
-		CROSS JOIN ` + titles + foldedName + "=''"
-	args := append([]any(nil), boundArgs...)
+	var reads []string
+	var args []any
 	if len(ascii) > 0 {
-		keys += " UNION SELECT t.key FROM " + titles + foldedName + " IN (" + placeholders(len(ascii)) + ")"
+		reads = append(reads, "SELECT t.key FROM "+titles+foldedName+" IN ("+placeholders(len(ascii))+")")
 		args = append(args, boundArgs...)
 		for _, label := range ascii {
 			args = append(args, label)
@@ -131,11 +127,11 @@ func sqliteMovieLabelKeys(labels []string, hint, bounds string, boundArgs []any)
 	}
 	if len(unicode) > 0 {
 		match, bind := store.FoldInSQL(store.SQLite, "TRIM(t.collection_name)", unicode)
-		keys += " UNION SELECT t.key FROM " + titles + foldedName + " IS NULL AND " + match
+		reads = append(reads, "SELECT t.key FROM "+titles+foldedName+" IS NULL AND "+match)
 		args = append(args, boundArgs...)
 		args = append(args, bind...)
 	}
-	return keys, args
+	return strings.Join(reads, " UNION "), args
 }
 
 func foldedMovieLabels(labels []string) []string {

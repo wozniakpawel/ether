@@ -773,7 +773,7 @@ func (s *Service) updateScannedFileTx(ctx context.Context, tx *sql.Tx, f File, r
 	sameContent := unchangedRecording(ctx, f, e)
 	reset := before.Changed(after) && !sameContent || f.indexed.IndexKey != "" && e.indexed.IndexKey != "" && f.indexed.IndexKey != e.indexed.IndexKey
 	previousProbe, probed := ParseProbe(f.Probe)
-	writeProbe := reset || !probed && e.arrProbe != "" ||
+	writeProbe := reset || !probed && e.arrProbe != "" || previousProbe.FromArr && e.ownFacts ||
 		(previousProbe.Info.Estimated || previousProbe.FromArr) && (e.arrProbe != "" || e.indexed.IndexRevision == "") &&
 			(f.Probe != e.arrProbe || f.indexed.IndexRevision != e.indexed.IndexRevision)
 	if writeProbe {

@@ -39,6 +39,13 @@ type SetupStep struct {
 	Detail   string `json:"detail,omitempty"`
 }
 
+// OwnMedia is what a server plays without a debrid account, a Usenet provider
+// or an indexer. A server that has it is complete without those.
+type OwnMedia struct {
+	Folders bool `json:"folders"`
+	LiveTV  bool `json:"liveTV"`
+}
+
 // SetupStatus derives wizard progress from the stored config.
 func SetupStatus(cfg config.Config) (steps []SetupStep, complete bool) {
 	cfg = RuntimeSourceConfig(cfg)
@@ -102,7 +109,14 @@ func (h *Handler) setupStatus(r *http.Request) ([]SetupStep, bool) {
 	steps, complete := SetupStatus(cfg)
 	// Account setup is wired to the main listener frontend.
 	accountOff := cfg.Frontends != nil && !cfg.Frontends[accountSetupID].Enabled
+	var own OwnMedia
+	if h.deps.OwnMedia != nil {
+		own = h.deps.OwnMedia(r.Context())
+	}
 	for i := range steps {
+		if (steps[i].ID == "sources" || steps[i].ID == "indexers") && (own.Folders || own.LiveTV) {
+			steps[i].Complete = true
+		}
 		if steps[i].ID != accountSetupID {
 			continue
 		}
@@ -955,6 +969,9 @@ func (h *Handler) statusProviders() map[string]StatusFunc {
 	add("indexers", h.deps.IndexersStatus)
 	add("catalog", h.deps.CatalogStatus)
 	add("remote", h.deps.RemoteStatus)
+	if h.deps.OwnMedia != nil {
+		add("own-media", func(ctx context.Context) any { return h.deps.OwnMedia(ctx) })
+	}
 	add("hwaccel", h.deps.HWAccelStatus)
 	for name, fn := range h.deps.ExtraStatus {
 		add(name, fn)

@@ -12,7 +12,7 @@ import (
 // indexed credit fields as an additional rank source. It reads no item
 // payload until the shared search page selects a key.
 func (s *Service) StoredPeopleSearchRanks(ctx context.Context, q SearchQuery, policy TitleRankPolicy, resumable, global bool, partial, exact float64) (core.StoredPluginSearchRank, error) {
-	policy.TitleGenresIndexed = s.titleGenresIndexed(ctx)
+	policy.TitleGenresIndexed, policy.GenresUnknown = s.titleGenresIndexed(ctx), s.genresUnknownIn(ctx, policy.Decl.Key)
 	fields := declaredPeopleFields(policy.Decl)
 	tokens := tokenizeSearchQuery(q.Query)
 	if len(fields) == 0 || len(tokens) == 0 {

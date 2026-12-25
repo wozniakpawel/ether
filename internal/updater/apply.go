@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 // ProgressFunc receives cumulative downloaded bytes (total may be 0 when
@@ -399,7 +401,7 @@ func startDetached(ctx context.Context, name string, args ...string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	cmd := exec.Command(name, args...)
+	cmd := encguard.Guard(exec.Command(name, args...))
 	if err := cmd.Start(); err != nil {
 		return err
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -368,6 +369,11 @@ FROM personalize_plays WHERE user_id = ?`, userID, userID, userID).Scan(&watchRe
 		}
 		return nil, err
 	}
+	if previous == nil && userID != genericID {
+		if m, err = e.fillFirstModel(ctx, u, m); err != nil {
+			return nil, err
+		}
+	}
 	pctx, cancelPublish := context.WithTimeout(ctx, e.opts.BuildTimeout)
 	defer cancelPublish()
 	if !m.generic && e.opts.CatalogRulesRevision != nil && m.catalogRulesRevision != e.opts.CatalogRulesRevision(&u) {
@@ -398,12 +404,16 @@ FROM personalize_plays WHERE user_id = ?`, userID, userID, userID).Scan(&watchRe
 	installed := false
 	if old := e.models[userID]; old == nil || old.version < m.version {
 		e.models[userID] = m
+		delete(e.ownRows, userID)
 		installed = true
 	}
 	e.mu.Unlock()
 	if installed {
 		// Home built without this model reported it as pending.
 		core.HomeWorkSettled()
+	}
+	if previous == nil && userID == genericID {
+		e.refillFirstModels(pctx, m)
 	}
 	e.log.Debug("personalize: model built", "user", userID, "rows", len(m.rows), "took", m.took,
 		"confidence", fmt.Sprintf("%.2f", m.taste.Confidence))
@@ -485,12 +495,16 @@ func (e *Engine) clearPageModel(viewer int64) {
 type pageFallbackObserverKey struct{}
 
 func (e *Engine) modelForPage(ctx context.Context, user *core.User, hc core.HubContext, exclusions string, needShared bool) (*userModel, *userModel) {
+	if page, ok := ctx.Value(countedPageKey{}).(countedPage); ok {
+		return page.model, page.shared
+	}
 	if user.ID <= 0 {
 		e.loadPageModels(ctx, genericID)
 		generic := e.readyGenericModel()
 		return generic, generic
 	}
 	libraryRevision := e.loadPageModels(ctx, user.ID)
+	e.awaitOwnRows(ctx, *user)
 	model, shared := e.selectPageModel(user, hc.Now, exclusions, needShared, libraryRevision)
 	if pending, ok := ctx.Value(pageFallbackObserverKey{}).(*atomic.Bool); ok && pending != nil && (model == nil || model.generic) {
 		pending.Store(true)
@@ -576,16 +590,20 @@ func (e *Engine) selectPageModel(user *core.User, at time.Time, exclusions strin
 	if pending != nil && pending.fresh || m == nil || m.catalogRulesRevision != rules ||
 		(e.opts.NotInterestedSnapshot != nil && m.preferenceSignature != exclusions) {
 		m = shared
+		if own := e.ownRows[user.ID]; own != nil && own.model != nil && own.limits == viewerLimits(*user) && !(pending != nil && pending.fresh) && own.model.catalogRulesRevision == rules &&
+			(e.opts.NotInterestedSnapshot == nil || own.model.preferenceSignature == exclusions) {
+			m = own.with(shared)
+		}
 	}
 	// A first model is not kept for the minute: the whole one is near.
-	if m != nil && (!m.generic || pending != nil && pending.fresh) && !(shared != nil && shared.first) && minute == now.Unix()/60 {
+	if m != nil && !m.first && (!m.generic || pending != nil && pending.fresh) && !(shared != nil && shared.first) && minute == now.Unix()/60 {
 		if e.pageModels == nil {
 			e.pageModels = make(map[int64]pageModel)
 		}
 		e.pageModels[user.ID] = pageModel{minute: minute, rules: rules, exclusions: exclusions, libraryCatalogue: libraryCatalogue, model: m, shared: shared}
 	}
 	e.mu.Unlock()
-	if pending == nil && (m == nil || m.generic || e.modelStale(m, now)) {
+	if pending == nil && (m == nil || m.generic || m.first || e.modelStale(m, now)) {
 		e.ensureModel(user.ID)
 	}
 	if (needShared || m == nil || m.generic) && sharedStale(shared) {
@@ -634,7 +652,7 @@ func (e *Engine) pageListingRevision(at time.Time, m, shared *userModel) string 
 		chart = shared.version
 	}
 	if shared != nil && shared.first {
-		return at.In(e.loc).Format("2006010215-0700") + ".first" + strconv.Itoa(len(shared.rows))
+		return at.In(e.loc).Format("2006010215-0700") + ".first" + strconv.Itoa(shared.step)
 	}
 	return at.In(e.loc).Format("2006010215-0700") + "." + strconv.FormatUint(version, 36) + "." + strconv.FormatUint(chart, 36)
 }
@@ -917,6 +935,17 @@ func (e *Engine) refreshViewerStatsIfNeeded(ctx context.Context) {
 // buildModel gathers a viewer's evidence, builds the taste model and runs
 // every generator.
 func (e *Engine) buildModel(ctx context.Context, user core.User, generic bool) (*userModel, error) {
+	return e.buildModelOf(ctx, user, generic, false)
+}
+
+// quickRows is a model of what the stored titles alone give. It is never stored.
+func (e *Engine) quickRows(user core.User) (*userModel, error) {
+	ctx, cancel := context.WithTimeout(homeBuildDB(e.ctx, true), e.opts.BuildTimeout)
+	defer cancel()
+	return e.buildModelOf(ctx, user, false, true)
+}
+
+func (e *Engine) buildModelOf(ctx context.Context, user core.User, generic, quick bool) (*userModel, error) {
 	var librarySource libraryCandidateSource
 	var sharedGate [2]string
 	readSources := func(ctx context.Context) {
@@ -964,9 +993,9 @@ func (e *Engine) buildModel(ctx context.Context, user core.User, generic bool) (
 			}
 		}
 	}
-	generate := func(ctx context.Context, b *builder, without []string, soFar func([]*candRow)) ([]*candRow, error) {
+	generate := func(ctx context.Context, b *builder, without []string, soFar func(generator int, made []*candRow)) ([]*candRow, error) {
 		var rows []*candRow
-		for _, g := range generators {
+		for i, g := range generators {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
@@ -975,13 +1004,24 @@ func (e *Engine) buildModel(ctx context.Context, user core.User, generic bool) (
 			}
 			stage, cancel := context.WithTimeout(ctx, e.opts.BuildTimeout)
 			b.ctx = stage
-			rows = append(rows, e.runGenerator(g, b)...)
+			made := e.runGenerator(g, b)
+			rows = append(rows, made...)
 			b.sourceFailed = b.sourceFailed || stage.Err() != nil
 			cancel()
-			soFar(rows)
+			soFar(i, made)
 		}
 		return rows, nil
 	}
+	if quick {
+		b.stored = true
+		rows, err := generate(core.WithLocalResponse(ctx), b, slowGenerators, func(int, []*candRow) {})
+		if err != nil {
+			return nil, err
+		}
+		return &userModel{librarySource: librarySource, sharedGate: sharedGate, catalogRulesRevision: ruleRevision, user: user, taste: b.taste, rows: rows, fatigue: fatigue,
+			builtAt: start, preferenceRevision: preferenceRevision, preferenceSignature: preferenceSignature, degraded: true, first: true, rules: modelRules}, nil
+	}
+	grow := func(int, []*candRow) {}
 	if generic && e.lacksFirstModel() {
 		// Charts can take minutes to arrive: the provider may be slow, and
 		// after an update their writes wait for the copy of the old database.
@@ -992,11 +1032,31 @@ func (e *Engine) buildModel(ctx context.Context, user core.User, generic bool) (
 			return &userModel{librarySource: librarySource, sharedGate: sharedGate, catalogRulesRevision: ruleRevision, user: user, generic: true, taste: b.taste,
 				rows: slices.Clone(rows), fatigue: fatigue, builtAt: start, degraded: true, first: true, partial: partial, rules: modelRules}
 		}
-		rows, err := generate(core.WithLocalResponse(ctx), first, slowGenerators, func(rows []*candRow) { e.offerFirstRows(model(rows, true)) })
+		// What each generator has given so far. A row of the build below takes
+		// the place of the same generator's first one, so none is there twice.
+		made := make([][]*candRow, len(generators))
+		rows, err := generate(core.WithLocalResponse(ctx), first, slowGenerators, func(i int, rows []*candRow) {
+			made[i] = rows
+			e.offerFirstRows(model(slices.Concat(made...), true))
+		})
 		if err != nil {
 			return nil, err
 		}
-		e.installFirstModel(model(rows, false))
+		draft := model(rows, true)
+		draft.partial = e.firstModelUnfinished(ctx, draft)
+		e.installFirstModel(draft)
+		grow = func(i int, rows []*candRow) {
+			if slices.ContainsFunc(rows, func(row *candRow) bool { return !candRowEmpty(row) }) {
+				made[i] = rows
+				next := model(slices.Concat(made...), draft.partial)
+				next.step = draft.step + 1
+				if next.partial {
+					next.partial = e.firstModelUnfinished(ctx, next)
+				}
+				draft = next
+				e.growFirstModel(next)
+			}
+		}
 		if e.opts.Ready != nil {
 			// Until the server listens the catalogue refuses to fetch charts.
 			select {
@@ -1008,7 +1068,7 @@ func (e *Engine) buildModel(ctx context.Context, user core.User, generic bool) (
 			readSources(ctx)
 		}
 	}
-	rows, err := generate(ctx, b, nil, func([]*candRow) {})
+	rows, err := generate(ctx, b, nil, grow)
 	if err != nil {
 		return nil, err
 	}
@@ -1036,14 +1096,152 @@ func (e *Engine) lacksFirstModel() bool {
 	return e.models[genericID] == nil
 }
 
+// firstHomeRows is how many rows a first Home should have before pages stop
+// waiting for more and an app that keeps its list takes it. A new server has
+// hardly any titles to make rows of until the charts have arrived.
+const firstHomeRows = 6
+
+type countedPageKey struct{}
+
+// countedPage is a Home assembled only to see how many rows it has.
+type countedPage struct{ model, shared *userModel }
+
+// shownRowTitles is how many titles make a row on the screen a real one. Home
+// fills empty places with shorter rows when it has nothing better.
+const shownRowTitles = 4
+
+// shownRows is how many real rows u's Home would have with model. Only the page
+// itself knows: it asks for a number of titles per row, shows each title once,
+// and follows the owner's layout and u's limits. Nothing of it is kept.
+func (e *Engine) shownRows(ctx context.Context, u core.User, model, shared *userModel) int {
+	if u.ID < 0 {
+		u = core.User{}
+	}
+	ctx = context.WithValue(ctx, countedPageKey{}, countedPage{model, shared})
+	hubs, err := e.HomeHubsFor(ctx, &u, core.HubContext{Now: e.now().In(e.loc)}, libraryCardWindow)
+	if err != nil {
+		return 0
+	}
+	rows := 0
+	for _, hub := range hubs {
+		if len(hub.Items) >= shownRowTitles || len(hub.Collections) >= shownRowTitles {
+			rows++
+		}
+	}
+	return rows
+}
+
+// firstModelUnfinished reports whether the viewer who asked for Home would see
+// only a few rows of the first model m.
+func (e *Engine) firstModelUnfinished(ctx context.Context, m *userModel) bool {
+	e.mu.Lock()
+	u := e.users[e.firstViewer]
+	e.mu.Unlock()
+	return e.shownRows(ctx, u, m, m) < firstHomeRows
+}
+
+// unknownTaste reports a viewer nothing at all is known about. Only then are
+// their own model and the shared one made of the same rows, and fewer of them
+// a flaw. One film watched can rightly give a shorter page.
+func (m *userModel) unknownTaste() bool {
+	return m.taste == nil || len(m.taste.Evidence) == 0
+}
+
+// thinModelTries is how often a viewer's first model may be thinner than the
+// shared Home before it is taken as it is.
+const thinModelTries = 3
+
+var errThinModel = errors.New("personalize: the shared Home has more rows")
+
+// fillFirstModel keeps a viewer's first model from taking rows off the screen.
+// On a new server it is built beside the shared one, while the first titles are
+// being stored, and can come to a row a moment before there are enough for it.
+// A model with fewer rows than the shared Home is built again, now that they
+// are there, and does not replace it as long as it has fewer.
+func (e *Engine) fillFirstModel(ctx context.Context, u core.User, m *userModel) (*userModel, error) {
+	thin := func(m *userModel) bool {
+		e.mu.Lock()
+		shared := e.models[genericID]
+		e.mu.Unlock()
+		if shared == nil || !m.unknownTaste() {
+			return false
+		}
+		rows, shown := e.shownRows(ctx, u, m, shared), e.shownRows(ctx, u, shared, shared)
+		if rows < shown {
+			e.log.Debug("personalize: first model is thinner than the shared Home", "user", u.ID, "rows", rows, "shown", shown)
+		}
+		return rows < shown
+	}
+	if !thin(m) {
+		return m, nil
+	}
+	e.forgetSharedBrowses()
+	again, err := e.buildModel(ctx, u, false)
+	if err != nil {
+		return nil, err
+	}
+	if !thin(again) {
+		return again, nil
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.thinModels == nil {
+		e.thinModels = make(map[int64]int)
+	}
+	if e.thinModels[u.ID]++; e.thinModels[u.ID] < thinModelTries {
+		return nil, errThinModel
+	}
+	delete(e.thinModels, u.ID)
+	return again, nil
+}
+
+// refillFirstModels builds the models again that were finished before the
+// first shared one was whole and have fewer rows than it.
+func (e *Engine) refillFirstModels(ctx context.Context, shared *userModel) {
+	e.mu.Lock()
+	early := make(map[int64]*userModel)
+	users := make(map[int64]core.User)
+	for id, m := range e.models {
+		if id != genericID && m != nil && m.unknownTaste() {
+			early[id], users[id] = m, e.users[id]
+		}
+	}
+	e.mu.Unlock()
+	for id, m := range early {
+		if e.shownRows(ctx, users[id], m, shared) < e.shownRows(ctx, users[id], shared, shared) {
+			e.forgetSharedBrowses()
+			e.request(id)
+		}
+	}
+}
+
+// growFirstModel serves m, the first model with one more row of the whole
+// build in it. It never takes the place of a whole model.
+func (e *Engine) growFirstModel(m *userModel) {
+	e.mu.Lock()
+	old := e.models[genericID]
+	if old != nil && !old.first {
+		e.mu.Unlock()
+		return
+	}
+	e.models[genericID] = m
+	if !m.partial {
+		e.firstModelReady.Do(func() { close(e.firstModel) })
+	}
+	e.mu.Unlock()
+	core.HomeWorkSettled()
+}
+
 // installFirstModel serves m until the build it belongs to is complete, if
-// there is no shared model yet. It is never stored. Pages stop waiting for it
-// even if it has no rows.
+// there is no shared model yet. It is never stored. Pages go on waiting while
+// it has only a few rows (firstHomeRows).
 func (e *Engine) installFirstModel(m *userModel) {
 	e.mu.Lock()
 	e.firstRows = nil
 	installed := e.serveFirstRows(m)
-	e.firstModelReady.Do(func() { close(e.firstModel) })
+	if !m.partial {
+		e.firstModelReady.Do(func() { close(e.firstModel) })
+	}
 	e.mu.Unlock()
 	if installed {
 		core.HomeWorkSettled()
@@ -1081,7 +1279,7 @@ func (e *Engine) awaitFirstModel(ctx context.Context, viewer int64) {
 		return
 	}
 	e.mu.Lock()
-	if e.models[viewer] != nil || e.models[genericID] != nil {
+	if shared := e.models[genericID]; e.models[viewer] != nil || shared != nil && !shared.partial {
 		e.serveFirstRows(e.firstRows) // more of them may be ready by now
 		e.mu.Unlock()
 		return
@@ -1092,6 +1290,7 @@ func (e *Engine) awaitFirstModel(ctx context.Context, viewer int64) {
 		e.serveFirstRows(e.firstRows)
 	}()
 	now := time.Now()
+	e.firstViewer = viewer
 	if e.firstModelBy.IsZero() {
 		e.firstModelBy = now.Add(e.opts.FirstModelWait)
 	}
@@ -1114,6 +1313,177 @@ func (e *Engine) awaitFirstModel(ctx context.Context, viewer int64) {
 	case <-timer.C:
 	case <-ctx.Done():
 	}
+}
+
+// ownRows are the quick rows of a viewer with limits who has no model yet. All but done
+// is guarded by Engine.mu.
+type ownRows struct {
+	done    chan struct{}
+	limits  string    // that they were chosen with
+	by      time.Time // no page waits longer. Zero while they stand in line
+	used    time.Time
+	waiting bool       // they are being made, or stand in line for it
+	model   *userModel // nil when there are none
+	// page is model with what it lacks from the shared model pageOf.
+	page, pageOf *userModel
+}
+
+// with is the quick rows and, for what they lack, the shared ones: no page has fewer
+// rows for the viewer's own. The quick rows leave out the generators that read the most,
+// such as the best of each genre. The order is that of the shared model.
+func (o *ownRows) with(shared *userModel) *userModel {
+	if shared == nil {
+		return o.model
+	}
+	if o.page != nil && o.pageOf == shared {
+		return o.page
+	}
+	own := map[string][]*candRow{} // by kind
+	ids := map[string]bool{}
+	for _, row := range o.model.rows {
+		if !candRowEmpty(row) {
+			own[row.kind], ids[row.id] = append(own[row.kind], row), true
+		}
+	}
+	more := map[string]int{} // how many rows of a kind only the shared model has
+	for _, row := range shared.rows {
+		more[row.kind]++
+	}
+	for kind, rows := range own {
+		more[kind] -= len(rows)
+	}
+	page := *o.model
+	page.rows = nil
+	for _, row := range shared.rows {
+		page.rows = append(page.rows, own[row.kind]...)
+		delete(own, row.kind)
+		if more[row.kind] > 0 && !ids[row.id] {
+			page.rows = append(page.rows, row)
+			more[row.kind]--
+		}
+	}
+	for _, row := range o.model.rows {
+		if own[row.kind] != nil {
+			page.rows = append(page.rows, own[row.kind]...)
+			delete(own, row.kind)
+		}
+	}
+	o.page, o.pageOf = &page, shared
+	return o.page
+}
+
+// ownRowsAtOnce is how many viewers' quick rows are made at the same time: each reads the
+// library, and after an update everybody with limits needs some.
+const ownRowsAtOnce = 2
+
+// viewerLimits is "" for a viewer who may see everything.
+func viewerLimits(user core.User) string {
+	if user.MaxContentRating == "" && len(user.AllowedLibraries) == 0 {
+		return ""
+	}
+	libraries := slices.Clone(user.AllowedLibraries)
+	slices.Sort(libraries)
+	return fmt.Sprintf("%q%v", user.MaxContentRating, libraries)
+}
+
+// awaitOwnRows gives a viewer with limits rows of their own before their model is
+// built, which takes half a minute and longer after an update. The shared rows are made
+// for somebody who may see everything: a child would find three to eight titles left on
+// each. The titles that are stored give full ones within a second or two. All questions
+// of a viewer share one wait. Who finds no place gets the shared rows, and full ones at
+// the next opening.
+func (e *Engine) awaitOwnRows(ctx context.Context, user core.User) {
+	limits := viewerLimits(user)
+	if e.opts.FirstModelWait <= 0 || user.ID <= 0 || limits == "" {
+		return
+	}
+	now := time.Now()
+	e.mu.Lock()
+	if e.closed || e.models[user.ID] != nil {
+		e.mu.Unlock()
+		return
+	}
+	own := e.ownRows[user.ID]
+	if own == nil || own.limits != limits {
+		own = &ownRows{done: make(chan struct{}), limits: limits, waiting: true}
+		if e.ownRows == nil {
+			e.ownRows = map[int64]*ownRows{}
+		}
+		e.ownRows[user.ID] = own
+		if e.ownRowsMade < ownRowsAtOnce {
+			e.ownRowsMade++
+			own.by = now.Add(e.opts.FirstModelWait)
+			e.work.Add()
+			e.wg.Go(func() { e.makeOwnRows(user, own) })
+		} else {
+			e.ownRowsLine = append(e.ownRowsLine, ownRowsWaiter{user, own})
+		}
+	}
+	own.used = now
+	wait := own.by.Sub(now)
+	e.mu.Unlock()
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, deadline.Sub(now)/2)
+	}
+	if wait <= 0 {
+		return
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-own.done:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+type ownRowsWaiter struct {
+	user core.User
+	rows *ownRows
+}
+
+// makeOwnRows makes the quick rows of a viewer, and then those of whoever is next.
+func (e *Engine) makeOwnRows(user core.User, own *ownRows) {
+	defer e.work.Done()
+	for {
+		m, err := e.quickRows(user)
+		if err != nil && e.ctx.Err() == nil {
+			e.log.Debug("personalize: first rows of a viewer failed", "user", user.ID, "err", err)
+		}
+		e.mu.Lock()
+		own.model, own.waiting = m, false
+		close(own.done)
+		next := ownRowsWaiter{}
+		for len(e.ownRowsLine) > 0 && next.rows == nil && !e.closed {
+			next, e.ownRowsLine = e.ownRowsLine[0], e.ownRowsLine[1:]
+			if e.ownRows[next.user.ID] != next.rows {
+				next.rows = nil // they have a model by now, or other limits
+			}
+		}
+		if next.rows == nil {
+			e.ownRowsMade--
+		} else {
+			next.rows.by = time.Now().Add(e.opts.FirstModelWait)
+		}
+		e.mu.Unlock()
+		if m != nil {
+			e.log.Debug("personalize: first rows ready", "user", user.ID, "rows", len(m.rows), "took", e.now().Sub(m.builtAt))
+			core.HomeWorkSettled()
+		}
+		if next.rows == nil {
+			return
+		}
+		user, own = next.user, next.rows
+	}
+}
+
+// ownRowsPending reports whether a page has the shared rows although the viewer's own
+// are on their way.
+func (e *Engine) ownRowsPending(viewer int64) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	own := e.ownRows[viewer]
+	return own != nil && own.waiting && e.models[viewer] == nil
 }
 
 func (e *Engine) runGenerator(g generator, b *builder) (rows []*candRow) {
@@ -1729,14 +2099,14 @@ type publishedHomeRows interface {
 
 // Fill cold Designer rows from the collection's own stored membership.
 // Keep the asynchronously published layout snapshot for expensive sources.
-func (e *Engine) fillPublishedOwnerRows(ctx context.Context, user *core.User, hc core.HubContext, placed []string, rows []core.CollectionRow, scopes map[string]core.CollectionRowScopes) ([]core.CollectionRow, bool) {
+func (e *Engine) fillPublishedOwnerRows(ctx context.Context, user *core.User, hc core.HubContext, placed []string, rows []core.CollectionRow, sources ownerSources, limited bool) (filled []core.CollectionRow, loaded, unread bool) {
 	if len(rows) == len(placed) {
-		return rows, false
+		return rows, false, false
 	}
 	reader, indexed := e.opts.Collections.(publishedLayoutRows)
 	bulk, bulkRead := e.opts.Collections.(publishedHomeRows)
 	if !indexed && !bulkRead {
-		return rows, false
+		return rows, false, false
 	}
 	existing := make(map[string]core.CollectionRow, len(rows))
 	for _, row := range rows {
@@ -1746,7 +2116,7 @@ func (e *Engine) fillPublishedOwnerRows(ctx context.Context, user *core.User, hc
 		// Bulk readers expose saved Home membership through published read mode.
 		published, err := bulk.HomeRowsFor(core.WithPublishedCollectionReads(ctx), user, hc)
 		if err != nil {
-			return rows, false
+			return rows, false, true
 		}
 		for _, row := range published {
 			if _, have := existing[row.CollectionID]; !have {
@@ -1754,27 +2124,85 @@ func (e *Engine) fillPublishedOwnerRows(ctx context.Context, user *core.User, hc
 			}
 		}
 	}
+	var missing []string
+	for _, id := range placed {
+		if _, have := existing[id]; !have && indexed && !strings.HasPrefix(id, seasonalTemplateRef) && !strings.HasPrefix(id, "plugin:") {
+			missing = append(missing, id)
+		}
+	}
+	read, unread := readPageRows(ctx, limited, missing, func(ctx context.Context, id string) (*core.CollectionRow, error) {
+		// The build behind this page reads the same rows. Take what it has.
+		e.mu.Lock()
+		good := e.ownerGood[sources.key(id)]
+		e.mu.Unlock()
+		if row, _, ok := good.served(); ok {
+			return &row, nil
+		}
+		if scope := sources.scopes[id]; scope.Select != nil {
+			ctx = core.WithCollectionRowScopes(ctx, scope)
+		}
+		return reader.LayoutPublishedRow(ctx, user, hc, id)
+	})
 	var result []core.CollectionRow
-	loaded := false
 	for _, id := range placed {
 		if row, have := existing[id]; have {
 			result = append(result, row)
-			continue
-		}
-		if !indexed || strings.HasPrefix(id, seasonalTemplateRef) || strings.HasPrefix(id, "plugin:") {
-			continue
-		}
-		read := ctx
-		if scope := scopes[id]; scope.Select != nil {
-			read = core.WithCollectionRowScopes(read, scope)
-		}
-		row, err := reader.LayoutPublishedRow(read, user, hc, id)
-		if err == nil && row != nil {
+		} else if row := read[id]; row != nil {
 			result = append(result, *row)
-			loaded = true
 		}
 	}
-	return result, loaded || len(result) > len(rows)
+	return result, len(read) > 0 || len(result) > len(rows), unread
+}
+
+const (
+	// pageRowReaders is how many of its rows a page reads at once. It is less
+	// than PostgreSQL's catalogue pool, so one Home never takes all of it.
+	pageRowReaders = 3
+	// pageRowsWait is how long the rows of one page may take together. The
+	// others are on the next page.
+	pageRowsWait = 2500 * time.Millisecond
+)
+
+// readPageRows reads the rows of a page, the first ones first. unread reports
+// that some could not be read, or not in time. A row that is gone or empty is
+// neither read nor unread.
+func readPageRows(ctx context.Context, limited bool, ids []string, load func(context.Context, string) (*core.CollectionRow, error)) (read map[string]*core.CollectionRow, unread bool) {
+	if len(ids) == 0 {
+		return nil, false
+	}
+	if limited {
+		until, _ := reqmemo.Do(ctx, "personalize:page-rows-until", func() (time.Time, error) { return time.Now().Add(pageRowsWait), nil })
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, until)
+		defer cancel()
+	}
+	jobs := make(chan string, len(ids))
+	for _, id := range ids {
+		jobs <- id
+	}
+	close(jobs)
+	read = make(map[string]*core.CollectionRow, len(ids))
+	var mu sync.Mutex
+	var readers sync.WaitGroup
+	for range min(pageRowReaders, len(ids)) {
+		readers.Go(func() {
+			for id := range jobs {
+				var row *core.CollectionRow
+				err := ctx.Err()
+				if err == nil {
+					row, err = load(ctx, id)
+				}
+				mu.Lock()
+				if err == nil && row != nil {
+					read[id] = row
+				}
+				unread = unread || err != nil && !errors.Is(err, core.ErrNotFound)
+				mu.Unlock()
+			}
+		})
+	}
+	readers.Wait()
+	return read, unread
 }
 
 // ownerRows serves the last published placed rows for this viewer and page.
@@ -1810,6 +2238,37 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 			return rows, -1
 		}
 	}
+	var taste *Taste
+	if model != nil {
+		taste = model.taste
+	}
+	// The libraries of a Home show parts of the same rows. Read them once.
+	preview, _ := previewKey(ctx)
+	prefix, scope := e.ownerScopeKey(user, pl)
+	key := fmt.Sprintf("personalize:owner-rows:%p:%s%s%s:%q:%q:%s:%t:%t:%q", e, prefix, scope, scopeKey, placed, pl.seasonalOnly, hc.Now.Format("2006-01-02"), leadRead, wait, preview)
+	page, _ := reqmemo.Do(ctx, key, func() (ownerPage, error) {
+		return e.readOwnerRows(core.WithoutLibraryVisibilityScope(ctx), user, hc, pl, placed, requests, scopeKey, leadRead, wait), nil
+	})
+	if page.unread {
+		reportRecommendationPending(ctx)
+	}
+	out := make([]*candRow, 0, len(page.rows))
+	for _, cr := range page.rows {
+		if c := e.ownerCandidate(cr, section, taste); c != nil {
+			out = append(out, c)
+		}
+	}
+	return out, page.version
+}
+
+// ownerPage is the placed rows of one page, before a library takes its part.
+type ownerPage struct {
+	rows    []core.CollectionRow
+	version int64
+	unread  bool // some could not be read, or not in time
+}
+
+func (e *Engine) readOwnerRows(ctx context.Context, user *core.User, hc core.HubContext, pl *pagePlan, placed []string, requests map[string]core.CollectionRowScopes, scopeKey string, leadRead, wait bool) (page ownerPage) {
 	prefix, scope := e.ownerScopeKey(user, pl)
 	_, viewerScope := e.ownerViewerScope(user, pl)
 	scope += scopeKey
@@ -1822,6 +2281,7 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 		placed = slices.DeleteFunc(placed, func(id string) bool {
 			version, err := source.LayoutRowInputRevision(ctx, user, id)
 			if err != nil {
+				page.unread = page.unread || !errors.Is(err, core.ErrNotFound)
 				return true
 			}
 			fmt.Fprintf(hash, "%q:%q\n", id, version)
@@ -1830,7 +2290,7 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 		})
 		scope += fmt.Sprintf("|%x", hash.Sum(nil))
 		if len(placed) == 0 {
-			return nil, 0
+			return page
 		}
 		// Do not reuse a page's earlier rows across collection access or
 		// rule changes. Each source's own entry is named by its revision.
@@ -1855,7 +2315,7 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 			placed = placed[:len(placed)-1]
 			if len(placed) == 0 {
 				e.mu.Unlock()
-				return nil, 0
+				return page
 			}
 		}
 	}
@@ -1873,7 +2333,7 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 	e.mu.Lock()
 	if e.owner[key] != ent {
 		e.mu.Unlock()
-		return nil, 0
+		return page
 	}
 	if err == nil && stamp.Revision > ent.published {
 		e.installPublishedOwner(ent, output, stamp, sources, placed)
@@ -1907,22 +2367,15 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 	}
 	e.mu.Lock()
 	rows, _ := e.standInOwnerRowsLocked(prefix, day, prevDay, viewerScope, placed, sources)
-	version := int64(e.ownerVer + e.ownerProgress)
+	page.version = int64(e.ownerVer + e.ownerProgress)
 	e.mu.Unlock()
-	if filled, loaded := e.fillPublishedOwnerRows(ctx, user, hc, placed, rows, requests); loaded {
-		rows, version = filled, -1
+	filled, loaded, unread := e.fillPublishedOwnerRows(ctx, user, hc, placed, rows, sources, !wait && !isPreview)
+	page.unread = page.unread || unread
+	if loaded {
+		rows, page.version = filled, -1
 	}
-	var taste *Taste
-	if model != nil {
-		taste = model.taste
-	}
-	out := make([]*candRow, 0, len(rows))
-	for _, cr := range rows {
-		if c := e.ownerCandidate(cr, section, taste); c != nil {
-			out = append(out, c)
-		}
-	}
-	return out, version
+	page.rows = rows
+	return page
 }
 
 func (e *Engine) materializedOwnerRows(ctx context.Context, user *core.User, section core.MediaType, placed []string, scopes map[string]core.CollectionRowScopes, model *userModel) ([]*candRow, bool) {
@@ -2047,6 +2500,7 @@ func (e *Engine) fetchOwnerRows(key string, sources ownerSources, user *core.Use
 	if e.owner[key] != ent {
 		return
 	}
+	before, wasPartial := ent.rows, ent.partial
 	ent.rows, ent.at, ent.partial = nil, e.now(), false
 	ent.nextRetry = ent.at.Add(ownerRowsTTL)
 	for _, id := range placed {
@@ -2064,10 +2518,12 @@ func (e *Engine) fetchOwnerRows(key string, sources ownerSources, user *core.Use
 		}
 	}
 	e.trimOwnerRowsLocked(key, sources, placed)
-	e.ownerChangedLocked()
+	if ent.partial != wasPartial || !reflect.DeepEqual(ent.rows, before) {
+		e.ownerChangedLocked()
+	}
 }
 
-// ownerChangedLocked moves the owner-row version after new rows land in
+// ownerChangedLocked moves the owner-row version after other rows land in
 // memory, so screens and memo entries built from the old rows are rebuilt.
 // Rows no page has read since the version last moved cannot be in any of
 // them: a cold start loading the durable publication would otherwise

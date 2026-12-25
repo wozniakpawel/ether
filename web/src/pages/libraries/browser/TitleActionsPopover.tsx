@@ -22,7 +22,7 @@ export function TitleActionsPopover({
   const trigger = triggerRef ?? ownTrigger;
   const panel = useRef<HTMLDivElement>(null);
   const id = useId();
-  const style = useAnchoredPanel(trigger, open, 192, 440, "end");
+  const style = useAnchoredPanel(trigger, open, 192, 640, "end");
   const visible = open && !!style;
 
   useEffect(() => {
@@ -85,10 +85,11 @@ export function TitleActionsPopover({
             className="catalog-title-actions z-[60] grid gap-0.5 rounded-md border border-border bg-elevated p-1 shadow-lg"
             onKeyDown={(event) => {
               if (event.key !== "Tab") return;
-              const buttons =
-                event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not([disabled])");
-              const first = buttons[0];
-              const last = buttons[buttons.length - 1];
+              const items = event.currentTarget.querySelectorAll<HTMLElement>(
+                "button:not([disabled]), a[href]",
+              );
+              const first = items[0];
+              const last = items[items.length - 1];
               event.stopPropagation();
               if (event.shiftKey && event.target === first) {
                 event.preventDefault();

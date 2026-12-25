@@ -216,7 +216,7 @@ func (g *Grants) refresh(ctx context.Context, surface, token string, device core
 		if err = tx.Commit(); err != nil {
 			return "", "", err
 		}
-		g.gen.Add(1)
+		g.noteRevocation()
 		return "", "", core.ErrUnauthorized
 	}
 	if e != nil {

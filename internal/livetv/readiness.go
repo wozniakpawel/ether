@@ -2,6 +2,7 @@ package livetv
 
 import (
 	"context"
+	"slices"
 	"strconv"
 	"time"
 
@@ -238,6 +239,12 @@ func (s *Service) readinessSchedule(c Channel, from, until time.Time) []Programm
 	return s.readyProgrammes(c, ent.playback.slice(c.ID, from, until))
 }
 func (s *Service) replaceUnready(c Channel, ps []Programme) {
+	if givesWay(c) && c.Personal == nil {
+		if err := s.withoutCopies(s.serviceContext(), c, ps); err != nil && s.serviceContext().Err() == nil {
+			s.o.Logger.Debug("a channel's plan could not leave titles out", "channel", c.ID, "error", err)
+		}
+		return
+	}
 	for _, p := range ps {
 		if p.Item.Key == 0 {
 			continue
@@ -291,7 +298,9 @@ func (s *Service) replaceUnready(c Channel, ps []Programme) {
 				ok = s.readyTitles[it.Key]
 				s.mu.Unlock()
 			}
-			if !ok || it.Key == p.Item.Key {
+			if !ok || it.Key == p.Item.Key || c.Personal != nil && slices.ContainsFunc(ps, func(other Programme) bool {
+				return other.Item.Key == it.Key && other.readinessViewer == p.readinessViewer && other.Start.Sub(p.Start).Abs() < standInApart
+			}) {
 				continue
 			}
 			sub, ok := joinStandIn(p, it, s.o.Now())

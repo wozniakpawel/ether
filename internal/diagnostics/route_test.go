@@ -74,3 +74,26 @@ func TestCaptureKeepsMessagesAndErrors(t *testing.T) {
 		t.Fatalf("titles off: %s", line)
 	}
 }
+
+// A server that refuses reads says in the report where it stands and who asked
+// it, never its address.
+func TestCaptureKeepsTorBoxRefusal(t *testing.T) {
+	now := time.Date(2026, 11, 2, 16, 10, 0, 0, time.UTC)
+	q := LogQuery{From: now.Add(-time.Minute), Until: now.Add(time.Minute), DeviceKey: "dev-1", MaxLines: 10, IncludeWarnings: true, WarningFrom: now.Add(-time.Minute)}
+	rec, ok := ParseLogLine(`time=2026-11-02T16:10:00Z level=WARN msg="TorBox download host refused a read" region=SOCE pause=1h7m0s named=false reader=playback.loopback requests_last_minute="playback.loopback 41, debrid.readahead 3" host=nexus-001.example.com`)
+	if !ok {
+		t.Fatal("parse")
+	}
+	body, _, _, _ := projectLogs([]LogRecord{rec}, q, [3]bool{}, nil)
+	for _, want := range []string{`"msg":"TorBox download host refused a read"`, `"region":"SOCE"`, `"dur":"1h7m0s"`, `"named":"false"`, `"reader":"playback.loopback"`, `"requestsLastMinute":"playback.loopback 41, debrid.readahead 3"`} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("%s lacks %s", body, want)
+		}
+	}
+	if strings.Contains(string(body), "nexus") {
+		t.Errorf("the address was exported: %s", body)
+	}
+	if codeWords("https://nexus.example.com/a") != "" {
+		t.Error("a link passed as a word of Ether's own")
+	}
+}

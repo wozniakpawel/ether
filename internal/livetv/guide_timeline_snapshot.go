@@ -53,6 +53,10 @@ func (s *Service) refreshTimelineSnapshots(ctx context.Context, channels []Chann
 		}
 		seen[c.ID] = true
 		s.ensureChannelReels(ctx, c)
+		var err error
+		if c.lengths, err = s.channelLengths(ctx, c.ID, epoch); err != nil {
+			return err
+		}
 		recipe := compiled.fingerprint(s, c, revision, now)
 		s.virtualGuide.mu.RLock()
 		prior := s.virtualGuide.timeline[c.ID]
@@ -67,7 +71,6 @@ func (s *Service) refreshTimelineSnapshots(ctx context.Context, channels []Chann
 				compiled.remember(recipe, entry)
 			}
 		} else {
-			var err error
 			entry, err = s.buildVirtualSnapshot(ctx, c, now, revision, compiled, true)
 			if err != nil {
 				return err

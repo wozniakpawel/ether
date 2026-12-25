@@ -137,3 +137,21 @@ func LongReadRunning(ctx context.Context, db *sql.DB) bool {
 	gate := gateOfDB(ctx, db)
 	return gate != nil && len(gate.longRead) > 0
 }
+
+// GiveWay waits while a client waits for a page, but not longer than limit.
+// Background work that goes on in small steps calls it before each of them.
+func GiveWay(ctx context.Context, db *sql.DB, limit time.Duration) error {
+	gate := gateOfDB(ctx, db)
+	if gate == nil {
+		return ctx.Err()
+	}
+	end := time.Now().Add(limit)
+	for gate.clients.Load().ClientBusy() && time.Now().Before(end) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(giveWayPoll):
+		}
+	}
+	return ctx.Err()
+}

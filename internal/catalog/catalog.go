@@ -343,6 +343,7 @@ type Catalog struct {
 	seasonRepairAfter  map[int64]time.Time          // hydrateMu; cooldown for season-summary repair
 	seasonLoaded       map[int64]refreshFailure     // hydrateMu; short discovery cooldown
 	emptyReload        map[int64]time.Time          // hydrateMu; opened series TMDB had no seasons for
+	seasonPlaces       int                          // hydrateMu; jobs of seasonLoading that run, not wait
 	seasonLoading      map[int64]*hydration         // hydrateMu; orchestration never holds a provider slot
 	orderedSeasonLoads map[orderFetchKey]*hydration // hydrateMu; alternate-order discovery
 	coldSeasonLoads    map[int64]*hydration         // hydrateMu; a shared explicit fill per show
@@ -397,6 +398,8 @@ type Catalog struct {
 	// writeRuns are the catalogue write runs in flight; a write that was
 	// aborted waits for the ones it overlapped before it runs again.
 	writeRuns        catalogWriteRuns
+	summaryPace      summaryPace
+	showTurns        showTurns
 	evidenceGen      atomic.Uint64
 	plannerStatsWake chan struct{}
 	// tallyFoldRuns counts the tally fold's write passes, and
@@ -429,13 +432,15 @@ type Catalog struct {
 	titleUnionRanks  *lru.Cache[titleUnionWindowKey, []titleUnionRow]
 	titleUnionGates  *lru.Cache[titleUnionCountKey, titleUnionGate]
 	browseBoundary   browseBoundaryMemo
-	airedCache       *lru.Cache[airedCacheKey, airedShowSnapshot]
-	browseShuffles   map[string]browseShuffle
-	episodeWalks     *lru.Cache[episodeWalkKey, episodeWalkCursor] // guarded by cacheMu
-	titlePageWalks   *lru.Cache[titlePageScope, []titlePageCursor] // guarded by cacheMu
-	grandCache       map[core.RatingKey]cachedBrowse
-	facetCache       map[string]cachedFacet
-	statsCache       cachedStats
+	showEpisodes     *lru.Cache[core.RatingKey, *showEpisodes]
+	// showVersionsAbsent is when the database was last found without versions.
+	showVersionsAbsent time.Time
+	browseShuffles     map[string]browseShuffle
+	episodeWalks       *lru.Cache[episodeWalkKey, episodeWalkCursor] // guarded by cacheMu
+	titlePageWalks     *lru.Cache[titlePageScope, []titlePageCursor] // guarded by cacheMu
+	grandCache         map[core.RatingKey]cachedBrowse
+	facetCache         map[string]cachedFacet
+	statsCache         cachedStats
 
 	personMu       sync.Mutex
 	personHydrated map[int64]time.Time
@@ -737,7 +742,7 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 		staleAfter: stale, listTTL: 15 * time.Minute, yearGap: 100 * time.Millisecond, yearAhead: make(chan core.RatingKey, 256),
 		genres: map[string]map[int]string{}, listCache: map[string]listEntry{},
 		titleCache: map[core.RatingKey]cachedStoredTitle{}, countCache: map[string]cachedCount{},
-		browseCache: newBrowseCache(), airedCache: newAiredCache(), grandCache: map[core.RatingKey]cachedBrowse{}, facetCache: map[string]cachedFacet{},
+		browseCache: newBrowseCache(), showEpisodes: newShowEpisodesCache(), grandCache: map[core.RatingKey]cachedBrowse{}, facetCache: map[string]cachedFacet{},
 		episodeWalks:   lru.New(lru.Options[episodeWalkKey, episodeWalkCursor]{MaxEntries: 512}),
 		titlePageWalks: lru.New(lru.Options[titlePageScope, []titlePageCursor]{MaxEntries: 64}),
 		personHydrated: map[int64]time.Time{}, listMirrored: map[string]time.Time{}}

@@ -224,7 +224,7 @@ func (s *Service) positionalMenuPicks(profile core.QualityProfile, req core.Reso
 // or not: a named resolution tier. Every other row is listed only while a
 // file fills it.
 func fixedPositionalSlot(slot versionSlot) bool {
-	return (slot.Kind == "tier" && slot.Ordinal == 0) || slot.Kind == "resolution"
+	return core.VersionSlotSelector(slot).NamesResolution()
 }
 
 func fixedPositionalRow(v core.ReleaseVariant) bool {

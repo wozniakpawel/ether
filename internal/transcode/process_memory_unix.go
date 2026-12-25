@@ -12,8 +12,8 @@ import (
 func (p *execProcess) PeakRSSBytes() (uint64, bool) {
 	select {
 	case <-p.done:
-		if p.cmd.ProcessState != nil {
-			if usage, ok := p.cmd.ProcessState.SysUsage().(*syscall.Rusage); ok && usage.Maxrss > 0 {
+		if p.state != nil {
+			if usage, ok := p.state.SysUsage().(*syscall.Rusage); ok && usage.Maxrss > 0 {
 				n := uint64(usage.Maxrss)
 				if runtime.GOOS == "linux" {
 					n *= 1024 // Linux reports KiB; Darwin reports bytes.

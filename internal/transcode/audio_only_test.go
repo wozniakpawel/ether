@@ -377,7 +377,7 @@ func TestAudioSpoolOpenEndedRangeStreamsProgressively(t *testing.T) {
 	// Wait until the open-ended reader has already started streaming while sp.done is still false.
 	select {
 	case <-firstWrite:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("open-ended Range bytes=0- blocked waiting for sp.done")
 	}
 	// Append tail and finish while the open-ended reader is already streaming.

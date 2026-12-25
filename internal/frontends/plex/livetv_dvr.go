@@ -200,6 +200,7 @@ func (s *Server) dvrAiring(r *http.Request, q url.Values) (frontend.LiveTVProgra
 	if id == "" && strings.HasPrefix(guid, "ether://livetv/") {
 		id = strings.TrimPrefix(guid, "ether://livetv/")
 	}
+	id = s.movedProgrammeID(id)
 	now := s.now()
 	horizon := now.Add(6 * 24 * time.Hour)
 	match := func(p frontend.LiveTVProgramme) bool {

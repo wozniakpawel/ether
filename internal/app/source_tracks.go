@@ -54,8 +54,9 @@ func (s subtitleSurface) ProjectSourceTracks(ctx context.Context, request fronte
 		Remembered: remembered, Languages: rules.SubtitleLanguages, UnderstoodAudio: understood,
 		Preferences: subtitles.Preferences{Mode: rules.SubtitleMode, Style: rules.SubtitleStyle}, Streams: info.Streams}
 	deadline := request.BackgroundUntil
+	p.AtStart = request.AtStart
 	if !request.RequestedAt.IsZero() {
-		p.AtStart, p.Foreground = true, true
+		p.AtStart, p.Foreground, p.RequestedAt = true, true, request.RequestedAt
 		deadline = frontend.StartupTrackDeadline(request.RequestedAt, request.SourceOpenedAt)
 	}
 	if request.Access.Protocol == "plex" {
@@ -66,7 +67,7 @@ func (s subtitleSurface) ProjectSourceTracks(ctx context.Context, request fronte
 	checkCtx := ctx
 	if len(tracks) != 0 && !deadline.IsZero() {
 		var cancel context.CancelFunc
-		checkCtx, cancel = context.WithDeadline(ctx, deadline)
+		checkCtx, cancel = context.WithDeadline(ctx, subtitles.StartupSearchDeadline(deadline, request.RequestedAt, time.Now()))
 		defer cancel()
 	}
 	tracks = slices.DeleteFunc(tracks, func(track core.StreamInfo) bool {
@@ -139,6 +140,20 @@ func (a *App) prepareDetailTracks(title *core.Title, user *core.User, caps core.
 				break
 			}
 		}
+	})
+}
+
+// beginPlayTracks starts the subtitle search of a Play before its queue and menu
+// are written, which can take seconds on a busy server. They join the search.
+func (a *App) beginPlayTracks(title *core.Title, user *core.User, caps core.ClientCaps, rel core.Release, info core.MediaInfo) {
+	if a.subtitles == nil || !a.subtitles.Enabled() || title == nil || user == nil || caps.ClientID == "" {
+		return
+	}
+	a.background.Start(func(ctx context.Context) {
+		subtitleSurface{app: a, surface: string(caps.Protocol)}.ProjectSourceTracks(ctx, frontend.SourceTrackRequest{
+			Access: frontend.SessionAccess{Viewer: user, Device: frontend.Device{ID: caps.ClientID}, Protocol: frontend.Protocol(caps.Protocol)},
+			Title:  title, Media: info, ReleaseID: rel.ID, ReleaseName: rel.Name, AtStart: true, SuppressAutomaticSelection: true,
+		})
 	})
 }
 

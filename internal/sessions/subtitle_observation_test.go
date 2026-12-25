@@ -17,7 +17,10 @@ type fencedPlayback struct {
 	fenceCalls int
 	fenceErr   error
 	progress   int
+	audio      int // told by SetDirectAudio
 }
+
+func (f *fencedPlayback) SetDirectAudio(_ string, stream int) { f.audio = stream }
 
 func (f *fencedPlayback) WithSourceSelection(_ context.Context, id, _ string, fn func(core.MediaInfo) error) error {
 	f.fenceCalls++
@@ -145,7 +148,7 @@ func TestAudioOnlyChangesLeaveAutomaticSubtitleEligible(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 			db := store.OpenTest(t)
-			b, _, access, sid := subtitleObservationBroker(t, db)
+			b, fp, access, sid := subtitleObservationBroker(t, db)
 			audio, off := 3, -1
 			if name == "audio command" {
 				if err := b.Command(ctx, access.Viewer, sid, frontend.Command{Kind: frontend.CommandSetAudio, StreamIndex: 99}); !errors.Is(err, core.ErrNotAvailable) {
@@ -182,6 +185,9 @@ func TestAudioOnlyChangesLeaveAutomaticSubtitleEligible(t *testing.T) {
 			live := check(false)
 			if name != "audio command" && (live.Options.AudioStream != audio || live.Options.SubtitleStream != off) {
 				t.Fatalf("observed tracks: audio=%d subtitle=%d", live.Options.AudioStream, live.Options.SubtitleStream)
+			}
+			if name != "audio command" && fp.audio != audio {
+				t.Fatalf("playback goes on with track %d when a copy breaks, the app plays %d", fp.audio, audio)
 			}
 
 			if name == "audio command" {

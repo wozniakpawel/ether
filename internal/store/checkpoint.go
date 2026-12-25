@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -154,11 +155,63 @@ func walCheckpoint(ctx context.Context, conn *sql.Conn, mode string) (busy, logF
 	default:
 		return 0, 0, 0, fmt.Errorf("wal checkpoint %s: unknown mode", mode)
 	}
+	began := time.Now()
 	err = conn.QueryRowContext(ctx, query).Scan(&busy, &logFrames, &checkpointed)
 	if err != nil {
-		err = fmt.Errorf("wal checkpoint %s: %w", mode, err)
+		return busy, logFrames, checkpointed, fmt.Errorf("wal checkpoint %s: %w", mode, err)
 	}
-	return busy, logFrames, checkpointed, err
+	if mode == "PASSIVE" && busy == 0 && logFrames >= 0 {
+		var again, frames, copied int
+		if err := conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(NOOP)`).Scan(&again, &frames, &copied); err != nil {
+			return busy, logFrames, checkpointed, fmt.Errorf("wal checkpoint NOOP: %w", err)
+		}
+		connGate(conn).noteCheckpoint(frames, copied, began)
+	}
+	return busy, logFrames, checkpointed, nil
+}
+
+// noteCheckpoint keeps count of the frames that a checkpoint has copied into the
+// database file without a sync. SQLite syncs the file at the end of a copy only if
+// the copy has reached the end of the WAL and nobody has committed meanwhile. It
+// counts the frames as copied all the same, and the next checkpoint that does reach
+// the end syncs them all. So a WAL with nothing left to copy is on the disk, and one
+// with a tail may have everything up to there still to sync.
+func (g *writeGate) noteCheckpoint(frames, copied int, began time.Time) {
+	if g == nil {
+		return
+	}
+	salt, known := walSalt(g.walPath())
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	added := copied - g.walCopied
+	if added < 0 || !known || salt != g.walSalt { // the WAL has begun again from the top
+		added = copied
+		if g.walHold == nil {
+			g.walTailRefusals = 0
+		}
+	}
+	g.walCopied, g.walSalt = copied, salt
+	if !g.walTailCopy && began.Sub(g.walTailLast) <= reclaimTailPause {
+		g.walTailLast, g.walTailCopy = time.Now(), true // a copy is no pause, however long the disk needs
+	}
+	if copied >= frames {
+		g.walUnsynced, g.walSinceSync = 0, 0
+	} else {
+		g.walUnsynced += added
+		g.walSinceSync += added
+	}
+}
+
+// walSalt reads from the WAL's header the number that SQLite changes each time it
+// begins the WAL again from the top.
+func walSalt(wal string) (salt [8]byte, known bool) {
+	f, err := os.Open(wal)
+	if err != nil {
+		return salt, false
+	}
+	defer f.Close()
+	_, err = f.ReadAt(salt[:], 16)
+	return salt, err == nil
 }
 
 // ErrCheckpointBusy means SQLite reported that the TRUNCATE checkpoint
@@ -335,7 +388,8 @@ func checkpointLargeWAL(ctx context.Context, db *sql.DB) (walProgress, error) {
 	// The callers found the file large. It is cut also when few of its frames,
 	// or none, are in use.
 	if state.pending == 0 {
-		done, _, err := tryReclaimWAL(ctx, conn, state.frameBytes)
+		connGate(conn).syncCopied()
+		done, _, err := tryReclaimWAL(ctx, conn, state.frameBytes, 0, nil)
 		if done || err != nil {
 			return walProgress{}, err
 		}
@@ -343,16 +397,123 @@ func checkpointLargeWAL(ctx context.Context, db *sql.DB) (walProgress, error) {
 	return state, nil
 }
 
-// maxReclaimTail bounds how much checkpoint I/O can run under the writer
-// fence after PASSIVE has copied the WAL.
-const maxReclaimTail = 256 << 10
+// A truncate writes and syncs under the writer fence what is left, and everybody who
+// saves waits for that. So nothing is: PASSIVE copies the WAL, syncCopied syncs what
+// it could not, and only then is the turn taken, for the commits that came meanwhile
+// (the tail). With a tail the attempt gives way and the copy runs again. Only where
+// commits come so steadily that this has failed reclaimTailTries times in a row may
+// the truncate take the tail along, if it is no more than maxReclaimTail.
+//
+// Whoever writes more than that during every copy must not hold up bulk writers and
+// the steps of an update for good. From reclaimTailWait on, counted from the first
+// refusal in a row, the bound doubles every reclaimTailStep up to reclaimTailMost.
+// There it stays until the row is reclaimTailEnd long; then it doubles on, up to
+// reclaimTailLast. Nobody who saves writes that much during one copy; a bulk writer
+// that doesn't wait for the hold may, hundreds of megabytes, and taking those along
+// would hold everybody for longer than any hold lasts. A row ends with a truncate, and when for reclaimTailPause neither a
+// copy nor an attempt was made; a tail that grows doesn't begin it anew. Half of what
+// went through is where the next hold begins (walTailAllow), for an update has dozens
+// of them, and forgotten after reclaimQuiet.
+//
+// So the longest turn before reclaimTailEnd is the disk's time for 4 MB of scattered
+// pages: about 7 seconds on a hard disk with 150 accesses a second, and 27 after it.
+const (
+	maxReclaimTail   = 256 << 10
+	reclaimTailTries = 5
+	reclaimTailWait  = time.Minute
+	reclaimTailStep  = 15 * time.Second
+	reclaimTailMost  = 4 << 20
+	reclaimTailEnd   = 10 * time.Minute
+	reclaimTailLast  = 16 << 20
+	reclaimTailPause = 10 * time.Second
+	reclaimQuiet     = 10 * time.Minute
+)
+
+// Readers that follow one another without a gap leave no moment without one. Once
+// everything is copied, new ones no longer use the WAL, so a truncate that waits a
+// little with the turn held gets rid of the last. It does so for readerPatience, after
+// reclaimTailWait, and seldom: one long read can't be waited out.
+const (
+	readerPatience  = time.Second
+	readerPauseMost = 5 * time.Minute
+)
+
+// refusedLocked notes that a truncate gave way, and returns for how long that has gone
+// on without a break.
+func (g *writeGate) refusedLocked(now time.Time) time.Duration {
+	if now.Sub(g.walTailLast) > reclaimTailPause {
+		g.walTailRefusals = 0
+	}
+	if g.walTailRefusals++; g.walTailRefusals == 1 {
+		g.walTailSince = now
+		g.walReaderNext, g.walReaderPause = time.Time{}, reclaimTailStep
+	}
+	g.walTailLast, g.walTailCopy = now, false
+	return now.Sub(g.walTailSince)
+}
+
+// truncateLeavesWork decides that with the turn held. rest is what the truncate would
+// write or sync.
+func (g *writeGate) truncateLeavesWork(tailFrames int, frameBytes int64) (rest int64, refuse bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if tailFrames <= 0 {
+		return 0, false
+	}
+	now := time.Now()
+	if now.Sub(g.walTailLast) > reclaimQuiet {
+		g.walTailAllow = 0
+	}
+	refused := g.refusedLocked(now)
+	rest = int64(tailFrames+g.walUnsynced) * frameBytes
+	if g.walTailAllow == 0 && refused < reclaimTailWait {
+		return rest, g.walTailRefusals <= reclaimTailTries || rest > maxReclaimTail
+	}
+	asked := rest
+	if refused >= reclaimTailEnd {
+		// On a disk that can't be synced the count only grows. SQLite's own sync tells
+		// then what is wrong, or that nothing is.
+		asked = int64(tailFrames) * frameBytes
+	}
+	return rest, asked > reclaimTailBound(g.walTailAllow, refused)
+}
+
+// reclaimTailBound is what a truncate may take along when it has given way for refused.
+func reclaimTailBound(allow int64, refused time.Duration) int64 {
+	if refused >= reclaimTailEnd {
+		return min(int64(reclaimTailMost)<<min((refused-reclaimTailEnd)/reclaimTailStep, 32), reclaimTailLast)
+	}
+	if allow == 0 {
+		allow, refused = maxReclaimTail, refused-reclaimTailWait
+	}
+	return min(allow<<min(refused/reclaimTailStep, 32), reclaimTailMost)
+}
+
+// readerWait is how long a truncate may wait now for readers to end, usually not at
+// all. It counts the attempt as refused if a reader is what stands in the way.
+func (g *writeGate) readerWait(readers bool) time.Duration {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	if readers {
+		g.refusedLocked(now)
+	}
+	if _, announced := g.longReadLocked(); announced != "" || g.walTailRefusals == 0 ||
+		now.Sub(g.walTailLast) > reclaimTailPause || now.Sub(g.walTailSince) < reclaimTailWait || now.Before(g.walReaderNext) {
+		return 0
+	}
+	g.walReaderNext = now.Add(g.walReaderPause)
+	g.walReaderPause = min(2*g.walReaderPause, readerPauseMost)
+	return readerPatience
+}
 
 // The fence prevents an in-process writer from appending frames between the
-// NOOP check and TRUNCATE. Give up if writers have added a large tail, but
-// permit a short commit in that gap so steady foreground writes don't keep
-// chunk writers held indefinitely. A reader or external writer wins
-// immediately because SQLite's busy handler is off during the attempt.
-func tryReclaimWAL(ctx context.Context, conn *sql.Conn, frameBytes int64) (truncated, blocked bool, err error) {
+// NOOP check and TRUNCATE. A reader or external writer wins
+// immediately because SQLite's busy handler is off during the attempt, unless wait
+// says for how long it may be on. line, if any, is the context in which the attempt may
+// stand in the line for the turn: the reclaimer's, whose copy has come to the end, so
+// that there is one place in it at most, given up when the hold ends.
+func tryReclaimWAL(ctx context.Context, conn *sql.Conn, frameBytes int64, wait time.Duration, line context.Context) (truncated, blocked bool, err error) {
 	gate := connGate(conn)
 	if gate == nil {
 		return false, false, nil
@@ -366,21 +527,47 @@ func tryReclaimWAL(ctx context.Context, conn *sql.Conn, frameBytes int64) (trunc
 		}
 	}()
 	if !gate.tryAcquire() {
-		return false, false, nil
+		// Somebody has the turn. Where one long turn follows the other, that is so every
+		// time: it counts as refused, and after reclaimTailWait the truncate stands in the
+		// line, among those who save. What it finds then is judged as always.
+		gate.mu.Lock()
+		refused := gate.refusedLocked(time.Now())
+		gate.mu.Unlock()
+		if line == nil || refused < reclaimTailWait {
+			return false, false, nil
+		}
+		if err := gate.acquire(line); err != nil {
+			if line.Err() != nil || IsDatabaseWriteContention(err) {
+				err = nil // the hold is over, or the turn before is a very long one
+			}
+			return false, false, err
+		}
+		gate.mu.Lock()
+		gate.holder = "wal truncate"
+		gate.mu.Unlock()
 	}
 	// This release measures the WAL for held chunk turns (wal_hold.go) but
 	// is not an event for the reclaimer, whose own truncate this may be: a
 	// truncate that a reader stopped would otherwise run again at once.
 	defer gate.releaseTurn(false)
 	busy, frames, copied, err := walCheckpoint(ctx, conn, "NOOP")
-	if err != nil || busy != 0 || frames < 0 || int64(frames-copied)*frameBytes > maxReclaimTail {
+	if err != nil || busy != 0 || frames < 0 {
 		return false, false, err
+	}
+	rest, refuse := gate.truncateLeavesWork(frames-copied, frameBytes)
+	if refuse {
+		return false, false, nil
+	}
+	if wait > 0 {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA busy_timeout=%d`, wait.Milliseconds())); err != nil {
+			return false, false, err
+		}
 	}
 	busy, _, _, err = walCheckpoint(context.WithValue(ctx, checkpointFenceKey{}, gate), conn, "TRUNCATE")
 	if err != nil || busy != 0 {
 		return false, err == nil && busy != 0, err
 	}
-	gate.truncatedWAL()
+	gate.truncatedWAL(rest)
 	return true, false, nil
 }
 

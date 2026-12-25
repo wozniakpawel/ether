@@ -8,4 +8,5 @@ var (
 	_ core.Prewarmer                = (*Manager)(nil)
 	_ core.ChannelPreparer          = (*Manager)(nil)
 	_ core.PlaybackDecisionRecorder = (*Manager)(nil)
+	_ core.DirectAudioRecorder      = (*Manager)(nil)
 )

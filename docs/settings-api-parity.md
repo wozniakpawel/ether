@@ -64,6 +64,7 @@ owns it.
 | `ETHER_PUBLIC_URL`, `ETHER_PUBLISHED_ADDRESSES`, `ETHER_PLEX_LAN_VIEWER_ID`, `ETHER_PLEX_SHOW_UNWATCHED_EPISODE_COUNTS` | `plex`, frontend settings, and server connection status. The saved address list can be changed for use when the public URL override is removed. |
 | `ETHER_JELLYFIN_CUSTOM_CSS`, `ETHER_JELLYFIN_WEB_THEME` | Jellyfin frontend settings. |
 | `ETHER_MAINTENANCE_START`, `ETHER_MAINTENANCE_END` | `config/updates` maintenance hours. |
+| `ETHER_PLEX_MEDIA_DIR` | `transcode.plexMediaDir`. The Media folder of a Plex server that indexes the same files, mounted read-only. Local files use the seek previews stored there. |
 | `ETHER_SEEK_PREVIEWS`, `ETHER_PREFER_DIRECT_VERSIONS` | `transcode.seekPreviews` and `resolver.preferDirectVersions`. |
 | `ETHER_USENET_STAGED_HEALTH`, `ETHER_USENET_SERVE_ARTICLE_PREFIX`, `ETHER_RELEASE_BLOCKLIST_URLS`, `ETHER_RELEASE_HEALTH_HUB_URL`, `ETHER_RELEASE_HEALTH_DEFAULTS` | `config/usenet` includes release health configuration and a separate environment status block for hub and list defaults. |
 | `ETHER_ARR_INTEGRATIONS`, `ETHER_USENET_PROVIDERS`, `ETHER_DEBRID_PROVIDERS`, `ETHER_SOURCES_FILE` | Dedicated Arr routes and Usenet, debrid and indexer settings. Declared rows are visible with secrets masked. Change a declared row at its source. Owner-managed rows use the normal save routes. |
@@ -74,7 +75,7 @@ owns it.
 | `ETHER_TMDB_BASE_URL`, `ETHER_TVDB_BASE_URL`, `ETHER_MDBLIST_BASE_URL`, `ETHER_CINEMETA_URL` | `GET /metadata/sources` shows endpoint overrides. These deployment-level endpoint mappings have no write endpoint. |
 | `ETHER_TRAKT_CLIENT_ID`, `ETHER_TRAKT_CLIENT_SECRET`, `ETHER_SIMKL_CLIENT_ID`, `ETHER_SIMKL_CLIENT_SECRET` | `config/trakt` and `config/simkl`. Owner credentials use the same validation as Console writes. |
 | `ETHER_OPENSUBTITLES_API_KEY`, `ETHER_OPENSUBTITLES_USERNAME`, `ETHER_OPENSUBTITLES_PASSWORD`, `ETHER_SUBDL_API_KEY`, `ETHER_SUBSOURCE_API_KEY`, `ETHER_INTRODB_API_KEY`, `ETHER_SKIPDB_API_KEY` | `config/opensubtitles`, `config/subdl`, `config/subsource`, and `config/markers`. |
-| `ETHER_AI_BASE_URL`, `ETHER_AI_MODEL`, `ETHER_AI_API_KEY`, `ETHER_AI_API_KEY_FILE`, `ETHER_LLM_API_KEY`, `ETHER_LLM_SPEECH_API_KEY` | `config/llm` edits the saved provider and speech settings. The built-in AI defaults are applied through their existing default or lock rules. |
+| `ETHER_AI_BASE_URL`, `ETHER_AI_MODEL`, `ETHER_AI_API_KEY`, `ETHER_AI_API_KEY_FILE`, `ETHER_LLM_API_KEY`, `ETHER_LLM_SPEECH_API_KEY`, `ETHER_AI_ANSWER_TOKENS` | `config/llm` edits the saved provider, answer limit and speech settings. The built-in AI defaults are applied through their existing default or lock rules. |
 | `ETHER_SIGN_IN_PROVIDERS` | `GET/PUT /viewers/sign-in-providers` shows the sign-in mapping and whether it is owned by the deployment. |
 | `ETHER_VIEWER_TAGS` | Startup applies these tag rules to viewers. Use `GET/PUT /safety/policies/{id}` for saved tag rules. |
 | `ETHER_PLUGIN_<ID>_<FIELD>` | An installed plugin's settings use its plugin resource endpoints. A deployment-provided field retains its precedence. |

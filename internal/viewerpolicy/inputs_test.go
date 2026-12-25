@@ -84,7 +84,8 @@ func TestPolicyEpochMovesOnlyForRevokingWrites(t *testing.T) {
 	// either (PostgreSQL statement triggers used to fire regardless).
 	check("no-op guide and favorites writes", false, `DELETE FROM livetv_programmes WHERE source_id='none'`,
 		`UPDATE favorites_items SET added_at=1 WHERE viewer_id=-1`, `DELETE FROM safety_policies WHERE user_id=-1`)
-	check("a programme replaced", true, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES('s','c',1,2,'{}')`)
+	// The import of a guide advances the epoch itself, once for all its rows.
+	check("a programme replaced", false, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES('s','c',1,2,'{}')`)
 
 	blocked := viewerpolicy.Inputs{}
 	blocked.Field("genre", "Horror")

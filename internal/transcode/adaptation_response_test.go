@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -270,52 +271,55 @@ func TestTimelineSeparatesAdjacentClampRates(t *testing.T) {
 
 func TestCanceledRenditionDemandCannotSteerEncoder(t *testing.T) {
 	for _, init := range []bool{false, true} {
+		// Held time: the request also ends by itself, after segmentTimeout.
 		t.Run(fmt.Sprint("init=", init), func(t *testing.T) {
-			s, now := adaptationModel(t, core.ProtocolHLS)
-			s.container = ContainerFMP4
-			s.done = []map[int]bool{{}, {}}
-			s.changed = make(chan struct{})
-			s.m.opts.segmentTimeout = time.Second
-			s.total = 30
-			s.endSeg = -1
-			entered := make(chan struct{})
-			var once sync.Once
-			s.goodput.clock = func() time.Time { once.Do(func() { close(entered) }); return *now }
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
-			ended := make(chan struct{})
-			go func() {
-				defer close(ended)
-				if init {
-					s.serveInit(httptest.NewRecorder(), req, 1)
-				} else {
-					s.serveSegment(httptest.NewRecorder(), req, 1, 1)
+			synctest.Test(t, func(t *testing.T) {
+				s, now := adaptationModel(t, core.ProtocolHLS)
+				s.container = ContainerFMP4
+				s.done = []map[int]bool{{}, {}}
+				s.changed = make(chan struct{})
+				s.m.opts.segmentTimeout = time.Second
+				s.total = 30
+				s.endSeg = -1
+				entered := make(chan struct{})
+				var once sync.Once
+				s.goodput.clock = func() time.Time { once.Do(func() { close(entered) }); return *now }
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				req := httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx)
+				ended := make(chan struct{})
+				go func() {
+					defer close(ended)
+					if init {
+						s.serveInit(httptest.NewRecorder(), req, 1)
+					} else {
+						s.serveSegment(httptest.NewRecorder(), req, 1, 1)
+					}
+				}()
+				select {
+				case <-entered:
+				case <-time.After(10 * time.Second):
+					t.Fatal("request did not reach dwell")
 				}
-			}()
-			select {
-			case <-entered:
-			case <-time.After(time.Second):
-				t.Fatal("request did not reach dwell")
-			}
-			s.mu.Lock()
-			want := s.wantTrack
-			s.mu.Unlock()
-			if want != 0 {
-				t.Errorf("pending probe changed encoder demand to %d", want)
-			}
-			cancel()
-			select {
-			case <-ended:
-			case <-time.After(time.Second):
-				t.Fatal("canceled request leaked")
-			}
-			s.mu.Lock()
-			want = s.wantTrack
-			s.mu.Unlock()
-			if want != 0 {
-				t.Fatalf("canceled request left track%d selected", want)
-			}
+				s.mu.Lock()
+				want := s.wantTrack
+				s.mu.Unlock()
+				if want != 0 {
+					t.Errorf("pending probe changed encoder demand to %d", want)
+				}
+				canceled := time.Now()
+				cancel()
+				<-ended
+				if waited := time.Since(canceled); waited != 0 {
+					t.Fatalf("canceled request went on for %s", waited)
+				}
+				s.mu.Lock()
+				want = s.wantTrack
+				s.mu.Unlock()
+				if want != 0 {
+					t.Fatalf("canceled request left track%d selected", want)
+				}
+			})
 		})
 	}
 }

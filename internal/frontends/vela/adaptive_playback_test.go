@@ -1,9 +1,11 @@
 package vela
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -53,7 +55,7 @@ func TestAdaptivePlanReportsPreferredRendition(t *testing.T) {
 
 func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 	const reportedTitle = "000000000000000100038d7ea4cf6b8a"
-	for _, route := range []string{"fresh", "resume_source", "source_below_4k", "remembered_choice", "original", "original_switch", "original_version", "original_no_hls", "original_hdr", "original_local_copy", "original_no_transcoding", "original_gate_error", "original_gate_recovers", "original_auto", "original_stall", "original_windows"} {
+	for _, route := range []string{"fresh", "resume_source", "source_below_4k", "remembered_choice", "original", "original_switch", "original_version", "original_no_hls", "original_hdr", "original_local_copy", "original_no_transcoding", "original_gate_error", "original_gate_recovers", "original_auto", "original_stall", "original_waits", "original_windows", "original_windows_slow", "original_windows_kept", "original_windows_start", "original_windows_hiccup", "original_windows_failed", "original_windows_failed_no_hls"} {
 		t.Run(route, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -156,7 +158,7 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				c["device"].(object)["platform"] = "ios"
 				c["originalPlayback"] = object{"version": 1, "range": true, "demuxContainers": []string{"mkv"}, "videoDecoders": []string{"h264"}, "audioDecoders": []string{"truehd", "aac"}}
 			}
-			if route == "original_windows" {
+			if strings.HasPrefix(route, "original_windows") {
 				c["device"].(object)["platform"] = "windows"
 				delete(c, "features")
 			}
@@ -188,7 +190,7 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				defer s.mu.Unlock()
 				paths := s.outputSnapshot().plan["paths"].([]object)
 				for _, path := range paths {
-					if route == "original_windows" || path["transport"] != "hls" || path["adaptive"] == true {
+					if strings.HasPrefix(route, "original_windows") || path["transport"] != "hls" || path["adaptive"] == true {
 						continue
 					}
 					why, _ := path["adaptiveUnavailable"].(object)
@@ -199,22 +201,100 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				return paths
 			}
 			paths := assertPaths()
-			if route == "original_windows" {
+			if strings.HasPrefix(route, "original_windows") {
+				// These apps and Vela for Mac do not adapt themselves. They get a fixed quality.
 				s.mu.Lock()
-				s.qualityRungs = map[string]string{"quality-720p": "720p"}
-				s.plan["paths"] = append(s.plan["paths"].([]object), object{
-					"id": "quality-720p", "kind": "transcode", "transport": "hls", "readiness": "on-demand",
-					"quality": qualityTarget(output.rungs[1]),
-				})
+				s.qualityRungs = map[string]string{"quality-720p": "720p", "quality-480p": "480p"}
+				for _, rung := range output.rungs[1:] {
+					s.plan["paths"] = append(s.plan["paths"].([]object), object{
+						"id": "quality-" + rung.ID, "kind": "transcode", "transport": "hls", "readiness": "on-demand",
+						"quality": qualityTarget(rung),
+					})
+				}
+				s.canHandoff = route != "original_windows_kept"
 				s.mu.Unlock()
-				for n, state := range []string{"buffering", "playing", "buffering", "playing", "buffering"} {
-					call(i.observe, object{"sourceGeneration": 1, "seekGeneration": 1, "sequence": n + 1,
-						"positionSeconds": 257 + n, "state": state, "selectedPathId": "primary"})
+				if route == "original_windows_start" || route == "original_windows_hiccup" {
+					// The film needs five seconds for its first bytes, or it stops
+					// once, and the player has measured next to nothing meanwhile.
+					states := []string{"buffering", "buffering"}
+					if route == "original_windows_hiccup" {
+						states = []string{"buffering", "playing", "buffering", "playing"}
+					}
+					for n, state := range states {
+						if n > 0 {
+							s.mu.Lock()
+							d := &s.directDelivery
+							for _, at := range []*time.Time{&d.buffering, &d.previousBuffer, &d.stalls[1], &d.stalls[2], &d.observed} {
+								if !at.IsZero() {
+									*at = at.Add(-2500 * time.Millisecond * time.Duration(3-min(n, 2)))
+								}
+							}
+							s.mu.Unlock()
+						}
+						observation := object{"sourceGeneration": 1, "seekGeneration": 1, "sequence": n + 1, "positionSeconds": 90, "state": state, "selectedPathId": "primary"}
+						if state == "buffering" {
+							observation["throughputBps"] = 400000
+						}
+						call(i.observe, observation)
+					}
+					if path := selectedPlaybackPath(s.plan, assertPaths()); path["id"] != "primary" || len(requests) != 1 {
+						t.Fatalf("the film goes on as %s for good", path["id"])
+					}
+					return
+				}
+				if strings.HasPrefix(route, "original_windows_failed") {
+					// The player gives up while it has measured next to nothing.
+					// It keeps the film's own picture where that is possible.
+					want := "fallback-hls"
+					if route == "original_windows_failed_no_hls" {
+						want = "quality-480p"
+						s.mu.Lock()
+						for _, path := range s.plan["paths"].([]object) {
+							if path["id"] == "fallback-hls" {
+								path["readiness"] = "unavailable"
+							}
+						}
+						s.mu.Unlock()
+					}
+					call(i.observe, object{"sourceGeneration": 1, "seekGeneration": 1, "sequence": 1, "positionSeconds": 257, "state": "buffering", "selectedPathId": "primary",
+						"throughputBps": 400000, "error": object{"class": "decoder", "message": "no decoder"}})
+					if path := selectedPlaybackPath(s.plan, assertPaths()); path["id"] != want {
+						t.Fatalf("the film goes on as %s, want %s", path["id"], want)
+					}
+					return
+				}
+				var log bytes.Buffer
+				defer slog.SetDefault(slog.Default())
+				slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+				for n, state := range []string{"buffering", "playing", "buffering", "playing", "buffering", "playing", "buffering"} {
+					if s.source != 1 {
+						break
+					}
+					observation := object{"sourceGeneration": 1, "seekGeneration": 1, "sequence": n + 1,
+						"positionSeconds": 257 + n, "state": state, "selectedPathId": "primary"}
+					if route == "original_windows_slow" {
+						// A player that waits for bytes measures next to nothing.
+						observation["throughputBps"] = 400000
+					}
+					call(i.observe, observation)
+				}
+				if route == "original_windows_kept" {
+					if len(requests) != 1 || strings.Count(log.String(), "not stepped down") != 1 || !strings.Contains(log.String(), "conversion is off") {
+						t.Fatalf("%d requests, log %s", len(requests), log.String())
+					}
+					return
+				}
+				want, at := "quality-720p", 261*time.Second
+				if route == "original_windows_slow" {
+					want = "quality-480p"
+				}
+				if !strings.Contains(log.String(), "stepped down") {
+					t.Fatalf("a step down left no line in the log: %s", log.String())
 				}
 				req := requests[len(requests)-1]
 				path := selectedPlaybackPath(s.plan, assertPaths())
-				if len(requests) != 2 || req.AdaptiveHLS || !req.ReencodeVideo || req.Position != 261*time.Second ||
-					path["id"] != "quality-720p" || s.source != 2 || s.seek != 2 {
+				if len(requests) != 2 || req.AdaptiveHLS || !req.ReencodeVideo || req.Position != at ||
+					path["id"] != want || s.source != 2 || s.seek != 2 {
 					t.Fatalf("fixed HLS handoff: %+v, %s, %d/%d", req, path["id"], s.source, s.seek)
 				}
 				return
@@ -354,6 +434,28 @@ func TestVelaAdaptivePlaybackPaths(t *testing.T) {
 				if s.source != 2 || s.seek != 2 || len(requests) != 2 || requests[1].Format != frontend.StreamDirect {
 					t.Fatalf("version change: %+v, %d/%d", requests, s.source, s.seek)
 				}
+			}
+			if route == "original_waits" {
+				// Ether waits 20 s for the server that refused a read. The player
+				// has nothing to play in that time and loses its patience.
+				s.sourceWaits(true)
+				for n := range 5 {
+					s.mu.Lock()
+					s.directDelivery.observed = time.Now().Add(-5 * time.Second)
+					if !s.directDelivery.buffering.IsZero() {
+						s.directDelivery.buffering = s.directDelivery.buffering.Add(-5 * time.Second)
+					}
+					s.mu.Unlock()
+					observation := object{"sourceGeneration": 1, "seekGeneration": 1, "sequence": n + 1, "positionSeconds": 257, "state": "buffering", "selectedPathId": paths[0]["id"]}
+					if n == 4 {
+						observation["error"] = object{"class": "transient", "message": "Core startup made no byte, packet or PCM progress for 8 seconds"}
+					}
+					call(i.observe, observation)
+				}
+				if path := selectedPlaybackPath(s.plan, assertPaths()); hlsStarts() != 0 || path["id"] != paths[0]["id"] || !s.directDelivery.buffering.IsZero() || s.directDelivery.stalls != [3]time.Time{} {
+					t.Fatalf("the original was given up while Ether waited: %+v, %+v", path, s.directDelivery)
+				}
+				return
 			}
 			if route == "original_auto" || route == "original_stall" || route == "original_version" {
 				if !strings.Contains(initial.Body.String(), `"serverHandoff":"pending"`) || s.plan["serverHandoff"] != "pending" {

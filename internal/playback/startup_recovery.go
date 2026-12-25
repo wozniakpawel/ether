@@ -87,6 +87,7 @@ func (m *Manager) checkStartupStarvation(s *session, g *generation, b core.Recov
 		_, err := m.failoverWith(ctx, s, g, b.Position, failoverOpts{
 			reason: "source stalled before first playable media",
 			down:   true, startup: true, stopOnFailure: true, followPlayer: true,
+			hangingFile: g.ownFile() && blocked >= startupStallEvidence,
 		})
 		if err != nil && !errors.Is(err, errRequireRemux) {
 			if !m.startupHasOutput(s) {

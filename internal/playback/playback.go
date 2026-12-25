@@ -55,6 +55,8 @@ type Deps struct {
 	CheckResolution        func(context.Context, *core.Resolution) error
 	AugmentMedia           func(context.Context, *core.Title, *core.User, *core.Resolution, core.MediaSource, *core.MediaInfo) // synchronous enrichment before publishing a generation
 	OnDetailTracks         func(*core.Title, *core.User, core.ClientCaps, core.Release, core.MediaInfo)
+	// OnPlayTracks reports the file of a Plex Play as soon as its tracks are known.
+	OnPlayTracks func(*core.Title, *core.User, core.ClientCaps, core.Release, core.MediaInfo)
 	// NativeProbe, when set, reads stream parameters straight from the
 	// source's container headers before falling back to Transcoder.Probe.
 	// It must return an error unless every decision-relevant field is
@@ -1280,6 +1282,10 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 	}
 	arrived, play := m.now(), !preroll && (!deferSupersession || playRequested)
 	recordRefusal := play || core.ExplicitPlay(ctx) || core.IsPlaybackDelivery(ctx)
+	if starts, ok := m.deps.Transcoder.(interface{ PlayStarts() func() }); ok && core.ExplicitPlay(ctx) &&
+		!core.SpeculativeIndexerWork(ctx) && !core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx) {
+		defer starts.PlayStarts()()
+	}
 	// A new Auto start must revisit local files after a passive preparation
 	// or a stopped session. A paused seek or resume can reuse its source.
 	recheckLocal := recordRefusal && !core.DiscNavigation(ctx) &&
@@ -1828,7 +1834,10 @@ func (m *Manager) runFlight(ctx context.Context, f *flight, fk flightKey, user *
 		delete(m.flights, fk)
 		var cooldown *core.PlaybackCooldownError
 		if errors.As(err, &cooldown) && m.now().Before(cooldown.Until) && fk.id.clientID != "" &&
-			!fk.detail && !f.preroll && (f.playRequest || !f.attemptAt.IsZero()) {
+			!fk.detail && !f.preroll && (f.playRequest || !f.attemptAt.IsZero()) &&
+			// A source that names no time lets a viewer ask again soon. The long
+			// wait is what background work was told, and must not hold a Play.
+			(!cooldown.Assumed || cooldown.Until.Sub(m.now()) <= time.Minute) {
 			if m.cooldownFailures == nil {
 				m.cooldownFailures = lru.New(lru.Options[flightKey, *core.PlaybackCooldownError]{MaxEntries: 512})
 			}
@@ -3286,6 +3295,9 @@ func (m *Manager) SetVelaOpeningDecisionContext(ctx context.Context, id string, 
 			// pass a zero-value Decision beyond the kind.
 			s.decisionVideoCopy, s.decisionAudioCopy = hasVideo, true
 			s.transcodeNodeID = ""
+			if d.AudioStream > 0 {
+				s.directAudio = &d.AudioStream // the newest word on it
+			}
 		}
 		if d.Kind == core.DecisionRemux || d.Kind == core.DecisionTranscode {
 			s.requiresRemux = false

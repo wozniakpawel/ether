@@ -341,19 +341,21 @@ func TestPostgresLiveness(t *testing.T) {
 	// b crashes: it stops heartbeating but its row stays.
 	bID := b.Self().ID
 	b.halt()
+	// The time a query takes counts towards a node's age, so a slow query can
+	// see b expired a moment before a fast one does. Wait until both reads agree.
 	waitFor(t, "b expires", 5*time.Second, func() bool {
+		all, err := a.AllNodes(context.Background())
+		if err != nil || len(all) != 2 {
+			return false
+		}
+		for _, n := range all {
+			if n.ID == bID && (n.Live || n.Leader) {
+				return false
+			}
+		}
 		ns, err := a.Nodes(context.Background())
 		return err == nil && len(ns) == 1 && ns[0].ID == a.Self().ID
 	})
-	all, err := a.AllNodes(context.Background())
-	if err != nil || len(all) != 2 {
-		t.Fatalf("all %+v %v", all, err)
-	}
-	for _, n := range all {
-		if n.ID == bID && (n.Live || n.Leader) {
-			t.Fatalf("dead node reported live/leader: %+v", n)
-		}
-	}
 	waitFor(t, "a leads alone", 5*time.Second, a.IsLeader)
 
 	// A clean leave removes the row.

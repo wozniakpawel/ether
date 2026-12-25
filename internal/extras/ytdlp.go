@@ -24,6 +24,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 )
 
@@ -796,7 +797,7 @@ func (d *Downloader) executeDownloadCommand(ctx context.Context, name string, ar
 		return out, nil, nil
 	}
 
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmd := encguard.Guard(exec.CommandContext(ctx, name, args...))
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, nil, err

@@ -318,6 +318,38 @@ func TestStagedHealthGateBehavior(t *testing.T) {
 		})
 	})
 
+	// The delivery is chosen right after the gate. A copy that counted as
+	// unchecked went out as a remux although its verdict was there.
+	for name, tc := range map[string]struct {
+		dec     core.Decision
+		verdict error
+		pending bool
+		want    bool
+	}{
+		"sound": {dec: core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: true, Container: "mkv"}, want: true},
+		"sound before a remux is served": {
+			dec: core.Decision{Kind: core.DecisionRemux, VideoCopy: true, Container: transcode.ContainerFMP4}, want: true},
+		"no verdict": {dec: core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: true, Container: "mkv"}, verdict: context.DeadlineExceeded},
+		"still checking": {
+			dec: core.Decision{Kind: core.DecisionRemux, VideoCopy: true, Container: transcode.ContainerFMP4}, pending: true},
+	} {
+		t.Run("health after the gate: "+name, func(t *testing.T) {
+			m, s, g, check := newCase(t, tc.dec, defaultCaps("appletv"), true)
+			shared := g.res
+			if tc.pending {
+				defer check.Finish(core.StagedHealthResult{})
+			} else {
+				check.Finish(core.StagedHealthResult{Err: tc.verdict})
+			}
+			if err := m.stagedHealthGate(core.AllowStagedHealth(t.Context()), s, g); err != nil {
+				t.Fatal(err)
+			}
+			if g.res.HealthVerified != tc.want || shared.HealthVerified {
+				t.Fatalf("verified %v (the shared resolution: %v), want %v", g.res.HealthVerified, shared.HealthVerified, tc.want)
+			}
+		})
+	}
+
 	t.Run("progressive http remux waits for stage 2 verdict", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			m, s, g, check := newCase(t,

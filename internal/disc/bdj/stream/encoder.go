@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/mediaproc"
 )
 
@@ -314,7 +315,7 @@ func (e *encoderPipeline) runOnce(ctx context.Context, ffmpegBin, accel string, 
 	e.metrics.ResetEncoderRun()
 
 	args := buildFFmpegArgs(e.cfg, accel, canvasW, canvasH, v)
-	cmd := exec.Command(ffmpegBin, args...)
+	cmd := encguard.Guard(exec.Command(ffmpegBin, args...))
 	mediaproc.Prepare(cmd)
 
 	stdin, err := cmd.StdinPipe()

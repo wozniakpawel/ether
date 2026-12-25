@@ -109,7 +109,7 @@ func (m *Manager) ReplaceLostOriginal(ctx context.Context, id, revision string, 
 		next.RequiresRemux = false
 		oldDuration, duration := before.Info.Duration, next.Info.Duration
 		if next.Info.Estimated || oldDuration <= 0 || duration <= 0 ||
-			max(duration-oldDuration, oldDuration-duration) > max(2*time.Second, oldDuration/100) ||
+			!sameCut(oldDuration, duration) ||
 			core.SourceRevision(&next) == "" {
 			m.dropGeneration(g)
 			continue

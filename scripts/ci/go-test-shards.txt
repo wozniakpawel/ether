@@ -1,16 +1,21 @@
 # The go test invocations of the Go job's split test shards (ci.yml).
 #
-# One invocation per line, six fields and an optional Linux race override:
+# One invocation per line, five fields and an optional flag:
 #
-#   os  shard  timeout  packages  run  skip  [no-race]
+#   os  shard  packages  run  skip  [no-race|custom]
 #
 # os is linux (go test -race), windows or darwin (no race detector; darwin
 # runs with CGO_ENABLED=0, the headless tray). packages is a
 # comma-separated list of package patterns. run and skip are go test's -run
 # and -skip patterns, or - for none; they hold no spaces. A shard may have
-# several lines; each runs as its own go test command. A timeout of custom
+# several lines; each runs as its own go test command. The flag custom
 # marks a shard the workflow runs itself, listed here so the coverage check
-# knows what it runs.
+# knows what it runs. no-race runs a Linux line without the race detector.
+#
+# There is no time here on purpose. All shards have one limit, GO_TEST_LIMIT in
+# ci.yml. It only ends a test that hangs, and is at least three times what the
+# slowest shard has ever taken. A shard that has grown long is split, never
+# given a limit of its own: a limit near the normal time fails on a slow runner.
 #
 # Every shard here needs a matching os/shard entry in the Go job's matrix.
 # "go run ./scripts/ci/testshards" (the lint job) fails when a test of a
@@ -18,8 +23,8 @@
 # one line that runs the whole test and skips only the subtests the other
 # lines run, so a new subtest still lands somewhere.
 #
-# Go's -race shards keep each go test under 20 minutes on hosted runners;
-# the notes give the run that made each split necessary.
+# The notes give the run that made each split necessary; the limits they name are
+# the ones of that time.
 
 # internal/app, Linux. A-F hit the 20m cap in every run from 50449805835
 # to 50531520518 with 140-207 of its 223 tests done: four runners. The
@@ -30,31 +35,31 @@
 # the artwork tests. Separate admin and app fixtures at the same cap.
 # Run 51028118098 hit the package limit 10s into the browser redirect
 # fixture. Keep race coverage and the same A-B selection.
-linux    app-1-ab                           35m      ./internal/app                 ^Test[AB]   ^Test(Adapter|Arr|Admin|App)
-linux    app-1-ab-admin-app                 20m      ./internal/app                 ^Test(Admin|App)  -
-linux    app-1-ab-adapter-arr               20m      ./internal/app                 ^Test(Adapter|Arr)  -
-linux    app-1-c                            20m      ./internal/app                 ^TestC      -
-linux    app-1-de                           30m      ./internal/app                 ^Test[DE]   -
-linux    app-1-f                            30m      ./internal/app                 ^TestF      -
+linux    app-1-ab                           ./internal/app                ^Test[AB]  ^Test(Adapter|Arr|Admin|App)
+linux    app-1-ab-admin-app                 ./internal/app                ^Test(Admin|App)  -
+linux    app-1-ab-adapter-arr               ./internal/app                ^Test(Adapter|Arr)  -
+linux    app-1-c                            ./internal/app                ^TestC  -
+linux    app-1-de                           ./internal/app                ^Test[DE]  -
+linux    app-1-f                            ./internal/app                ^TestF  -
 # Run 50713188381 hit the 20m cap while the Home upgrade test was still
 # active at 13m32s. Give it the same timeout on its own runner.
-linux    app-2-gi                           30m      ./internal/app                 ^Test[G-I]  ^TestHomeDuringUpgradeIsConstantAndCached$
+linux    app-2-gi                           ./internal/app                ^Test[G-I]  ^TestHomeDuringUpgradeIsConstantAndCached$
 # Counts statements and checks that every Home answers during an upgrade.
 # With -race the ten times larger library passes Home's 15 s limit (503 on a
 # fast Mac, 1.4 s without -race). It doesn't test concurrency.
-linux    app-2-gi-home-upgrade              35m      ./internal/app                 ^TestHomeDuringUpgradeIsConstantAndCached$  -  no-race
+linux    app-2-gi-home-upgrade              ./internal/app                ^TestHomeDuringUpgradeIsConstantAndCached$  -  no-race
 # Run 50713188381 hit the 20m cap nine seconds into the collection picks
 # test. Split the library and Keep fixtures from the LiveTV, local media,
 # and logical restore fixtures. In run 50724862272 the remaining shard
 # hit the cap 20 seconds into a logical restore test. Give local media
 # and logical restore their own runner. The first row takes the rest of J-L.
-linux    app-2-jl                           30m      ./internal/app                 ^Test[J-L]  ^Test(K|LAN|Lab|Lib|Local[A-Z]|LogicalRestore)
-linux    app-2-jl-local-restore             20m      ./internal/app                 ^Test(Local[A-Z]|LogicalRestore)  -
-linux    app-2-jl-keep-library              30m      ./internal/app                 ^Test(K|LAN|Lab|Lib)  -
+linux    app-2-jl                           ./internal/app                ^Test[J-L]  ^Test(K|LAN|Lab|Lib|Local[A-Z]|LogicalRestore)
+linux    app-2-jl-local-restore             ./internal/app                ^Test(Local[A-Z]|LogicalRestore)  -
+linux    app-2-jl-keep-library              ./internal/app                ^Test(K|LAN|Lab|Lib)  -
 # M-O took 839 s of its 20m cap in run 50543042071: two runners, split
 # by measured time (TestMigrateArrFileReleases alone is about 200 s).
-linux    app-2-ma-o                         30m      ./internal/app                 ^(TestM[^i-z]|Test[NO])  ^TestOnline
-linux    app-2-mi-mz                        20m      ./internal/app                 ^TestM[i-z]  -
+linux    app-2-ma-o                         ./internal/app                ^(TestM[^i-z]|Test[NO])  ^TestOnline
+linux    app-2-mi-mz                        ./internal/app                ^TestM[i-z]  -
 
 # The upgrade guardrails seed a library at two scales and replay the
 # upgrade on each. With them, M-O hit the 20m cap in run 50495855140.
@@ -64,14 +69,14 @@ linux    app-2-mi-mz                        20m      ./internal/app             
 # active at 7m4s. The swap parity tests run apart from the other guards.
 # Run 50740934435 spent nearly 18m before starting seed-batch equivalence,
 # after running online/offline parity. Give each of those tests its own runner.
-linux    app-upgrade                        40m      ./internal/app                 ^Test(Upgrade|Online)  ^TestUpgradeWorkBeforeListeningIsConstant$|^TestOnlineUpgradeFromOlderReleasesMatchesOffline$|^TestOnlineBackfillChunksAreBounded$|^TestOnlineUpgradeBySwapsMatchesOfflineUpgrade$|^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$|^TestUpgradeFromReleaseWorkBeforeListeningIsConstant$|^TestOnlineUpgradeMatchesOfflineUpgrade$|^TestUpgradeBeta7SeedBatchMatchesSingleRowInserts$|^TestUpgradeFromOlderReleasesStoppedAnywhereMatchesOffline$
+linux    app-upgrade                        ./internal/app                ^Test(Upgrade|Online)  ^TestUpgradeWorkBeforeListeningIsConstant$|^TestOnlineUpgradeFromOlderReleasesMatchesOffline$|^TestOnlineBackfillChunksAreBounded$|^TestOnlineUpgradeBySwapsMatchesOfflineUpgrade$|^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$|^TestUpgradeFromReleaseWorkBeforeListeningIsConstant$|^TestOnlineUpgradeMatchesOfflineUpgrade$|^TestUpgradeBeta7SeedBatchMatchesSingleRowInserts$|^TestUpgradeFromOlderReleasesStoppedAnywhereMatchesOffline$
 # This test stops an upgrade again and again and compares the result with an
 # offline one. It doesn't test concurrency. With -race it ran past 35 minutes
 # in run 51091354497. macOS and Windows run it without -race.
-linux    app-upgrade-stopped                40m      ./internal/app                 ^TestUpgradeFromOlderReleasesStoppedAnywhereMatchesOffline$  -  no-race
-linux    app-upgrade-parity                 30m      ./internal/app                 ^TestOnlineUpgradeMatchesOfflineUpgrade$  -
-linux    app-upgrade-seed-batch             20m      ./internal/app                 ^TestUpgradeBeta7SeedBatchMatchesSingleRowInserts$  -
-linux    app-upgrade-swaps                  30m      ./internal/app                 ^TestOnlineUpgradeBySwapsMatchesOfflineUpgrade$  -
+linux    app-upgrade-stopped                ./internal/app                ^TestUpgradeFromOlderReleasesStoppedAnywhereMatchesOffline$  -  no-race
+linux    app-upgrade-parity                 ./internal/app                ^TestOnlineUpgradeMatchesOfflineUpgrade$  -
+linux    app-upgrade-seed-batch             ./internal/app                ^TestUpgradeBeta7SeedBatchMatchesSingleRowInserts$  -
+linux    app-upgrade-swaps                  ./internal/app                ^TestOnlineUpgradeBySwapsMatchesOfflineUpgrade$  -
 # In run 50724862272 the older swap upgrades hit the 20m cap while doing
 # SQLite swap work. Keep separate race runners for the other release origins.
 # v0.3.5 alone still hit the cap in runs 50812242850 and 50823326727.
@@ -79,131 +84,131 @@ linux    app-upgrade-swaps                  30m      ./internal/app             
 # Re-enable -race once the isolated case passes under 20m on hosted Linux twice.
 # The isolated v0.2.48 test in run 50876529392 was still doing the offline
 # reference's Unicode fold at 20m. Keep the full race parity test together.
-linux    app-upgrade-older-swaps-v0248      45m      ./internal/app                 ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$/^v0\.2\.48$  -
+linux    app-upgrade-older-swaps-v0248      ./internal/app                ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$/^v0\.2\.48$  -
 # Runs 50823326727 and 50902875922 exhausted the v0.2.51 budget. The
 # latest run was still repairing indexes at the cutoff. Retain race
 # coverage and the full online/offline comparison.
-linux    app-upgrade-older-swaps-v0251      35m      ./internal/app                 ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$/^v0\.2\.51$  -
+linux    app-upgrade-older-swaps-v0251      ./internal/app                ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$/^v0\.2\.51$  -
 # Run 50902875922 reached SQLite statistics reload in the offline reference
 # at the v0.3.0 cap. Keep the isolated race parity check intact.
-linux    app-upgrade-older-swaps-v030       35m      ./internal/app                 ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$/^v0\.3\.0$   -
-linux    app-upgrade-older-swaps-v035       20m      ./internal/app                 ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$/^v0\.3\.5$   -  no-race
-linux    app-upgrade-older-swaps            30m      ./internal/app                 ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$  ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$/^v0\.(2\.48|2\.51|3\.0|3\.5)$
-linux    app-upgrade-backfill               30m      ./internal/app                 ^TestOnlineBackfillChunksAreBounded$  -
+linux    app-upgrade-older-swaps-v030       ./internal/app                ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$/^v0\.3\.0$  -
+linux    app-upgrade-older-swaps-v035       ./internal/app                ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$/^v0\.3\.5$  -  no-race
+linux    app-upgrade-older-swaps            ./internal/app                ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$  ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$/^v0\.(2\.48|2\.51|3\.0|3\.5)$
+linux    app-upgrade-backfill               ./internal/app                ^TestOnlineBackfillChunksAreBounded$  -
 # One test that seeds and upgrades a library at 1x and 10x: 760-1010 s
 # under -race, and 20m in run 50524023763. It cannot be split further.
-linux    app-upgrade-constant               45m      ./internal/app                 ^TestUpgradeWorkBeforeListeningIsConstant$  -
+linux    app-upgrade-constant               ./internal/app                ^TestUpgradeWorkBeforeListeningIsConstant$  -
 # In run 50740934435 both releases shared one race runner and v0.4.0 hit
 # the 20m cap. Give v0.4.0 its own runner; keep v0.4.1 and future origins
 # in the catch-all. Each release still compares both library sizes.
-linux    app-upgrade-pre-listen-v040        30m      ./internal/app                 ^TestUpgradeFromReleaseWorkBeforeListeningIsConstant$/^v0\.4\.0$  -
-linux    app-upgrade-pre-listen             20m      ./internal/app                 ^TestUpgradeFromReleaseWorkBeforeListeningIsConstant$  ^TestUpgradeFromReleaseWorkBeforeListeningIsConstant$/^v0\.4\.0$
+linux    app-upgrade-pre-listen-v040        ./internal/app                ^TestUpgradeFromReleaseWorkBeforeListeningIsConstant$/^v0\.4\.0$  -
+linux    app-upgrade-pre-listen             ./internal/app                ^TestUpgradeFromReleaseWorkBeforeListeningIsConstant$  ^TestUpgradeFromReleaseWorkBeforeListeningIsConstant$/^v0\.4\.0$
 # Each older release is upgraded online and offline; v0.2.48 alone was
 # still running after 8m51s in run 50531520518. One runner per release; the
 # last line runs v0.3.5 and any release added later.
-linux    app-upgrade-older-v0248            30m      ./internal/app                 ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$/^v0\.2\.48$  -
-linux    app-upgrade-older-v0251            30m      ./internal/app                 ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$/^v0\.2\.51$  -
-linux    app-upgrade-older-v030             30m      ./internal/app                 ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$/^v0\.3\.0$   -
-linux    app-upgrade-older                  30m      ./internal/app                 ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$  ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$/^v0\.(2\.48|2\.51|3\.0)$
+linux    app-upgrade-older-v0248            ./internal/app                ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$/^v0\.2\.48$  -
+linux    app-upgrade-older-v0251            ./internal/app                ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$/^v0\.2\.51$  -
+linux    app-upgrade-older-v030             ./internal/app                ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$/^v0\.3\.0$  -
+linux    app-upgrade-older                  ./internal/app                ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$  ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$/^v0\.(2\.48|2\.51|3\.0)$
 
 # P took 989 s in run 50543042071 (TestPremiereVisibilityBeforePagination-
 # AndSearch alone about 200 s): two runners.
-linux    app-p-a-l                          30m      ./internal/app                 ^TestP[^m-z]  ^TestPlexSectionAllQueryBudget$
-linux    app-p-m-z                          20m      ./internal/app                 ^TestP[m-z]  ^TestPrism
+linux    app-p-a-l                          ./internal/app                ^TestP[^m-z]  ^TestPlexSectionAllQueryBudget$
+linux    app-p-m-z                          ./internal/app                ^TestP[m-z]  ^TestPrism
 # About 1100 of the P shard's 1800 local race seconds (run 49731431347).
-linux    app-p-section-budget               30m      ./internal/app                 ^TestPlexSectionAllQueryBudget$  -
+linux    app-p-section-budget               ./internal/app                ^TestPlexSectionAllQueryBudget$  -
 # The Prism acceptance tests took 730-1050 s and then hit the 20m cap in
 # runs 50524023763 and 50531520518. The four that fail the real upgrade
 # part way (130-250 s each) have a runner of their own.
-linux    app-prism                          30m      ./internal/app                 ^TestPrism  ^TestPrismUpgradeCandidateMigrationFailures$|^TestPrismUpgrade(SQLiteLateFailureRecovery|LateFailureStepRunsBeforeListening|SQLiteFailureAfterListening|FinalStepFailure)$|^TestPrismPlaybackPayloadFreshConstraints$
-linux    app-prism-payload-fresh            20m      ./internal/app                 ^TestPrismPlaybackPayloadFreshConstraints$  -
-linux    app-prism-late                     30m      ./internal/app                 ^TestPrismUpgrade(SQLiteLateFailureRecovery|LateFailureStepRunsBeforeListening|SQLiteFailureAfterListening|FinalStepFailure)$  ^TestPrismUpgradeFinalStepFailure$
-linux    app-prism-final-step               20m      ./internal/app                 ^TestPrismUpgradeFinalStepFailure$  -
+linux    app-prism                          ./internal/app                ^TestPrism  ^TestPrismUpgradeCandidateMigrationFailures$|^TestPrismUpgrade(SQLiteLateFailureRecovery|LateFailureStepRunsBeforeListening|SQLiteFailureAfterListening|FinalStepFailure)$|^TestPrismPlaybackPayloadFreshConstraints$
+linux    app-prism-payload-fresh            ./internal/app                ^TestPrismPlaybackPayloadFreshConstraints$  -
+linux    app-prism-late                     ./internal/app                ^TestPrismUpgrade(SQLiteLateFailureRecovery|LateFailureStepRunsBeforeListening|SQLiteFailureAfterListening|FinalStepFailure)$  ^TestPrismUpgradeFinalStepFailure$
+linux    app-prism-final-step               ./internal/app                ^TestPrismUpgradeFinalStepFailure$  -
 # The candidate migration matrix, by component. app-migrations-2 runs
 # every component the other three do not.
-linux    app-migrations                     20m      ./internal/app                 ^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[a-m]  ^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^collections
-linux    app-migrations-2                   20m      ./internal/app                 ^TestPrismUpgradeCandidateMigrationFailures$  ^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^([a-m]|personalize$|viewer_policy$)
-linux    app-migrations-collections         20m      ./internal/app                 ^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^collections  -
-linux    app-migrations-personalize-viewer  20m      ./internal/app                 ^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^(personalize|viewer_policy)$  -
+linux    app-migrations                     ./internal/app                ^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^[a-m]  ^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^collections
+linux    app-migrations-2                   ./internal/app                ^TestPrismUpgradeCandidateMigrationFailures$  ^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^([a-m]|personalize$|viewer_policy$)
+linux    app-migrations-collections         ./internal/app                ^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^collections  -
+linux    app-migrations-personalize-viewer  ./internal/app                ^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^(personalize|viewer_policy)$  -
 # Q/R and S(a-h) together hit the 20m cap in run 50170515472. Restore
 # tests boot the app repeatedly.
 # Run 50958320551 reached 20m in TestRecoveryGlobalLimits.
 # Run 50979473090 reached 20m in RulesMigration after the restricted
 # movie and route sweep fixtures. Give those app starts a separate shard.
-linux    app-3-qr                           30m      ./internal/app                 ^Test[QR]   ^Test(Restore|Recovery|Restricted|Route|Rules)
-linux    app-3-restricted-routes            30m      ./internal/app                 ^Test(Restricted|Route|Rules)  -
-linux    app-3-recovery                     20m      ./internal/app                 ^TestRecovery  -
-linux    app-3-restore                      20m      ./internal/app                 ^TestRestore  -
-linux    app-3-sa-sh                        30m      ./internal/app                 ^TestS[A-Ha-h]  ^TestShutdownDrainsWatchWritesWhileUpgradeIsPending$
-linux    app-shutdown-upgrade               20m      ./internal/app                 ^TestShutdownDrainsWatchWritesWhileUpgradeIsPending$  -
+linux    app-3-qr                           ./internal/app                ^Test[QR]  ^Test(Restore|Recovery|Restricted|Route|Rules)
+linux    app-3-restricted-routes            ./internal/app                ^Test(Restricted|Route|Rules)  -
+linux    app-3-recovery                     ./internal/app                ^TestRecovery  -
+linux    app-3-restore                      ./internal/app                ^TestRestore  -
+linux    app-3-sa-sh                        ./internal/app                ^TestS[A-Ha-h]  ^TestShutdownDrainsWatchWritesWhileUpgradeIsPending$
+linux    app-shutdown-upgrade               ./internal/app                ^TestShutdownDrainsWatchWritesWhileUpgradeIsPending$  -
 # In runs 50812242850 and 50823326727 the earlier S cases used about 912s
 # before source-offer repair started. Keep its SQLite and PostgreSQL cases
 # together under their own 20m race budget (233.40s measured in isolation).
 # Run 50979473090 reached 20m just two seconds into Stremio. The SQLite
 # upgrade and restore fixtures build separate databases under the race detector.
-linux    app-3-si-sz                        30m      ./internal/app                 ^TestS([^A-Ha-h]|$)  ^Test(StartupBeforeListeningIsConstant$|SourceOfferMigrationFailureRepair$|SQLite)
-linux    app-3-sqlite                       30m      ./internal/app                 ^TestSQLite  -
-linux    app-source-offer-repair            20m      ./internal/app                 ^TestSourceOfferMigrationFailureRepair$  -
+linux    app-3-si-sz                        ./internal/app                ^TestS([^A-Ha-h]|$)  ^Test(StartupBeforeListeningIsConstant$|SourceOfferMigrationFailureRepair$|SQLite)
+linux    app-3-sqlite                       ./internal/app                ^TestSQLite  -
+linux    app-source-offer-repair            ./internal/app                ^TestSourceOfferMigrationFailureRepair$  -
 # The startup guardrail seeds a library at 1x and 10x on the current schema
 # and starts a server on each. It was still running after 7m34s when S(i-z)
 # hit the 20m cap in run 50616736097; seeding is most of it. The beta 7
 # image of its upgrade sibling cannot stand in for that library: upgrading
 # a copy costs more than seeding it, and gives startup another library.
-linux    app-startup-constant               40m      ./internal/app                 ^TestStartupBeforeListeningIsConstant$  -
+linux    app-startup-constant               ./internal/app                ^TestStartupBeforeListeningIsConstant$  -
 # T-Z took 897 s in run 50543042071; U (TestUnblockNeedsSourceManagement
 # about 210 s) runs on its own.
-linux    app-3-u                            20m      ./internal/app                 ^TestU      ^TestUpgrade
+linux    app-3-u                            ./internal/app                ^TestU  ^TestUpgrade
 # Run 50724862272 hit the shared 20m cap nine seconds into Vela Plex sign-in.
 # Split the V tests from the rest to put the Vela bootstrap and tier migration
 # fixtures on different runners. The first row keeps the original catch-all.
-linux    app-3-tz                           20m      ./internal/app                 ^Test[^A-SU]  ^TestV
-linux    app-3-tz-v                         30m      ./internal/app                 ^TestV       -
+linux    app-3-tz                           ./internal/app                ^Test[^A-SU]  ^TestV
+linux    app-3-tz-v                         ./internal/app                ^TestV  -
 
 # internal/transcode, Linux. The non-Matroska integration shard hit the
 # 20m cap in run 49102723825.
-linux    transcode-matroska                 20m      ./internal/transcode           ^TestIntegrationMatroska  -
-linux    transcode-integration-a-f          20m      ./internal/transcode           ^TestIntegration[A-F]  -
-linux    transcode-integration-g-z          30m      ./internal/transcode           ^TestIntegration  ^TestIntegration([A-F]|Matroska)
-linux    transcode-playback                 30m      ./internal/transcode           -           ^TestIntegration
-linux    transcode-playback                 30m      ./internal/playback/...,./internal/usenet/...  -  -
+linux    transcode-matroska                 ./internal/transcode          ^TestIntegrationMatroska  -
+linux    transcode-integration-a-f          ./internal/transcode          ^TestIntegration[A-F]  -
+linux    transcode-integration-g-z          ./internal/transcode          ^TestIntegration  ^TestIntegration([A-F]|Matroska)
+linux    transcode-playback                 ./internal/transcode          -  ^TestIntegration
+linux    transcode-playback                 ./internal/playback/...,./internal/usenet/... -  -
 
 # internal/frontends/plex, Linux: 940-1200 s on one runner, and the 20m
 # cap in runs 50449805835 and 50531520518.
-linux    plex-a-f                           30m      ./internal/frontends/plex/...  ^Test[A-F]  -
-linux    plex-g-o                           20m      ./internal/frontends/plex/...  ^Test[G-O]  -
-linux    plex-p                             20m      ./internal/frontends/plex/...  ^TestP      -
+linux    plex-a-f                           ./internal/frontends/plex/... ^Test[A-F]  -
+linux    plex-g-o                           ./internal/frontends/plex/... ^Test[G-O]  -
+linux    plex-p                             ./internal/frontends/plex/... ^TestP  -
 # Run 50713188381 hit the 20m cap while the smart playlist projection
 # test was still seeding episodes. Split Q-R and T-Z with the smart
 # playlists, away from the large section fixtures. The catch-all still
 # runs fuzz seeds, examples, and names outside the letter ranges.
-linux    plex-q-z                           30m      ./internal/frontends/plex/...  -           ^Test[A-P]|^Test([QR]|[T-Z]|.*SmartPlaylist)
-linux    plex-q-z-smart-playlists           30m      ./internal/frontends/plex/...  ^Test([QR]|[T-Z]|.*SmartPlaylist)  ^Test[A-P]
+linux    plex-q-z                           ./internal/frontends/plex/... -  ^Test[A-P]|^Test([QR]|[T-Z]|.*SmartPlaylist)
+linux    plex-q-z-smart-playlists           ./internal/frontends/plex/... ^Test([QR]|[T-Z]|.*SmartPlaylist)  ^Test[A-P]
 
 # internal/catalog, Linux. catalog-large prepares a search snapshot first
 # (ci.yml): its non-race snapshot writer and the race run of the large
 # catalogue tests.
 # A-H took 859 s in run 50543042071: two runners.
-linux    catalog-a-c                        30m      ./internal/catalog             ^Test[A-C]  Large
-linux    catalog-d-h                        20m      ./internal/catalog             ^Test[D-H]  Large
-linux    catalog-i-r                        30m      ./internal/catalog             ^Test[I-R]  Large|^TestPlexOnDeckWindowMatchesWholeHistory$
+linux    catalog-a-c                        ./internal/catalog            ^Test[A-C]  Large
+linux    catalog-d-h                        ./internal/catalog            ^Test[D-H]  Large
+linux    catalog-i-r                        ./internal/catalog            ^Test[I-R]  Large|^TestPlexOnDeckWindowMatchesWholeHistory$
 # Run 51091354497 needed about 25 minutes for the 88 stop points of
 # TestStoredSearchFillMatchesLiveWrites under the race detector.
-linux    catalog-s-z                        40m      ./internal/catalog             -           ^Test[A-R]|Large|^TestSearch(QualityGate|GateWriteSnapshot)$
-linux    catalog-plex-history               20m      ./internal/catalog             ^TestPlexOnDeckWindowMatchesWholeHistory$  -
-linux    catalog-large                      custom   ./internal/catalog             Large|^TestSearchQualityGate$|^TestSearchGateWriteSnapshot$  -
+linux    catalog-s-z                        ./internal/catalog            -  ^Test[A-R]|Large|^TestSearch(QualityGate|GateWriteSnapshot)$
+linux    catalog-plex-history               ./internal/catalog            ^TestPlexOnDeckWindowMatchesWholeHistory$  -
+linux    catalog-large                      ./internal/catalog            Large|^TestSearchQualityGate$|^TestSearchGateWriteSnapshot$  -  custom
 
 # The collections package used the full race budget in run 50902875922.
-linux    collections-a-l                    20m      ./internal/collections/...    ^(Test[A-L]|Fuzz|Example)  -
-linux    collections-m-z                    20m      ./internal/collections/...    ^Test[^A-L]  -
+linux    collections-a-l                    ./internal/collections/...    ^(Test[A-L]|Fuzz|Example)  -
+linux    collections-m-z                    ./internal/collections/...    ^Test[^A-L]  -
 
 # internal/livetv, Linux: its broadcast tests run real ffmpeg; under -race
 # the package alone took 35 minutes in run 50543042071 while the migrated
 # test image was rebuilt per migration ceiling (one image per set now), and
 # still 1991 s of its 35m cap in run 50558006478: three runners, split by
 # name as the PostgreSQL livetv shards are.
-linux    livetv-a-d                         35m      ./internal/livetv/...          ^(Test[A-D]|Fuzz|Example)  -
-linux    livetv-e-l                         35m      ./internal/livetv/...          ^Test[E-L]  -
-linux    livetv-m-z                         35m      ./internal/livetv/...          ^Test[^A-L]  -
+linux    livetv-a-d                         ./internal/livetv/...         ^(Test[A-D]|Fuzz|Example)  -
+linux    livetv-e-l                         ./internal/livetv/...         ^Test[E-L]  -
+linux    livetv-m-z                         ./internal/livetv/...         ^Test[^A-L]  -
 
 # internal/pluginitems, Linux. The large SQLite fixtures used the
 # package's whole budget: M-Z hit the cap in runs 50495855140 and
@@ -212,62 +217,62 @@ linux    livetv-m-z                         35m      ./internal/livetv/...      
 # guards run by file: the write guardrails, the read guards and the guards
 # of collection views and declared shelves.
 # In run 51003169838 the 20m limit expired during facet fixture insertion.
-linux    pluginitems-a-f                    35m      ./internal/pluginitems         ^(Test[A-F]|Fuzz|Example)  -
-linux    pluginitems-g-l                    20m      ./internal/pluginitems         ^Test[G-L]  -
-linux    pluginitems-m-p                    30m      ./internal/pluginitems         ^Test[M-P]  -
-linux    pluginitems-q-s                    30m      ./internal/pluginitems         ^Test[Q-S]  ^TestShelf|^TestTabSearchScale35k$
-linux    pluginitems-t-z                    30m      ./internal/pluginitems         ^Test[^A-S]  ^TestShelf|^TestTabSearchScale35k$
+linux    pluginitems-a-f                    ./internal/pluginitems        ^(Test[A-F]|Fuzz|Example)  -
+linux    pluginitems-g-l                    ./internal/pluginitems        ^Test[G-L]  -
+linux    pluginitems-m-p                    ./internal/pluginitems        ^Test[M-P]  -
+linux    pluginitems-q-s                    ./internal/pluginitems        ^Test[Q-S]  ^TestShelf|^TestTabSearchScale35k$
+linux    pluginitems-t-z                    ./internal/pluginitems        ^Test[^A-S]  ^TestShelf|^TestTabSearchScale35k$
 # Run 50876529392 reached the cap 24 seconds into the growth test. Run the
 # row, backfill and backlog bounds separately from growth and upgrade.
-linux    pluginitems-shelf                  20m      ./internal/pluginitems         ^TestShelf  ^TestShelfFacetWalkMatchesExactPredicate$|^TestShelfAdmission(MatchesExactPredicate|CollectionReadPlan|SelectiveFacetReadBound|CollectionFacetReadBound|DeclaredShelvesMatchExactPredicate|LabelBandsMatchExactPredicate|ViewerHistoryMatchesExactPredicate|RowsPerItemBound|BackfillChunkBound|MarkBacklogBound)$
-linux    pluginitems-shelf-maintenance      20m      ./internal/pluginitems         ^TestShelfAdmission(RowsPerItemBound|BackfillChunkBound|MarkBacklogBound)$  -
-linux    pluginitems-shelf-read             30m      ./internal/pluginitems         ^TestShelfAdmission(MatchesExactPredicate|CollectionReadPlan|SelectiveFacetReadBound)$  -
-linux    pluginitems-shelf-view             20m      ./internal/pluginitems         ^TestShelfAdmission(DeclaredShelvesMatchExactPredicate|LabelBandsMatchExactPredicate|ViewerHistoryMatchesExactPredicate)$  -
-linux    pluginitems-collection-facet       20m      ./internal/pluginitems         ^TestShelfAdmissionCollectionFacetReadBound$  -
+linux    pluginitems-shelf                  ./internal/pluginitems        ^TestShelf  ^TestShelfFacetWalkMatchesExactPredicate$|^TestShelfAdmission(MatchesExactPredicate|CollectionReadPlan|SelectiveFacetReadBound|CollectionFacetReadBound|DeclaredShelvesMatchExactPredicate|LabelBandsMatchExactPredicate|ViewerHistoryMatchesExactPredicate|RowsPerItemBound|BackfillChunkBound|MarkBacklogBound)$
+linux    pluginitems-shelf-maintenance      ./internal/pluginitems        ^TestShelfAdmission(RowsPerItemBound|BackfillChunkBound|MarkBacklogBound)$  -
+linux    pluginitems-shelf-read             ./internal/pluginitems        ^TestShelfAdmission(MatchesExactPredicate|CollectionReadPlan|SelectiveFacetReadBound)$  -
+linux    pluginitems-shelf-view             ./internal/pluginitems        ^TestShelfAdmission(DeclaredShelvesMatchExactPredicate|LabelBandsMatchExactPredicate|ViewerHistoryMatchesExactPredicate)$  -
+linux    pluginitems-collection-facet       ./internal/pluginitems        ^TestShelfAdmissionCollectionFacetReadBound$  -
 # The two scale tests took 980 s together in run 50543042071 (M-Z 827 s):
 # a runner each, and M-Z in two.
-linux    pluginitems-facet-walk             30m      ./internal/pluginitems         ^TestShelfFacetWalkMatchesExactPredicate$  -
-linux    pluginitems-tab-search             20m      ./internal/pluginitems         ^TestTabSearchScale35k$  -
+linux    pluginitems-facet-walk             ./internal/pluginitems        ^TestShelfFacetWalkMatchesExactPredicate$  -
+linux    pluginitems-tab-search             ./internal/pluginitems        ^TestTabSearchScale35k$  -
 
 # internal/resolver, Linux: 941 s of the protocols shard's 20m cap in run
 # 50543042071. It leaves that shard for two of its own, split by measured
 # time (the pin migration and upgrade-binding tests are 70-80 s each).
-linux    resolver-a-o                       20m      ./internal/resolver/...        ^(Test[A-O]|Fuzz|Example)  -
-linux    resolver-p-z                       30m      ./internal/resolver/...        ^Test[^A-O]  -
+linux    resolver-a-o                       ./internal/resolver/...       ^(Test[A-O]|Fuzz|Example)  -
+linux    resolver-p-z                       ./internal/resolver/...       ^Test[^A-O]  -
 
 # internal/plugins/adapters, Linux: 880-1200 s on a shared runner (run
 # 49945779203 timed out). Its TestK* half and the rest take about half each.
-linux    adapters-k                         30m      ./internal/plugins/adapters    ^TestK      -
-linux    adapters-other                     30m      ./internal/plugins/adapters    ^(Test[^K]|Fuzz|Example)  -
+linux    adapters-k                         ./internal/plugins/adapters   ^TestK  -
+linux    adapters-other                     ./internal/plugins/adapters   ^(Test[^K]|Fuzz|Example)  -
 
 # Windows, without the race detector. internal/app alone took 1360-1500 s
 # beside transcode and playback and hit the 25m cap in runs 50495855140,
 # 50509069510 and 50524023763: three app runners and one for transcode and
 # playback. The candidate migration matrix and the upgrade guardrails have
 # runners of their own; production runs on Windows, so they run here too.
-windows  app-a-f                            25m      ./internal/app/...             ^Test[A-F]  -
-windows  app-g-p                            25m      ./internal/app/...             ^Test[G-P]  ^TestPrismUpgradeCandidateMigrationFailures$|^TestPrismUpgrade(SQLiteLateFailureRecovery|LateFailureStepRunsBeforeListening|SQLiteFailureAfterListening|FinalStepFailure)$|^TestOnline
-windows  app-prism-late                     25m      ./internal/app                 ^TestPrismUpgrade(SQLiteLateFailureRecovery|LateFailureStepRunsBeforeListening|SQLiteFailureAfterListening|FinalStepFailure)$  -
-windows  app-q-z                            25m      ./internal/app/...             -           ^Test[A-P]|^TestUpgrade
-windows  transcode-playback                 25m      ./internal/transcode/...,./internal/playback/...  -  -
-windows  app-migrations                     25m      ./internal/app                 ^TestPrismUpgradeCandidateMigrationFailures$  -
+windows  app-a-f                            ./internal/app/...            ^Test[A-F]  -
+windows  app-g-p                            ./internal/app/...            ^Test[G-P]  ^TestPrismUpgradeCandidateMigrationFailures$|^TestPrismUpgrade(SQLiteLateFailureRecovery|LateFailureStepRunsBeforeListening|SQLiteFailureAfterListening|FinalStepFailure)$|^TestOnline
+windows  app-prism-late                     ./internal/app                ^TestPrismUpgrade(SQLiteLateFailureRecovery|LateFailureStepRunsBeforeListening|SQLiteFailureAfterListening|FinalStepFailure)$  -
+windows  app-q-z                            ./internal/app/...            -  ^Test[A-P]|^TestUpgrade
+windows  transcode-playback                 ./internal/transcode/...,./internal/playback/... -  -
+windows  app-migrations                     ./internal/app                ^TestPrismUpgradeCandidateMigrationFailures$  -
 # Run 50724862272 hit the shared 25m cap with all four older-release swap
 # cases still running. Give the full swap test its own runner.
 # Run 50958320551 reached 25m with both pre-listen release cases still running.
-windows  app-upgrade                        37m30s   ./internal/app                 ^Test(Upgrade|Online)  ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$|^TestUpgradeFromReleaseWorkBeforeListeningIsConstant$
-windows  app-upgrade-pre-listen             25m      ./internal/app                 ^TestUpgradeFromReleaseWorkBeforeListeningIsConstant$  -
-windows  app-upgrade-older-swaps            25m      ./internal/app                 ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$  -
+windows  app-upgrade                        ./internal/app                ^Test(Upgrade|Online)  ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$|^TestUpgradeFromReleaseWorkBeforeListeningIsConstant$
+windows  app-upgrade-pre-listen             ./internal/app                ^TestUpgradeFromReleaseWorkBeforeListeningIsConstant$  -
+windows  app-upgrade-older-swaps            ./internal/app                ^TestOnlineUpgradeFromOlderReleasesBySwapsMatchesOffline$  -
 
 # macOS, without the race detector. The whole module on one runner hit
 # go test's 25m cap in internal/app in runs 50543042071 and 50558006478:
 # internal/app splits as on Windows, with the older-release upgrades on a
 # runner of their own. The packages no line lists run in the workflow's
 # rest and rest-n-z shards (ci.yml).
-darwin   app-a-f                            25m      ./internal/app/...             ^Test[A-F]  -
-darwin   app-g-p                            25m      ./internal/app/...             ^Test[G-P]  ^TestPrismUpgradeCandidateMigrationFailures$|^TestOnline
-darwin   app-q-z                            25m      ./internal/app/...             -           ^Test[A-P]|^TestUpgrade
-darwin   app-migrations                     25m      ./internal/app                 ^TestPrismUpgradeCandidateMigrationFailures$  -
-darwin   app-upgrade                        40m      ./internal/app                 ^Test(Upgrade|Online)  ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$
-darwin   app-upgrade-older                  25m      ./internal/app                 ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$  -
-darwin   transcode-playback                 25m      ./internal/transcode/...,./internal/playback/...,./internal/usenet/...  -  -
-darwin   catalog-livetv                     25m      ./internal/catalog/...,./internal/livetv/...  -  -
+darwin   app-a-f                            ./internal/app/...            ^Test[A-F]  -
+darwin   app-g-p                            ./internal/app/...            ^Test[G-P]  ^TestPrismUpgradeCandidateMigrationFailures$|^TestOnline
+darwin   app-q-z                            ./internal/app/...            -  ^Test[A-P]|^TestUpgrade
+darwin   app-migrations                     ./internal/app                ^TestPrismUpgradeCandidateMigrationFailures$  -
+darwin   app-upgrade                        ./internal/app                ^Test(Upgrade|Online)  ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$
+darwin   app-upgrade-older                  ./internal/app                ^TestOnlineUpgradeFromOlderReleasesMatchesOffline$  -
+darwin   transcode-playback                 ./internal/transcode/...,./internal/playback/...,./internal/usenet/... -  -
+darwin   catalog-livetv                     ./internal/catalog/...,./internal/livetv/... -  -

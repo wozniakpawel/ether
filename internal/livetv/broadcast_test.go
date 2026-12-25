@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -254,6 +255,52 @@ func TestBroadcastStallAndRecoveryKeepsOneOutput(t *testing.T) {
 		}
 		if runner.requests[0].DVRWindow != 30*time.Minute {
 			t.Fatal("DVR contract lost")
+		}
+	})
+}
+
+// A film that stops keeps its last picture for a few seconds, and then the screen
+// says so until it goes on.
+func TestStoppedFilmGivesWayToTheScreen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		format := smallBroadcastFormat()
+		runner := &broadcastFakeRunner{}
+		origin, tries := time.Now(), 0
+		film := broadcastPlan{id: "film", programme: true, mediaKey: 1, start: origin, end: origin.Add(time.Hour), open: func(ctx context.Context) (transcode.Decoder, func(), error) {
+			if tries++; tries > 1 && time.Since(origin) < time.Minute {
+				return nil, nil, core.ErrNotAvailable
+			}
+			return &broadcastFakeDecoder{origin: origin, format: format, closed: make(chan struct{}), value: 90, stall: tries == 1}, nil, nil
+		}, failed: func(error) time.Time { return time.Now().Add(time.Second) }}
+		b, err := newBroadcast(t.Context(), runner, broadcastFakePlanner{plan: film, screenPlan: broadcastPlan{id: "screen", open: func(context.Context) (transcode.Decoder, func(), error) {
+			return &broadcastFakeDecoder{format: format, closed: make(chan struct{}), value: 16}, nil, nil
+		}}}, format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.close()
+		if _, err := b.addRendition(t.Context(), "main", core.Decision{MaxHeight: 720}); err != nil {
+			t.Fatal(err)
+		}
+		b.start()
+		time.Sleep(90 * time.Second)
+		synctest.Wait()
+		b.close()
+		var shown []string
+		since := 0
+		frames := runner.encoders[0].snapshot()
+		for i, frame := range frames {
+			if i+1 == len(frames) || frames[i+1].Video[0] != frame.Video[0] {
+				shown = append(shown, fmt.Sprintf("%d for %v", frame.Video[0], (time.Duration(i+1-since)*format.FrameTime(1)).Round(time.Second)))
+				since = i + 1
+			}
+		}
+		t.Log(shown)
+		if tries < 30 {
+			t.Fatalf("opened only %d times in the minute it was away", tries)
+		}
+		if len(shown) < 3 || !strings.HasPrefix(shown[len(shown)-2], "16 for 4") && !strings.HasPrefix(shown[len(shown)-2], "16 for 5") || !strings.HasPrefix(shown[len(shown)-1], "90 for ") {
+			t.Fatalf("shown: %v", shown)
 		}
 	})
 }

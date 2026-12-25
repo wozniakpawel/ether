@@ -48,13 +48,29 @@ func (m *Manager) stagedHealthGate(ctx context.Context, s *session, g *generatio
 	dec := m.stagedHealthDecision(ctx, s, g)
 	if !check.RequireBeforePlayback && core.StagedHealthAllowed(ctx) && canStagedHealthMidPlay(ctx, s.caps, dec) {
 		if err, done := check.Verdict(); !done || !errors.Is(err, core.ErrArticleMissing) {
+			if done && err == nil {
+				g.noteHealthVerified()
+			}
 			return nil
 		}
 	}
-	if errors.Is(check.AwaitForViewer(ctx), core.ErrArticleMissing) {
+	err := check.AwaitForViewer(ctx)
+	if errors.Is(err, core.ErrArticleMissing) {
 		return core.ErrArticleMissing
 	}
+	if err == nil {
+		g.noteHealthVerified()
+	}
 	return ctx.Err()
+}
+
+// noteHealthVerified records that the rest of the sample passed, too, before
+// anything was delivered. The delivery is chosen next: a copy whose health is
+// not known goes out as a remux, a sound one as the file it is.
+func (g *generation) noteHealthVerified() {
+	verified := *g.res
+	verified.HealthVerified = true
+	g.res = &verified
 }
 
 func (m *Manager) stagedHealthDecision(ctx context.Context, s *session, g *generation) core.Decision {

@@ -15,6 +15,7 @@ const UnmatchedTitleName = core.UnmatchedTitleName
 type TitleNameSearch struct {
 	Matcher func(string) func(Title) TitleNameRank
 	Ranker  func(string, []Title) TitleNameRank
+	Leader  func(string) func(Title) bool
 }
 
 func (s *TitleNameSearch) Match(query string) func(Title) TitleNameRank {
@@ -22,6 +23,15 @@ func (s *TitleNameSearch) Match(query string) func(Title) TitleNameRank {
 		return func(Title) TitleNameRank { return UnmatchedTitleName }
 	}
 	return s.Matcher(query)
+}
+
+// Leads reports whether a title goes before those whose name does not answer the
+// query. Within both groups the score decides.
+func (s *TitleNameSearch) Leads(query string) func(Title) bool {
+	if s == nil || s.Leader == nil {
+		return func(Title) bool { return false }
+	}
+	return s.Leader(query)
 }
 
 func (s *TitleNameSearch) Rank(query string, items []Title) {

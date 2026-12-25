@@ -7,8 +7,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/datafs"
+
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // Analysing a large table off the writer.
@@ -61,6 +66,12 @@ func analyzeTable(ctx context.Context, conn *sql.Conn, name string) (time.Durati
 	}
 	if ctx.Err() != nil {
 		return 0, 0, ctx.Err()
+	}
+	if errors.Is(err, errNoScratchRoom) {
+		// It keeps the statistics it has, and the other tables have their turn.
+		// In place this would hold the writer for each index in full.
+		storeLog().Warn("store: the statistics of a table stay as they are for now", "table", name, "err", err)
+		return 0, 0, nil
 	}
 	if !errors.Is(err, errNotCopyable) {
 		return 0, 0, fmt.Errorf("copy planner statistics for %s: %w", name, err)
@@ -126,6 +137,7 @@ type tableSchema struct {
 	indexes []string // CREATE INDEX, in sqlite_schema order
 	columns []string // stored, insertable columns, quoted
 	rowid   bool     // copy the rowid explicitly (no INTEGER PRIMARY KEY alias)
+	order   []string // what the copy goes by, a batch at a time: the rowid or the key
 }
 
 func copySchema(ctx context.Context, conn *sql.Conn, table string) (tableSchema, error) {
@@ -163,6 +175,7 @@ func copySchema(ctx context.Context, conn *sql.Conn, table string) (tableSchema,
 	}
 	var pks int
 	var integerPK bool
+	keys := map[int]string{}
 	for cols.Next() {
 		var name, typ string
 		var pk, hidden int
@@ -177,6 +190,7 @@ func copySchema(ctx context.Context, conn *sql.Conn, table string) (tableSchema,
 		if pk > 0 {
 			pks++
 			integerPK = strings.EqualFold(typ, "INTEGER")
+			keys[pk] = quoteIdent(name)
 		}
 		if hidden == 0 {
 			s.columns = append(s.columns, quoteIdent(name))
@@ -189,14 +203,131 @@ func copySchema(ctx context.Context, conn *sql.Conn, table string) (tableSchema,
 	// An INTEGER PRIMARY KEY column is the rowid; otherwise the rowid is
 	// copied so the index records sqlite_stat4 samples hold match.
 	s.rowid = withoutRowid == 0 && !(pks == 1 && integerPK)
+	if s.rowid {
+		s.order = []string{"rowid"}
+		return s, nil
+	}
+	for i := 1; i <= pks; i++ {
+		s.order = append(s.order, keys[i])
+	}
 	return s, nil
+}
+
+const (
+	// scratchReserve is what a private copy leaves free on the disk it shares with
+	// the database, which could not write any more on a full one.
+	scratchReserve = 1 << 30
+	// scratchSmall may be copied with less, down to scratchLeast: most tables
+	// need no more, and their statistics are not to depend on a tidy disk.
+	scratchSmall = 64 << 20
+	scratchLeast = 256 << 20
+)
+
+var scratchLook = time.Second
+
+var errNoScratchRoom = errors.New("store: too little free space for a private copy")
+
+// scratchUsage is datafs.Usage; tests replace it.
+var scratchUsage = datafs.Usage
+
+// scratchRoom reports whether the copy at scratch may go on growing. Its size is
+// not known before it is done, and to add up that of the table in the database
+// would read all of it.
+func scratchRoom(scratch string) error {
+	_, free, err := scratchUsage(filepath.Dir(scratch))
+	if err != nil {
+		return err
+	}
+	var size int64
+	if info, err := os.Stat(scratch); err == nil {
+		size = info.Size()
+	}
+	if free >= scratchReserve || free >= scratchLeast && size <= scratchSmall {
+		return nil
+	}
+	return fmt.Errorf("%w: %d MB are free", errNoScratchRoom, free>>20)
+}
+
+// watchScratchRoom ends ctx when there is no room any more. One statement can
+// write gigabytes, an index and what is sorted for it, so it looks while they run.
+func watchScratchRoom(ctx context.Context, scratch string) (context.Context, func(error) error, error) {
+	// A drive that cannot be asked is tried: SQLite says when it is full.
+	if err := scratchRoom(scratch); errors.Is(err, errNoScratchRoom) {
+		return nil, nil, err
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		look := time.NewTicker(scratchLook)
+		defer look.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-look.C:
+				if err := scratchRoom(scratch); errors.Is(err, errNoScratchRoom) {
+					cancel(err)
+					return
+				}
+			}
+		}
+	}()
+	// The error of a statement that was ended for this says only that it was.
+	return ctx, func(err error) error {
+		cancel(nil)
+		<-done
+		if cause := context.Cause(ctx); err != nil && errors.Is(cause, errNoScratchRoom) {
+			return cause
+		}
+		// What is sorted for an index goes to the temporary folder, which can be
+		// another and smaller drive.
+		var full interface{ Code() int }
+		if errors.As(err, &full) && full.Code()&0xff == sqlite3.SQLITE_FULL {
+			return fmt.Errorf("%w: %w", errNoScratchRoom, err)
+		}
+		return err
+	}, nil
+}
+
+// copyScratchRows copies the rows of src.table in batches, going by order. The
+// read snapshot of the source ends with each, so imports and PASSIVE checkpoints
+// can recycle the WAL during the copy.
+func copyScratchRows(ctx context.Context, c *sql.Conn, table, cols string, order []string) error {
+	const batch = 4096
+	by := strings.Join(order, ",")
+	last := `SELECT ` + by + ` FROM main.` + quoteIdent(table) + ` ORDER BY ` + strings.Join(order, " DESC,") + ` DESC LIMIT 1`
+	// REPLACE: a value that has to be unique may move to a later row meanwhile.
+	first := `INSERT OR REPLACE INTO main.` + quoteIdent(table) + `(` + cols + `) SELECT ` + cols + ` FROM src.` + quoteIdent(table)
+	next := first + ` WHERE (` + by + `)>(` + strings.TrimSuffix(strings.Repeat("?,", len(order)), ",") + `) ORDER BY ` + by + ` LIMIT ` + strconv.Itoa(batch)
+	first += ` ORDER BY ` + by + ` LIMIT ` + strconv.Itoa(batch)
+	after := make([]any, len(order))
+	for query, args := first, []any(nil); ; query, args = next, after {
+		res, err := c.ExecContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("copy %s for planner statistics: %w", table, err)
+		}
+		count, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count < batch {
+			return nil
+		}
+		dest := make([]any, len(order))
+		for i := range after {
+			dest[i] = &after[i]
+		}
+		if err := c.QueryRowContext(ctx, last).Scan(dest...); err != nil {
+			return err
+		}
+	}
 }
 
 // scratchAnalyze copies table's rows into a new scratch database beside path,
 // analyses it there and returns the statistics rows. The source is attached
 // read-only: the copy never takes the database's write lock.
-func scratchAnalyze(ctx context.Context, path, table string, s tableSchema) (statRows, error) {
-	var out statRows
+func scratchAnalyze(ctx context.Context, path, table string, s tableSchema) (out statRows, err error) {
 	dir, base := filepath.Dir(path), filepath.Base(path)
 	sweepAnalyzeScratch(dir, base, time.Now())
 	f, err := os.CreateTemp(dir, base+".analyze-*")
@@ -210,6 +341,11 @@ func scratchAnalyze(ctx context.Context, path, table string, s tableSchema) (sta
 			_ = os.Remove(p)
 		}
 	}()
+	ctx, ended, err := watchScratchRoom(ctx, scratch)
+	if err != nil {
+		return out, err
+	}
+	defer func() { err = ended(err) }()
 	sdb, err := sql.Open("sqlite", sqliteFileURI(scratch)+"?_pragma=journal_mode(OFF)&_pragma=synchronous(OFF)&_pragma=foreign_keys(0)")
 	if err != nil {
 		return out, err
@@ -236,30 +372,8 @@ func scratchAnalyze(ctx context.Context, path, table string, s tableSchema) (sta
 			return out, fmt.Errorf("%.60s: %w", q, err)
 		}
 	}
-	copyRows := `INSERT INTO main.` + quoteIdent(table) + `(` + cols + `) SELECT ` + cols + ` FROM src.` + quoteIdent(table)
-	if table == "catalog_titles" {
-		// End the source read snapshot between batches so catalogue imports
-		// and PASSIVE checkpoints can recycle the WAL during the copy.
-		const batch = 4096
-		var after int64
-		for query, args := copyRows+` ORDER BY key LIMIT ?`, []any{batch}; ; query, args = copyRows+` WHERE key>? ORDER BY key LIMIT ?`, []any{after, batch} {
-			res, err := c.ExecContext(ctx, query, args...)
-			if err != nil {
-				return out, fmt.Errorf("copy catalogue for planner statistics: %w", err)
-			}
-			count, err := res.RowsAffected()
-			if err != nil {
-				return out, err
-			}
-			if count < batch {
-				break
-			}
-			if err := c.QueryRowContext(ctx, `SELECT MAX(key) FROM main.catalog_titles`).Scan(&after); err != nil {
-				return out, err
-			}
-		}
-	} else if _, err := c.ExecContext(ctx, copyRows); err != nil {
-		return out, fmt.Errorf("copy %s for planner statistics: %w", table, err)
+	if err := copyScratchRows(ctx, c, table, cols, s.order); err != nil {
+		return out, err
 	}
 	steps = []string{`DETACH src`}
 	steps = append(steps, s.indexes...)
@@ -374,4 +488,79 @@ func installStats(ctx context.Context, conn *sql.Conn, table string, stats statR
 		return 0, err
 	}
 	return time.Since(began), nil
+}
+
+// scratchIndexStats takes the statistics the wanted indexes will have on table,
+// by their names in lower case, from a private copy. An index without rows has
+// none and is left out.
+func scratchIndexStats(ctx context.Context, db *sql.DB, table string, wanted []SQLiteIndex) (map[string]*statRows, error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	path, large, err := copyCandidate(ctx, conn, table)
+	var schema tableSchema
+	if err == nil && large {
+		schema, err = copySchema(ctx, conn, table)
+	}
+	_ = conn.Close() // the copy takes its time and needs no connection of the pool
+	if err != nil || path == "" || !large {
+		return nil, err
+	}
+	schema.indexes = nil
+	for _, index := range wanted {
+		schema.indexes = append(schema.indexes, index.DDL)
+	}
+	stats, err := scratchAnalyze(ctx, path, table, schema)
+	gateOfDB(ctx, db).kickReclaim()
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]*statRows{}
+	of := func(name any) *statRows {
+		key := strings.ToLower(fmt.Sprint(name))
+		if out[key] == nil {
+			out[key] = &statRows{}
+		}
+		return out[key]
+	}
+	for _, row := range stats.stat1 {
+		if row[0] != nil {
+			s := of(row[0])
+			s.stat1 = append(s.stat1, row)
+		}
+	}
+	for _, row := range stats.stat4 {
+		s := of(row[0])
+		s.stat4 = append(s.stat4, row)
+	}
+	return out, nil
+}
+
+// insertIndexStats records the statistics of one new index of table. ANALYZE of
+// the index-less schema table creates what is missing for them, and makes this
+// connection load them. The others do so with the index itself.
+func insertIndexStats(ctx context.Context, tx *sql.Tx, table string, stats statRows) error {
+	const reload = `ANALYZE sqlite_schema`
+	var tables int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE name IN ('sqlite_stat1','sqlite_stat4')`).Scan(&tables); err != nil {
+		return err
+	}
+	if tables != 2 {
+		if _, err := tx.ExecContext(ctx, reload); err != nil {
+			return err
+		}
+	}
+	for _, r := range stats.stat1 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES(?,?,?)`, table, r[0], r[1]); err != nil {
+			return err
+		}
+	}
+	for _, r := range stats.stat4 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO sqlite_stat4(tbl, idx, neq, nlt, ndlt, sample) VALUES(?,?,?,?,?,?)`, table, r[0], r[1], r[2], r[3], r[4]); err != nil {
+			return err
+		}
+	}
+	_, err := tx.ExecContext(ctx, reload)
+	return err
 }

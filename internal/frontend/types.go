@@ -116,6 +116,9 @@ func PausedSessionAway(state string, lastActionAt, now time.Time) bool {
 // SessionVisible reports whether ps belongs in protocol session lists.
 func SessionVisible(ps *PlaySession) bool { return core.SessionVisible(ps) }
 
+// IsChannelInput reports whether a client ID is an own channel reading the film it airs.
+func IsChannelInput(clientID string) bool { return core.IsChannelInput(clientID) }
+
 // SessionPaused reports whether ps is explicitly paused (and not yet away).
 func SessionPaused(ps *PlaySession) bool { return core.SessionPaused(ps) }
 

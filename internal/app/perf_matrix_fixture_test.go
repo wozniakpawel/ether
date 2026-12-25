@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontends/vela"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 	"github.com/braedonsaunders/ether/internal/perfharness"
 	"github.com/braedonsaunders/ether/internal/personalize"
 )
@@ -263,8 +264,7 @@ func seedPerfMatrixLive(ctx context.Context, tx *sql.Tx, now time.Time) error {
 			if err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES (?,?,?,?,?)",
-				sourceID, id, p.Start.UnixMilli(), p.End.UnixMilli(), string(doc)); err != nil {
+			if _, err := livetvtest.InsertAiring(ctx, tx, sourceID, id, p.Start.UnixMilli(), p.End.UnixMilli(), string(doc)); err != nil {
 				return err
 			}
 		}

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/kindstream"
 	"github.com/braedonsaunders/ether/internal/libraries"
 	"github.com/braedonsaunders/ether/internal/plugins"
@@ -110,7 +111,7 @@ func openHostFile(hk *HostKind, src core.PlayableSource) (kindstream.ByteSource,
 		return nil, core.ErrSourceUnavailable
 	}
 	defer r.Close()
-	f, err := r.Open(rel)
+	f, err := encguard.KeepOpen(r.Open(rel))
 	if err != nil {
 		return nil, core.ErrSourceUnavailable
 	}

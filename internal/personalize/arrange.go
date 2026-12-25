@@ -1315,7 +1315,7 @@ func (e *Engine) HubItemsFor(ctx context.Context, u *core.User, hc core.HubConte
 		selected, shared = e.modelForPage(ctx, &user, hc, exclusionSig, pl.usesSharedChart(user.ID, hc, section))
 	}
 	owner, _ := e.ownerRows(ctx, &user, hc, section, pl, false, selected)
-	e.refillHomeCollections(ctx, &user, hc, section, pl, selected, owner)
+	e.refillHomeCollections(ctx, &user, hc, section, pl, selected, owner, false)
 	if selected == nil {
 		selected = &userModel{user: user, generic: true, taste: &Taste{}}
 	}

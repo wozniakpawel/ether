@@ -11,13 +11,16 @@ import { useCatalogWatchlist } from "../libraries/browser/useCatalogWatchlist";
 
 export function CollectionItemDrawer({
   item,
+  episode,
   onClose,
   onLibraryChange,
   memberAction,
 }: {
-  item: TitleCard;
+  item: Pick<TitleCard, "key" | "type" | "title" | "itemRef">;
+  /** Open the show at this episode. */
+  episode?: { season: number; key: string };
   onClose: () => void;
-  onLibraryChange: () => void;
+  onLibraryChange?: () => void;
   memberAction?: ReactNode;
 }) {
   const libraries = useAsync(librariesApi.list, []);
@@ -60,6 +63,7 @@ export function CollectionItemDrawer({
   return (
     <CollectionTitleInspector
       item={item}
+      episode={episode}
       library={library}
       onClose={onClose}
       onLibraryChange={onLibraryChange}
@@ -70,15 +74,17 @@ export function CollectionItemDrawer({
 
 function CollectionTitleInspector({
   item,
+  episode,
   library,
   onClose,
   onLibraryChange,
   memberAction,
 }: {
-  item: TitleCard;
+  item: Pick<TitleCard, "key" | "type">;
+  episode?: { season: number; key: string };
   library?: Library;
   onClose: () => void;
-  onLibraryChange: () => void;
+  onLibraryChange?: () => void;
   memberAction?: ReactNode;
 }) {
   const [titleKey, setTitleKey] = useState(item.key);
@@ -88,6 +94,7 @@ function CollectionTitleInspector({
     <TitleInspector
       key={titleKey}
       titleKey={titleKey}
+      initialEpisode={titleKey === item.key ? episode : undefined}
       arrSource={source?.startsWith("arr:") ? source.slice(4) : undefined}
       manualSeed={{ libraryId: item.type === "movie" ? library?.id : undefined }}
       onMatch={setTitleKey}

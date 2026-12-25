@@ -1,8 +1,10 @@
 package app
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -11,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/localmedia"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 	"github.com/braedonsaunders/ether/internal/subtitles"
 	"github.com/braedonsaunders/ether/internal/trackmatch"
@@ -45,7 +48,7 @@ func (a *App) localMediaService() *localmedia.Service {
 		LinkPaths:              a.localLinkPaths,
 		OnMembershipChanged: func(id core.LibraryID) {
 			if a.libraries != nil {
-				a.libraries.Touch()
+				a.libraries.ContentsChanged()
 			}
 			if a.catalog != nil {
 				a.catalog.QueueLibraryMembershipRefresh(core.LocalCatalogueSource(id))
@@ -324,7 +327,7 @@ func (a *App) prepareLocalFile(ctx context.Context, release core.Release) ([]byt
 			if err := svc.CheckIndexedRelease(ctx, release.GUID, release.ID); errors.Is(err, localmedia.ErrRootOffline) {
 				return nil, core.ErrLocalRootOffline
 			} else if err != nil {
-				return nil, core.ErrSourceUnavailable
+				return nil, a.localFileFailure(file.ID, err)
 			}
 			if core.ExplicitPlay(ctx) || core.IsPlaybackDelivery(ctx) {
 				if runner := a.localRunner(); runner != nil {
@@ -340,7 +343,7 @@ func (a *App) prepareLocalFile(ctx context.Context, release core.Release) ([]byt
 			return nil, core.ErrLocalRootOffline
 		}
 		if err != nil {
-			return nil, core.ErrSourceUnavailable
+			return nil, a.localFileFailure(file.ID, err)
 		}
 		link, linkErr := readArrSTRM(f)
 		_ = f.Close()
@@ -358,13 +361,26 @@ func (a *App) prepareLocalFile(ctx context.Context, release core.Release) ([]byt
 		return nil, core.ErrLocalRootOffline
 	}
 	if err != nil {
-		return nil, core.ErrSourceUnavailable
+		return nil, a.localFileFailure(file.ID, err)
 	}
 	_ = src.Close()
 	if runner := a.localRunner(); runner != nil {
 		runner.NotifyPlayedForEpisode(file.ID, release.LocalEpisode)
 	}
 	return (adapters.LocalPayload{LocalRef: release.GUID, ReleaseID: release.ID}).Encode(), nil
+}
+
+// localFileFailure is core.ErrSourceUnavailable with the reason a local file
+// did not open, for the owner's history and log. It never holds a path.
+func (a *App) localFileFailure(fileID int64, err error) error {
+	why := localmedia.OpenFailure(err)
+	if a.log != nil {
+		a.log.Info("local file did not open", "file", fileID, "reason", cmp.Or(why, logredact.ErrorKind(err)))
+	}
+	if why == "" {
+		return core.ErrSourceUnavailable
+	}
+	return fmt.Errorf("%w: %s", core.ErrSourceUnavailable, why)
 }
 
 func (a *App) probeDeferredLocal(ctx context.Context, rel core.Release, played bool) (core.MediaInfo, bool) {

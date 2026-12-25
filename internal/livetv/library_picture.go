@@ -21,7 +21,20 @@ import (
 const (
 	baselineSoftwareKbps = 3000 // 720p, and the source limit of a host without hardware
 	baselineHardwareKbps = 6000 // 1080p, and the source limit of a host with hardware
+
+	// The first try at a programme that is on already may open a larger copy: the
+	// baseline's limit leaves copies that look worse than the channel's picture.
+	// A copy that doesn't open or keep up gives way to one within the baseline.
+	firstCopySoftwareKbps = 10000
+	firstCopyHardwareKbps = 20000
 )
+
+func firstCopyKbps(hardware bool) int {
+	if hardware {
+		return firstCopyHardwareKbps
+	}
+	return firstCopySoftwareKbps
+}
 
 // libraryUpgradesReady offers pictures better than the baseline. The picture is
 // chosen when a channel starts, and keeps its size while it runs.
@@ -184,12 +197,16 @@ func pictureProfile(height int) string {
 // also explains a picture that stays at 1080p. p holds a 1080p reservation.
 func (s *Service) uhdLibraryPicture(p *libraryPicture, measured transcode.ChannelCapability, viewer bool, limit int) bool {
 	verdict, _ := measured.Judge("hevc", 2160)
+	room, ok := s.transcoder().(interface{ UHDChannelMemory() bool })
+	roomy := !ok || room.UHDChannelMemory()
 	p.limit = core.ChannelPictureGraphics
 	if !p.hardware {
 		p.limit = core.ChannelPictureProcessor
 	}
 	if !measured.UHDChecked() {
 		p.limit = core.ChannelPictureUntested
+	} else if _, tried := measured.Tier("hevc", 2160); !tried && !roomy {
+		p.limit = core.ChannelPictureMemory // the check leaves 4K out for that
 	}
 	p.reason = pictureReason(p.limit, 0)
 	if verdict != transcode.ChannelFast {
@@ -212,7 +229,7 @@ func (s *Service) uhdLibraryPicture(p *libraryPicture, measured transcode.Channe
 		stays("the first viewer does not take it")
 		return false
 	}
-	if room, ok := s.transcoder().(interface{ UHDChannelMemory() bool }); ok && !room.UHDChannelMemory() {
+	if !roomy {
 		p.limit, p.reason = core.ChannelPictureMemory, pictureReason(core.ChannelPictureMemory, 0)
 		stays("not enough free memory")
 		return false
@@ -227,6 +244,20 @@ func (s *Service) uhdLibraryPicture(p *libraryPicture, measured transcode.Channe
 	full.limit, full.reason = core.ChannelPictureUnlimited, pictureReason(core.ChannelPictureUnlimited, 0)
 	*p = full
 	return true
+}
+
+// convertsUHD reports a server whose check decoded and converted a 4K film fast
+// enough for a 4K channel.
+func (s *Service) convertsUHD() bool {
+	source, ok := s.transcoder().(interface {
+		ChannelCapability() (transcode.ChannelCapability, bool)
+	})
+	if !ok {
+		return false
+	}
+	measured, _ := source.ChannelCapability()
+	verdict, _ := measured.Judge("hevc", 2160)
+	return verdict == transcode.ChannelFast
 }
 
 // playsUHDChannel asks the movie decision whether this app plays the 4K

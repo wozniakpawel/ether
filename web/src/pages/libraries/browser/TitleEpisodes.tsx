@@ -350,6 +350,7 @@ export function TitleEpisodes({
                   type="button"
                   className="catalog-episode-row"
                   aria-haspopup="dialog"
+                  aria-current={focus?.key === e.key ? "true" : undefined}
                   onClick={() => onFocusChange({ season: e.season, key: e.key, showDetails: true })}
                 >
                   <span className="catalog-episode-num">{e.episode}</span>

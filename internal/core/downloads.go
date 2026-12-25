@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"time"
 )
 
 // Offline downloads (Plex Downloads / the Download Queue API): a title is
@@ -18,6 +19,18 @@ var ErrDownloadNeedsTranscode = errors.New("download: source codecs cannot be co
 // ErrDownloadBudget is returned when a download would exceed the
 // temporary disk budget for remuxed files.
 var ErrDownloadBudget = errors.New("download: temporary disk budget exceeded")
+
+// DownloadSourceError is a download that failed because its source stopped, not
+// because of the file. Another try needs the source opened anew.
+type DownloadSourceError struct {
+	// EndedAt is how long the file became when no read failed, else zero. Some
+	// files name a longer time than they hold and end there every time.
+	EndedAt time.Duration
+	Err     error
+}
+
+func (e *DownloadSourceError) Error() string { return e.Err.Error() }
+func (e *DownloadSourceError) Unwrap() error { return e.Err }
 
 // DownloadRemuxRequest is one whole-file remux to MP4.
 type DownloadRemuxRequest struct {
@@ -36,6 +49,9 @@ type DownloadRemuxRequest struct {
 	Caps ClientCaps
 	// Options are the per-request transcode choices (bitrate, height, burn).
 	Options DecideOptions
+	// EndedAt is DownloadSourceError.EndedAt of the try before. A file that ends
+	// there again is whole.
+	EndedAt time.Duration
 }
 
 // DownloadRemuxer copies a resolved source into a temporary faststart MP4.

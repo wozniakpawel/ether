@@ -45,6 +45,18 @@ func BeginLongRead(db *sql.DB, reason string) func() {
 	})
 }
 
+// LongReadHoldsWAL reports an announced read of the whole database (BeginLongRead), a
+// backup's for example, which keeps the write-ahead log for as long as it takes.
+func LongReadHoldsWAL(ctx context.Context, db *sql.DB) bool {
+	gate := gateOfDB(ctx, db)
+	if gate == nil {
+		return false
+	}
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+	return len(gate.walLongReads) > 0
+}
+
 // longReadLocked returns one of the known readers, preferring a backup.
 // The caller holds g.mu.
 func (g *writeGate) longReadLocked() (wait chan struct{}, reason string) {

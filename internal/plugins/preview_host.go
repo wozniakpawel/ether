@@ -40,7 +40,7 @@ func (m *Manager) previewFetchOne(ctx context.Context, network []string, req Fet
 	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return FetchResponse{}, fmt.Errorf("%w: bad url", ErrPermissionDenied)
 	}
-	if err := m.CheckIndexerNetwork(u.Hostname()); err != nil {
+	if err := m.CheckIndexerURL(u); err != nil {
 		return FetchResponse{}, err
 	}
 	if !hostAllowed(network, u.Hostname()) {
@@ -71,7 +71,7 @@ func (m *Manager) previewFetchOne(ctx context.Context, network []string, req Fet
 	})
 	previous := client.CheckRedirect
 	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
-		if err := m.CheckIndexerNetwork(next.URL.Hostname()); err != nil {
+		if err := m.CheckIndexerURL(next.URL); err != nil {
 			return err
 		}
 		redirectHeaders.Apply(next)

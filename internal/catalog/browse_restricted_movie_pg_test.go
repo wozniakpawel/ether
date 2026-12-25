@@ -178,9 +178,9 @@ func TestPostgresRestrictedMovieBrowseLabelPaging(t *testing.T) {
 	if err := c.SetTitleTags(ctx, core.MovieKey(9), nil); err != nil {
 		t.Fatal(err)
 	}
-	check(0, named) // The tag outside this movie library still suppresses the unnamed fallback.
+	check(0, named)
 	exec(`DELETE FROM catalog_owner_tags WHERE key=? AND tag=?`, core.PluginKeyOffset+1, tag)
-	check(0, unnamed, named)
+	check(0, named) // The unnamed movie doesn't carry the label.
 
 	// A second allowed label can fill a deep page. No early cap on either
 	// grant set or rank scan can change the ordinal of these titles.

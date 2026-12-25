@@ -54,6 +54,13 @@ func PlaybackUnavailableMessage(languages ...string) string {
 	return viewerPlaybackText[locale].unavailable
 }
 
+// NoCopyFoundMessage is for a title that nothing here can deliver. Trying again
+// would not help.
+func NoCopyFoundMessage(languages ...string) string {
+	message := core.ErrNoCopyFound.Error()
+	return rowtext.Label(message).Render(rowtext.Locale(languages...), message)
+}
+
 // PlaybackStreamLimitMessage tells the viewer how to free a playback slot.
 func PlaybackStreamLimitMessage(languages ...string) string {
 	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
@@ -107,6 +114,9 @@ func PlaybackSourceProblem(err error, languages ...string) (code string, status 
 	_, locale := language.MatchStrings(playbackErrorLocaleMatcher, languages...)
 	text := viewerPlaybackText[locale]
 	if delay := time.Until(core.SourceRetryAt(err)); delay > 0 {
+		if core.SourceRetryAssumed(err) {
+			return "playback_unavailable", http.StatusServiceUnavailable, text.unavailable
+		}
 		minutes := (delay + time.Minute - 1) / time.Minute
 		return "playback_unavailable", http.StatusServiceUnavailable, fmt.Sprintf(playbackRetryText[locale], minutes)
 	}

@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/egress"
@@ -44,6 +43,8 @@ type ToolResult struct {
 	Name       string
 	Content    string
 	IsError    bool
+	// Ref is a number the caller knows the result by. It is not sent.
+	Ref int
 }
 
 // StreamMessage is a tool-capable chat message. Role is system, user,
@@ -62,10 +63,21 @@ type ToolRequest struct {
 	Messages    []StreamMessage
 	Tools       []ToolDef
 	Temperature float64
-	MaxTokens   int
-	// ToolChoice is empty for automatic selection, "required", or a tool name.
+	// MaxTokens is the largest reply to ask for; zero is what the model gives.
+	MaxTokens int
+	// AnswerLeft is what is left of the owner's limit for an answer that takes
+	// several requests (Client.AnswerLimit). Zero is all of it.
+	AnswerLeft int
+	// ToolChoice is empty for automatic selection, "required",
+	// ToolChoiceNone, or a tool name.
 	ToolChoice string
+	// lowEffort asks a thinking model to think less.
+	lowEffort bool
 }
+
+// ToolChoiceNone asks for an answer in words. The tools are still sent, since
+// some services want them for the calls in the history.
+const ToolChoiceNone = "none"
 
 // EventKind classifies stream events.
 type EventKind string
@@ -75,9 +87,11 @@ const (
 	EventToolCallStart EventKind = "tool-call-start"
 	EventToolCallDelta EventKind = "tool-call-delta"
 	EventToolCall      EventKind = "tool-call"
-	EventUsage         EventKind = "usage"
-	EventDone          EventKind = "done"
-	EventError         EventKind = "error"
+	// EventToolCallDropped ends a call that was cut off and not made again.
+	EventToolCallDropped EventKind = "tool-call-dropped"
+	EventUsage           EventKind = "usage"
+	EventDone            EventKind = "done"
+	EventError           EventKind = "error"
 )
 
 // Event is one streamed model output unit.
@@ -153,6 +167,28 @@ func toolsRefusal(status int, body []byte) error {
 	return &providerHTTPError{code: status, message: "llm stream: " + msg}
 }
 
+// refusesToolChoice reports a model that takes tools but not the order to use
+// one.
+func refusesToolChoice(err error) bool {
+	return errors.Is(err, ErrToolsUnsupported) && strings.Contains(strings.ToLower(err.Error()), "tool_choice")
+}
+
+func refusesEffort(err error) bool {
+	var refusal *providerHTTPError
+	return errors.As(err, &refusal) && !refusal.late && refusal.code/100 == 4 &&
+		(strings.Contains(strings.ToLower(refusal.message), "reasoning") || strings.Contains(strings.ToLower(refusal.message), "effort"))
+}
+
+// lateRefusal is toolsRefusal for an error event inside a stream.
+func lateRefusal(body []byte) error {
+	err := toolsRefusal(http.StatusBadRequest, body)
+	var refusal *providerHTTPError
+	if errors.As(err, &refusal) {
+		refusal.late = true
+	}
+	return err
+}
+
 // normalizeToolRequest collects system instructions before provider encoding.
 func normalizeToolRequest(req ToolRequest) ToolRequest {
 	for i, message := range req.Messages {
@@ -196,26 +232,57 @@ func (c *Client) StreamTools(ctx context.Context, req ToolRequest) (<-chan Event
 	}
 	p, base := cfg.Endpoint()
 	req = normalizeToolRequest(req)
+	if req.AnswerLeft > 0 {
+		cfg.AnswerTokens = ownerLimit(cfg, req.AnswerLeft)
+	}
 	generation := c.health.begin(cfg)
 	out := make(chan Event, 32)
 	go func() {
 		defer close(out)
-		var err error
 		finish := ""
-		switch {
-		// api.openai.com's reasoning models take function tools only on the
-		// Responses API (/v1/responses); OpenAI-compatible servers (including
-		// OpenRouter, Groq and custom endpoints) stay on chat/completions.
-		case p.ID == "openai":
-			finish, err = c.streamOpenAIResponses(ctx, base, cfg, req, out)
-		case p.API == config.LLMAPIAnthropic:
-			err = c.streamAnthropic(ctx, base, cfg, req, out)
-		case p.API == config.LLMAPIGoogle:
-			err = c.streamGemini(ctx, base, cfg, req, out)
-		default:
-			err = c.streamOpenAI(ctx, base, cfg, req, out)
+		send := func(req ToolRequest, out chan<- Event) (err error) {
+			switch {
+			// api.openai.com's reasoning models take function tools only on the
+			// Responses API (/v1/responses); OpenAI-compatible servers (including
+			// OpenRouter, Groq and custom endpoints) stay on chat/completions.
+			case p.ID == "openai":
+				finish, err = c.streamOpenAIResponses(ctx, base, cfg, req, out)
+			case p.API == config.LLMAPIAnthropic:
+				err = c.streamAnthropic(ctx, base, cfg, req, out)
+			case p.API == config.LLMAPIGoogle:
+				err = c.streamGemini(ctx, base, cfg, req, out)
+			default:
+				err = c.streamOpenAI(ctx, base, cfg, req, out)
+			}
+			return err
+		}
+		reply, original := &longReply{}, req
+		err := errTruncated
+		for errors.Is(err, errTruncated) {
+			input := estimateTokens(req)
+			req.MaxTokens = c.replyBudget(cfg, req.MaxTokens, input)
+			err = reply.stream(ctx, out, func(out chan<- Event) error {
+				return c.sendAccepted(ctx, cfg, &req, input, func(req ToolRequest) error { return send(req, out) })
+			})
+			if !errors.Is(err, errTruncated) || ctx.Err() != nil {
+				break
+			}
+			more, stop := c.goOn(cfg, reply, original, &req)
+			if !more {
+				err = stop
+				finish = "stop"
+				break
+			}
+			c.log.Debug("model reply goes on after its length limit", "model", cfg.Model, "budget", req.MaxTokens)
+		}
+		for _, call := range reply.dropped {
+			call.Kind = EventToolCallDropped
+			sendEvent(ctx, out, call)
 		}
 		healthErr := err
+		if errors.Is(err, ErrAnswerLimit) {
+			healthErr = nil // the owner's wish, no fault of the service
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			healthErr = ctxErr
 			if err != nil {
@@ -232,6 +299,45 @@ func (c *Client) StreamTools(ctx context.Context, req ToolRequest) (<-chan Event
 	return out, nil
 }
 
+// sendAccepted sends a request and repeats it as long as the service refuses
+// something Ether can do without. Refusals come before the reply begins.
+func (c *Client) sendAccepted(ctx context.Context, cfg config.LLM, req *ToolRequest, input int, send func(ToolRequest) error) error {
+	lasting := false
+	for {
+		err := send(*req)
+		if ctx.Err() != nil {
+			return err
+		}
+		if req.ToolChoice != "" && refusesToolChoice(err) {
+			// Newer models choose for themselves; the messages say what is
+			// expected of them.
+			req.ToolChoice = ""
+			continue
+		}
+		if req.lowEffort && refusesEffort(err) {
+			req.lowEffort = false
+			continue
+		}
+		if c.refusesBudgetName(cfg, err) {
+			continue
+		}
+		budget, stays, smaller := c.refused(cfg, req.MaxTokens, input, err)
+		if !smaller {
+			if lasting && replyBegan(err) {
+				c.accepted(cfg, req.MaxTokens)
+			}
+			return c.questionTooLong(cfg, err)
+		}
+		req.MaxTokens, lasting = budget, stays
+	}
+}
+
+// replyBegan reports whether the service took the request, however the reply
+// ended.
+func replyBegan(err error) bool {
+	return err == nil || errors.Is(err, errTruncated) || errors.Is(err, errStreamInterrupted)
+}
+
 func sendEvent(ctx context.Context, out chan<- Event, ev Event) bool {
 	select {
 	case out <- ev:
@@ -241,32 +347,20 @@ func sendEvent(ctx context.Context, out chan<- Event, ev Event) bool {
 	}
 }
 
-// StreamIdleTimeout bounds silence on a model stream. A stream that keeps
-// sending runs until the caller's own deadline; the client's whole-request
-// timeout would cut a long answer off mid-sentence.
-const StreamIdleTimeout = 2 * time.Minute
+// ErrNoConnection reports that the model's service cannot be reached or that
+// its connection broke off.
+var ErrNoConnection = errors.New("no connection to the language model")
 
-// ErrStreamIdle reports a model stream that sent nothing for
-// StreamIdleTimeout.
-var ErrStreamIdle = errors.New("the language model sent nothing for 2 minutes")
-
-// openStream POSTs and returns the SSE body, mapping tool refusals. The
-// response is bounded by silence (StreamIdleTimeout) and ctx, not by the
-// client's whole-request timeout.
+// openStream POSTs and returns the SSE body, mapping tool refusals. A model may
+// think in silence for as long as it needs: only ctx ends the wait, or the
+// network when nobody is at the other end any more (streamTransport).
 func (c *Client) openStream(ctx context.Context, url string, h http.Header, body any) (io.ReadCloser, error) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithCancelCause(ctx)
-	idle := time.AfterFunc(StreamIdleTimeout, func() { cancel(ErrStreamIdle) })
-	stop := func() {
-		idle.Stop()
-		cancel(nil)
-	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(b))
 	if err != nil {
-		stop()
 		return nil, err
 	}
 	req.Header = h.Clone()
@@ -276,43 +370,34 @@ func (c *Client) openStream(ctx context.Context, url string, h http.Header, body
 	streaming.Timeout = 0
 	resp, err := streaming.Do(req)
 	if err != nil {
-		stop()
-		if errors.Is(context.Cause(ctx), ErrStreamIdle) {
-			return nil, ErrStreamIdle
-		}
-		return nil, err
+		return nil, noConnection(ctx, err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		defer stop()
 		defer resp.Body.Close()
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return nil, toolsRefusal(resp.StatusCode, raw)
 	}
-	return &idleBody{ReadCloser: resp.Body, ctx: ctx, idle: idle, stop: stop}, nil
+	return &streamBody{ReadCloser: resp.Body, ctx: ctx}, nil
 }
 
-// idleBody re-arms the silence timer on every byte the model sends.
-type idleBody struct {
-	io.ReadCloser
-	ctx  context.Context
-	idle *time.Timer
-	stop func()
-}
-
-func (b *idleBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if n > 0 {
-		b.idle.Reset(StreamIdleTimeout)
+func noConnection(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	if err != nil && errors.Is(context.Cause(b.ctx), ErrStreamIdle) {
-		err = ErrStreamIdle
+	return fmt.Errorf("%w: %w", ErrNoConnection, err)
+}
+
+type streamBody struct {
+	io.ReadCloser
+	ctx context.Context
+}
+
+func (b *streamBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF {
+		err = noConnection(b.ctx, err)
 	}
 	return n, err
-}
-
-func (b *idleBody) Close() error {
-	b.stop()
-	return b.ReadCloser.Close()
 }
 
 // scanSSE dispatches each data frame and reports whether it saw [DONE].
@@ -438,7 +523,7 @@ func (c *Client) streamOpenAI(ctx context.Context, base string, cfg config.LLM, 
 	}
 	if req.ToolChoice != "" {
 		choice := any(req.ToolChoice)
-		if req.ToolChoice != "required" {
+		if req.ToolChoice != "required" && req.ToolChoice != ToolChoiceNone {
 			choice = map[string]any{"type": "function", "function": map[string]any{"name": req.ToolChoice}}
 		}
 		body["tool_choice"] = choice
@@ -446,16 +531,11 @@ func (c *Client) streamOpenAI(ctx context.Context, base string, cfg config.LLM, 
 	if req.Temperature != 0 {
 		body["temperature"] = req.Temperature
 	}
-	// Always bound the reply, as in chatOnceBudget (#649): an unbounded request
-	// makes some routers drop every provider.
-	maxTokens := req.MaxTokens
-	if maxTokens <= 0 {
-		maxTokens = defaultChatMaxTokens
-	}
-	if useMaxCompletionTokens(cfg) {
-		body["max_completion_tokens"] = maxTokens
-	} else {
-		body["max_tokens"] = maxTokens
+	body[c.budgetName(cfg)] = req.MaxTokens
+	if p, _ := cfg.Endpoint(); req.lowEffort && p.ID == "openrouter" {
+		body["reasoning"] = chatReasoning{Effort: "low"}
+	} else if _, effort := themedRowsBudget(p, cfg.Model); req.lowEffort && effort != "" {
+		body["reasoning_effort"] = effort
 	}
 	rc, err := c.openStream(ctx, base+"/chat/completions", openAIHeaders(cfg.APIKey), body)
 	if err != nil && strings.Contains(strings.ToLower(err.Error()), "stream_options") {
@@ -500,7 +580,7 @@ func (c *Client) streamOpenAI(ctx context.Context, base string, cfg config.LLM, 
 			return true
 		}
 		if chunk.Error != nil {
-			stream.err = toolsRefusal(http.StatusBadRequest, data)
+			stream.err = lateRefusal(data)
 			return false
 		}
 		if chunk.Usage != nil {
@@ -515,11 +595,11 @@ func (c *Client) streamOpenAI(ctx context.Context, base string, cfg config.LLM, 
 				stream.input(stream.call(d.Index), d.ID, d.Function.Name, d.Function.Arguments)
 			}
 			stream.finishReason(ch.FinishReason)
-			if stream.err != nil {
+			if stream.err != nil && !errors.Is(stream.err, errTruncated) {
 				return false
 			}
 		}
-		return true
+		return true // a cut-off reply still reports its tokens
 	})
 	// Compatible servers may use [DONE] without a choice finish reason.
 	stream.done = stream.done || done
@@ -593,13 +673,14 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, base string, cfg con
 	}
 	if req.ToolChoice != "" {
 		choice := any(req.ToolChoice)
-		if req.ToolChoice != "required" {
+		if req.ToolChoice != "required" && req.ToolChoice != ToolChoiceNone {
 			choice = map[string]any{"type": "function", "name": req.ToolChoice}
 		}
 		body["tool_choice"] = choice
 	}
-	if req.MaxTokens > 0 {
-		body["max_output_tokens"] = req.MaxTokens
+	body["max_output_tokens"] = req.MaxTokens
+	if req.lowEffort {
+		body["reasoning"] = chatReasoning{Effort: "low"}
 	}
 	rc, err := c.openStream(ctx, base+"/responses", openAIHeaders(cfg.APIKey), body)
 	if err != nil {
@@ -689,6 +770,9 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, base string, cfg con
 			stream.done = true
 			return false
 		case "response.incomplete":
+			if u := ev.Response.Usage; u != nil {
+				stream.emit(Event{Kind: EventUsage, InputTokens: u.InputTokens, CachedInputTokens: u.InputTokensDetails.CachedTokens, OutputTokens: u.OutputTokens})
+			}
 			stream.err = errStreamIncomplete
 			if streamTokenLimit(ev.Response.IncompleteDetails.Reason) {
 				stream.err = errTruncated
@@ -702,7 +786,7 @@ func (c *Client) streamOpenAIResponses(ctx context.Context, base string, cfg con
 				msg = []byte(ev.Response.Error.Message)
 			}
 			// StreamTools reports the returned error as the one EventError.
-			stream.err = toolsRefusal(http.StatusBadRequest, msg)
+			stream.err = lateRefusal(msg)
 		}
 		return stream.err == nil
 	})
@@ -758,11 +842,12 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 	for _, t := range req.Tools {
 		tools = append(tools, map[string]any{"name": t.Name, "description": t.Description, "input_schema": schemaOrEmpty(t.InputSchema)})
 	}
-	maxTokens := req.MaxTokens
-	if maxTokens <= 0 {
-		maxTokens = anthropicMaxTokens
+	body := map[string]any{"model": cfg.Model, "max_tokens": req.MaxTokens, "stream": true, "messages": msgs}
+	if p, _ := cfg.Endpoint(); req.lowEffort {
+		if _, effort := themedRowsBudget(p, cfg.Model); effort != "" {
+			body["output_config"] = anthropicOutputConfig{Effort: effort}
+		}
 	}
-	body := map[string]any{"model": cfg.Model, "max_tokens": maxTokens, "stream": true, "messages": msgs}
 	if req.System != "" {
 		body["system"] = req.System
 	}
@@ -771,7 +856,11 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 	}
 	if req.ToolChoice != "" {
 		choice := map[string]any{"type": "any"}
-		if req.ToolChoice != "required" {
+		switch req.ToolChoice {
+		case "required":
+		case ToolChoiceNone:
+			choice = map[string]any{"type": "none"}
+		default:
 			choice = map[string]any{"type": "tool", "name": req.ToolChoice}
 		}
 		body["tool_choice"] = choice
@@ -819,7 +908,7 @@ func (c *Client) streamAnthropic(ctx context.Context, base string, cfg config.LL
 		switch ev.Type {
 		case "error":
 			if ev.Error != nil {
-				stream.err = toolsRefusal(http.StatusBadRequest, data)
+				stream.err = lateRefusal(data)
 				return false
 			}
 		case "message_start":
@@ -925,21 +1014,20 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 	}
 	if req.ToolChoice != "" {
 		choice := map[string]any{"mode": "ANY"}
-		if req.ToolChoice != "required" {
+		switch req.ToolChoice {
+		case "required":
+		case ToolChoiceNone:
+			choice["mode"] = "NONE"
+		default:
 			choice["allowedFunctionNames"] = []string{req.ToolChoice}
 		}
 		body["toolConfig"] = map[string]any{"functionCallingConfig": choice}
 	}
-	generation := map[string]any{}
+	generation := map[string]any{"maxOutputTokens": req.MaxTokens}
 	if req.Temperature != 0 {
 		generation["temperature"] = req.Temperature
 	}
-	if req.MaxTokens > 0 {
-		generation["maxOutputTokens"] = req.MaxTokens
-	}
-	if len(generation) > 0 {
-		body["generationConfig"] = generation
-	}
+	body["generationConfig"] = generation
 	h := http.Header{}
 	h.Set("x-goog-api-key", cfg.APIKey)
 	url := fmt.Sprintf("%s/models/%s:streamGenerateContent?alt=sse", base, cfg.Model)
@@ -977,7 +1065,7 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 			return true
 		}
 		if chunk.Error != nil {
-			stream.err = toolsRefusal(http.StatusBadRequest, data)
+			stream.err = lateRefusal(data)
 			return false
 		}
 		if chunk.UsageMetadata != nil {
@@ -993,7 +1081,7 @@ func (c *Client) streamGemini(ctx context.Context, base string, cfg config.LLM, 
 					index := len(stream.order) + 1
 					call := stream.call(index)
 					call.signature = p.ThoughtSignature
-					stream.input(call, fmt.Sprintf("call_%d", index), p.FunctionCall.Name, string(schemaOrEmptyInput(p.FunctionCall.Args)))
+					stream.input(call, madeUpCallID(index), p.FunctionCall.Name, string(schemaOrEmptyInput(p.FunctionCall.Args)))
 				}
 			}
 			stream.finishReason(cand.FinishReason)

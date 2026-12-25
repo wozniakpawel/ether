@@ -22,7 +22,11 @@ type guideCompileCache struct {
 // A channel's guide depends on its programming, graphics and reels; never on
 // availability, which only changes what airs inside a slot.
 func (c *guideCompileCache) fingerprint(s *Service, channel Channel, revision uint64, _ time.Time) string {
-	return s.snapshotFingerprintAt(channel, revision)
+	recipe := s.snapshotFingerprintAt(channel, revision)
+	if channel.lengths != nil {
+		recipe += ":" + channel.lengths.digest
+	}
+	return recipe
 }
 func (c *guideCompileCache) remember(key string, snapshot *virtualGuideSnapshot) {
 	c.mu.Lock()

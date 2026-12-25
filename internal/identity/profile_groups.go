@@ -248,6 +248,7 @@ func (g *Grants) commitProfileRevocations(tx *sql.Tx, scopes []string) error {
 	if err := g.commitProfiles(tx); err != nil {
 		return err
 	}
+	g.revocations.Add(1)
 	g.notifyProfileRevocations(scopes)
 	return nil
 }

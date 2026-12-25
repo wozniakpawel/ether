@@ -52,9 +52,9 @@ func changedHomeInputs(from, to homeStamp, pluginItems bool) []string {
 	return names
 }
 
-// logHomeRebuild tells why a stored screen is not served, and the client waits
-// for a new one.
-func (s *Server) logHomeRebuild(ctx context.Context, route string, e *homeEntry, now homeStamp) {
+// logHomeRebuild tells why a stored screen is not shown at once: no says why it
+// cannot be, or the viewer changed something.
+func (s *Server) logHomeRebuild(ctx context.Context, route string, e *homeEntry, now homeStamp, no string) {
 	if !s.log.Enabled(ctx, slog.LevelDebug) {
 		return
 	}
@@ -70,8 +70,8 @@ func (s *Server) logHomeRebuild(ctx context.Context, route string, e *homeEntry,
 		slices.Sort(failed)
 		attrs = append(attrs, "check", strings.Join(slices.Compact(failed), ", "))
 	}
-	if age >= homeMaxStale {
-		attrs = append(attrs, "tooOld", true)
+	if no != "" {
+		attrs = append(attrs, "why", no)
 	}
 	s.log.DebugContext(ctx, "stored Plex Home is built again", attrs...)
 }

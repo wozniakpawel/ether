@@ -267,6 +267,26 @@ describe("Settings", () => {
     );
   });
 
+  it("offers the automatic download where SubDL is set up, as the same setting", async () => {
+    const { fake } = renderApp("/services/subdl", {}, (f) => {
+      f.state.config.subdl = { enabled: true, apiKey: "••••" };
+    });
+    fireEvent.click(
+      await screen.findByRole(
+        "switch",
+        { name: "Download a subtitle automatically when playback starts" },
+        WAIT,
+      ),
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+    await waitFor(() => expect(calls(fake, "PUT", "/config/opensubtitles")).toHaveLength(1), WAIT);
+    expect(calls(fake, "PUT", "/config/opensubtitles")[0]!.body).toMatchObject({
+      enabled: false,
+      automaticPreferred: true,
+    });
+    expect(calls(fake, "PUT", "/config/subdl")).toHaveLength(0);
+  });
+
   it("lists catalogue sources with TMDB first alongside other integrations", async () => {
     renderApp("/services");
     const required = await screen.findByRole("region", { name: "Catalogues" }, WAIT);

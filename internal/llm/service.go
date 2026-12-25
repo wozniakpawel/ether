@@ -534,6 +534,7 @@ func (s *Service) computeRows(ctx context.Context, user core.User, seeds, dislik
 	cfg := s.client.config()
 	provider, _ := cfg.Endpoint()
 	budget, effort := themedRowsBudget(provider, cfg.Model)
+	budget = ownerLimit(cfg, budget)
 	generation := s.client.health.begin(cfg)
 	content, err := s.client.requestThemedRows(replyCtx, cfg, msgs, budget, effort, true)
 	if budget > defaultChatMaxTokens && rejectsThemedOptions(err) && replyCtx.Err() == nil {
@@ -547,10 +548,9 @@ func (s *Service) computeRows(ctx context.Context, user core.User, seeds, dislik
 	}
 	parsed := parseRows(content, err == nil)
 	hubs, complete := s.resolveThemedRows(ctx, parsed, exclude, limit)
-	if len(hubs) == 0 && errors.Is(err, errTruncated) && replyCtx.Err() == nil {
+	if retryBudget := ownerLimit(cfg, budget*2); retryBudget > budget && len(hubs) == 0 && errors.Is(err, errTruncated) && replyCtx.Err() == nil {
 		// A second attempt shares the original deadline. The prompt and parser
 		// still expect JSON, even without a provider-enforced format.
-		retryBudget := budget * 2
 		retryContent, retryErr := s.client.requestThemedRows(replyCtx, cfg, msgs, retryBudget, effort, false)
 		if retryErr == nil || errors.Is(retryErr, errTruncated) {
 			content, err, budget = retryContent, retryErr, retryBudget

@@ -744,6 +744,10 @@ type PageFreshness struct {
 	LayoutSettings                                                                                                           uint64 // Saved layout changes, separate from generated row content.
 	TitleText                                                                                                                uint64 // Names and descriptions in viewers' languages.
 	Availability, EpisodeOrder, PlaybackPins                                                                                 uint64
+	// LibraryRights and AccountAccess are Libraries and Accounts without what
+	// says nothing about who may see what: other titles in a library, a new
+	// picture, another language.
+	LibraryRights, AccountAccess uint64
 }
 
 // VirtualPathGeneration selects the inputs shared by both virtual path indexes.

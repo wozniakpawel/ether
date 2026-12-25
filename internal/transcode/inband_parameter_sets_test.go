@@ -88,7 +88,7 @@ func TestMP4CopyRebuildsInBandParameterSets(t *testing.T) {
 		want      string
 	}{
 		{"hevc fmp4", info("hevc", true), ContainerFMP4, false, false, "hevc_metadata"},
-		{"hevc fmp4 dv strip", info("hevc", true), ContainerFMP4, true, false, "dovi_rpu=strip=1,hevc_metadata"},
+		{"hevc fmp4 dv strip", info("hevc", true), ContainerFMP4, true, false, "filter_units=remove_types=62|63,hevc_metadata"},
 		{"h264 fmp4", info("h264", true), ContainerFMP4, false, false, "h264_metadata"},
 		{"hevc complete", info("hevc", false), ContainerFMP4, false, false, ""},
 		{"h264 complete", info("h264", false), ContainerFMP4, false, false, ""},
@@ -96,7 +96,7 @@ func TestMP4CopyRebuildsInBandParameterSets(t *testing.T) {
 		{"h264 matroska", info("h264", true), ContainerMatroska, false, false, "h264_mp4toannexb"},
 		// After the filter failed to start, the session copies the record.
 		{"hevc fmp4 filter failed", info("hevc", true), ContainerFMP4, false, true, ""},
-		{"hevc fmp4 dv strip filter failed", info("hevc", true), ContainerFMP4, true, true, "dovi_rpu=strip=1"},
+		{"hevc fmp4 dv strip filter failed", info("hevc", true), ContainerFMP4, true, true, "filter_units=remove_types=62|63"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := runSpec{Info: tc.info, Input: "http://127.0.0.1/in", KeepSourceRecord: tc.keep, Decision: core.Decision{

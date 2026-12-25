@@ -11,7 +11,7 @@ import (
 func TestArtworkNetworkPolicyAllowsPublicCoverRedirectsAndBlocksLocal(t *testing.T) {
 	env := newTestEnv(t)
 	ctx := context.Background()
-	env.m.deps.IsIndexerHost = func(host string) bool {
+	env.m.deps.IsIndexerHost = func(host, _ string) bool {
 		return host == "blocked-indexer.example"
 	}
 

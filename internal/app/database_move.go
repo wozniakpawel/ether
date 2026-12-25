@@ -690,6 +690,12 @@ func (a *App) handleDatabaseTransition(kind string) http.HandlerFunc {
 			s.checking = false
 			s.mu.Unlock()
 		}()
+		if kind == "move" && a.cfg.Get().SetupComplete {
+			if waits := moveWaitsFor(store.OnlineUpgrade(r.Context(), a.db)); waits != "" {
+				fail(409, waits)
+				return
+			}
+		}
 		cctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		var err error
 		if kind == "promote" {
@@ -714,9 +720,10 @@ func (a *App) handleDatabaseTransition(kind string) http.HandlerFunc {
 
 		if kind == "move" {
 			// The move runs in the background while the server keeps
-			// serving: no backup first (SQLite stays as it is until the
-			// switch, and is then the copy from before the move) and no
-			// wait for streams.
+			// serving, so it doesn't wait for streams. It needs no backup
+			// first: SQLite stays complete as it was at the switch, nothing
+			// writes to it afterwards, and Ether starts on it again
+			// (TestDatabaseMoveKeepsTheWayBack).
 			// FirstRun: chosen in the setup wizard, before setup finished.
 			st := databaseMoveStatus{Kind: kind, State: "running", Stage: "prepare", FirstRun: !a.cfg.Get().SetupComplete}
 			if err := s.move.saveOnlineStart(a.cfg, req.DatabaseURL, st); err != nil {
@@ -773,6 +780,19 @@ func (a *App) handleDatabaseTransition(kind string) http.HandlerFunc {
 		}
 		s.stop <- struct{}{}
 	}
+}
+
+// moveWaitsFor says why a move can't begin while up is unfinished, or is empty.
+// The move copies the finished schema, and an update of a large library takes
+// hours.
+func moveWaitsFor(up store.OnlineUpgradeStatus) string {
+	switch {
+	case !up.Pending():
+		return ""
+	case len(up.Failed) > 0:
+		return clusterconfig.MoveError(store.ErrMoveUpgradePending)
+	}
+	return extend.T("Ether is still finishing an update. You can move when it is done.").Source
 }
 
 // The backup is independent of the response once database setup accepts it.

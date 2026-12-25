@@ -8,6 +8,15 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// fixedSlot is the ordinal of a configured slot whose number is worked out from
+// its title, or zero.
+func fixedSlot(ref VariantRef) int64 {
+	if kind := ref.Key.Kind(); kind != core.KindMovie && kind != core.KindEpisode {
+		return 0
+	}
+	return fixedSlotOrdinal(ref.ReleaseID)
+}
+
 func fixedSlotOrdinal(selector string) int64 {
 	slot, ok := core.ParseVersionSlotSelector(selector)
 	if !ok {

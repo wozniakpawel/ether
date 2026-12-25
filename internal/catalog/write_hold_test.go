@@ -104,3 +104,53 @@ func TestProviderBudgetLeavesCatalogueWrites(t *testing.T) {
 		t.Fatalf("write after its parent ended: %v, want canceled", err)
 	}
 }
+
+// writeTitlesOn writes titles on a disk that needs so long for each, and returns
+// how many each transaction took.
+func writeTitlesOn(t *testing.T, c *Catalog, ctx context.Context, perTitle time.Duration, count int) (sizes []int) {
+	t.Helper()
+	if err := c.writeSummaryChunks(ctx, count, func(ctx context.Context, start, end int) error {
+		sizes = append(sizes, end-start)
+		*ctx.Value(writeHeldKey{}).(*time.Duration) += time.Duration(end-start) * perTitle
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	total := 0
+	for _, n := range sizes {
+		total += n
+	}
+	if total != count {
+		t.Fatalf("wrote %d of %d titles", total, count)
+	}
+	return sizes
+}
+
+// A chunk is measured by time. A title that takes seconds is written alone, by
+// the next writer too, and the chunks grow again on a quick disk.
+func TestCatalogueChunksFitTheDisk(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) != store.SQLite {
+		t.Skip("PostgreSQL has no single writer")
+	}
+	sync, page := store.WithBackgroundDB(t.Context()), store.WithSQLiteWriterTurn(t.Context())
+	for _, step := range []struct {
+		name     string
+		ctx      context.Context
+		perTitle time.Duration
+		count    int
+		want     string
+	}{
+		{"a sync on a quick disk", sync, time.Millisecond, 40, "[16 16 8]"},
+		{"a page's refresh on a quick disk", page, time.Millisecond, 70, "[64 6]"},
+		{"a page's refresh on a slow disk", page, 3 * time.Second, 20, "[20]"},
+		{"the next one", page, 3 * time.Second, 3, "[1 1 1]"},
+		{"and the sync", sync, 3 * time.Second, 3, "[1 1 1]"},
+		{"the disk is quick again", sync, time.Millisecond, 60, "[1 2 4 8 16 16 13]"},
+		{"for all", page, time.Millisecond, 200, "[32 64 64 40]"},
+	} {
+		if got := fmt.Sprint(writeTitlesOn(t, c, step.ctx, step.perTitle, step.count)); got != step.want {
+			t.Errorf("%s: chunks of %v, want %s", step.name, got, step.want)
+		}
+	}
+}

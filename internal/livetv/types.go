@@ -3,6 +3,7 @@
 package livetv
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"log/slog"
@@ -146,6 +147,7 @@ type Channel struct {
 	PINLockedTitles      []string     `json:"pinLockedTitles,omitempty"`
 	Pins                 []PinnedSlot `json:"pins,omitempty"`
 	stripPlan            *stripPlan
+	lengths              *titleLengths
 	programmingFill      bool
 	programmingNotBefore time.Time
 	programmingReels     map[string]*ReelSnapshot
@@ -168,7 +170,7 @@ type Channel struct {
 	// clipDuration is supplied on a channel copy; scheduling performs no I/O.
 	clipDuration func(string, string) (time.Duration, bool)
 
-	sweepKey      string
+	inputsKey     string
 	numberMissing bool
 	playlistFresh bool
 	Health        string       `json:"health,omitempty"`
@@ -267,11 +269,21 @@ type Channel struct {
 	// across refreshes.
 	ProviderLogo string `json:"providerLogo,omitempty"`
 
+	// ProviderName is the source's name for a channel the owner renamed, and
+	// empty for every other one: those follow the source. The owner API fills
+	// it in for every imported channel.
+	ProviderName string `json:"providerName,omitempty"`
+
 	archiveTimezone string // provider timezone for archive URL construction
 
 	// adult is the provider's own adult flag (Xtream is_adult); import only.
 	adult bool
 }
+
+// sourceName is the name the source gives the channel. Feeds are recognized
+// and compared by it, whatever the owner calls the channel.
+func (c Channel) sourceName() string { return cmp.Or(c.ProviderName, c.Name) }
+
 type Source struct {
 	PlaybackMode    PlaybackMode `json:"playbackMode,omitempty"` // empty uses Automatic
 	ArchiveTimezone string       `json:"archiveTimezone,omitempty"`
@@ -339,8 +351,8 @@ type Source struct {
 	HasPlaylist       bool       `json:"hasPlaylist"`
 	HasGuide          bool       `json:"hasGuide"`
 	ChannelCount      int        `json:"channelCount"`
-	GuideChannelCount int        `json:"guideChannelCount"`
-	ProgrammeCount    int        `json:"programmeCount"`
+	GuideChannelCount int        `json:"guideChannelCount,omitempty"` // left out until it is counted
+	ProgrammeCount    int        `json:"programmeCount,omitempty"`
 	GuideFrom         *time.Time `json:"guideFrom,omitempty"`
 	GuideUntil        *time.Time `json:"guideUntil,omitempty"`
 	NextRefresh       *time.Time `json:"nextRefresh,omitempty"`
@@ -428,6 +440,8 @@ type Programme struct {
 	policyTag        *broadcastPolicyTag
 	sourceOffset     time.Duration
 	readinessViewer  int64
+	standIn          bool      // of a title without a copy, in its place
+	titleEnd         time.Time // where its place goes on behind it, see wholePlaces
 	graphicsRequest  *core.ClipRequest
 	graphicsID       string
 	graphicsFallback bool
@@ -475,8 +489,12 @@ type Policy struct {
 	MaxRating  string   `json:"maxRating,omitempty"`
 
 	channelSet map[string]struct{} // Channels as a set for long lists; see indexChannels
+	// blockedGenres comes from the viewer's own limits, not from this record.
+	blockedGenres []string
 }
 type Options struct {
+	// Offers, when set, remembers who was offered Live TV across restarts.
+	Offers OfferStore
 	// Settled, when set, holds back the first plan of the guide refreshes
 	// until it is closed, some time after a start.
 	Settled <-chan struct{}
@@ -509,8 +527,17 @@ type Options struct {
 	BreakAnalyzer *markers.BreakAnalyzer
 	GuideAI       GuideAIClient
 	Reels         func(context.Context, string) (ReelSnapshot, error)
-	InputUser     func(context.Context) (*core.User, error)
-	StyleScreens  func(string) *config.LiveTVScreens
+	// FileLengths returns how long the owner's files of these titles run, without
+	// opening one, and the titles whose files were never measured. MeasureFile
+	// reads the headers of one of those.
+	FileLengths func(ctx context.Context, titles []core.RatingKey, since time.Time) (lengths map[core.RatingKey][]time.Duration, unmeasured []core.RatingKey, err error)
+	MeasureFile func(context.Context, core.RatingKey) ([]time.Duration, error)
+	// LengthsReady reports that all nodes of a cluster can lay out a plan with them.
+	// Clustered reports other nodes that air the same channels.
+	Clustered    func() bool
+	LengthsReady func() bool
+	InputUser    func(context.Context) (*core.User, error)
+	StyleScreens func(string) *config.LiveTVScreens
 	// AudioTrack applies a user's stream preferences to a programme and
 	// returns the chosen position in info.Streams, or -1 for no preference.
 	// original is the title's original language.
@@ -540,7 +567,6 @@ type Options struct {
 	LogoHTTP              *http.Client // optional test transport for the logo index; nil uses the guarded client
 	LogoIndexURL          func() string
 	LogoHosts             func() []string // owner-approved LAN hosts for channel logos; nil trusts none
-	HealthSweepMinutes    func() int      // 0 defaults to 15; negative disables
 	TimeshiftMinutes      func() int
 	TimeshiftBudgetBytes  func() int64
 	TimeshiftDir          string
@@ -553,6 +579,9 @@ type Options struct {
 	Events *events.Bus
 	// Allowed applies additional owner title/genre policies to every surface.
 	Allowed func(context.Context, *core.User, *core.Title) bool
+	// BlockedGenres is the genres the owner blocked for this viewer. They
+	// count for the programmes a guide names a genre for.
+	BlockedGenres func(*core.User) []string
 	// TitlesRestricted reports whether this viewer has rules of their own in
 	// Allowed (blocked genres, keywords or tags, a share filter, custom
 	// catalogue rules) that can hide a title the owner would see. A lineup

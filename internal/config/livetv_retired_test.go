@@ -10,7 +10,7 @@ import (
 
 func TestRetiredLiveTVSettingsResaved(t *testing.T) {
 	dir := t.TempDir()
-	raw := []byte(`{"liveTV":{"defaultStyleId":"decades","screens":{"offAir":"bars","noSignal":"static","stationId":true,"applyTo":"all"},"logoIndexUrl":"https://example.com/logos"}}`)
+	raw := []byte(`{"liveTV":{"healthSweepMinutes":30,"defaultStyleId":"decades","screens":{"offAir":"bars","noSignal":"static","stationId":true,"applyTo":"all"},"logoIndexUrl":"https://example.com/logos"}}`)
 	path := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
@@ -23,7 +23,7 @@ func TestRetiredLiveTVSettingsResaved(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"defaultStyleId", `"screens"`} {
+	for _, key := range []string{"defaultStyleId", `"screens"`, "healthSweepMinutes"} {
 		if strings.Contains(string(saved), key) {
 			t.Fatalf("retired key persisted: %s", key)
 		}

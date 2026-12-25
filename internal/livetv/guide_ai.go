@@ -342,7 +342,11 @@ func (s *Service) aiGuideMatches(ctx context.Context, req GuideMatchRequest, cha
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	titles := map[guideKey][]string{}
-	rows, e := s.o.DB.QueryContext(ctx, `SELECT source_id,channel_id,data FROM (SELECT source_id,channel_id,data,ROW_NUMBER() OVER (PARTITION BY source_id,channel_id ORDER BY start_ms) AS n FROM livetv_active_programmes WHERE end_ms>? AND start_ms<?) p WHERE n<=2 LIMIT 20000`, s.o.Now().UnixMilli(), s.o.Now().Add(6*time.Hour).UnixMilli())
+	form, e := s.guideForm(ctx)
+	if e != nil {
+		return nil, e
+	}
+	rows, e := s.o.DB.QueryContext(ctx, `SELECT source_id,channel_id,data FROM (SELECT source_id,channel_id,data,ROW_NUMBER() OVER (PARTITION BY source_id,channel_id ORDER BY start_ms) AS n FROM `+form.view()+` WHERE end_ms>? AND start_ms<?) p WHERE n<=2 LIMIT 20000`, s.o.Now().UnixMilli(), s.o.Now().Add(6*time.Hour).UnixMilli())
 	if e != nil {
 		return nil, e
 	}
@@ -353,7 +357,7 @@ func (s *Service) aiGuideMatches(ctx context.Context, req GuideMatchRequest, cha
 			break
 		}
 		var p Programme
-		if json.Unmarshal(b, &p) == nil {
+		if decodeAiring(b, &p) == nil {
 			titles[guideKey{src, id}] = append(titles[guideKey{src, id}], aiText(p.Item.Title))
 		}
 	}

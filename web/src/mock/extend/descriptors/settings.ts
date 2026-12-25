@@ -1399,7 +1399,7 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                 },
                 help: {
                   source:
-                    "When the viewer's settings call for subtitles, Ether looks for each missing preferred language after playback starts. OpenSubtitles downloads count toward the daily quota.",
+                    "When the viewer's settings call for subtitles, Ether looks for each missing preferred language when playback starts. OpenSubtitles downloads count toward the daily quota.",
                 },
                 kind: "bool",
               },

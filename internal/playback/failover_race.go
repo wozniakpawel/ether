@@ -440,7 +440,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 		}
 		cands = ready
 	}
-	if len(cands) < 2 && readyCount == 0 {
+	if len(cands) < min(2, width) && readyCount == 0 {
 		return initialRaceOutcome{failed: skipped, remaining: alternates, allUncached: true}
 	}
 	rctx, cancel := context.WithCancel(core.WithIndexerPurpose(openCtx, core.IndexerPurposePlayback))
@@ -482,7 +482,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 				if rememberStartup && !m.ownerChoiceCovers(s, res.Release.ID) && m.ctx.Err() == nil {
 					if openCtx.Err() == nil && rctx.Err() == nil && shouldRememberTransientOpenFailure(err, false) {
 						m.noteTransientAttemptFailure(s.ident.key, s.title, res, err)
-					} else if playbackAttemptTimedOut(openCtx) {
+					} else if playbackAttemptTimedOut(openCtx) && !startupArriving(openCtx) {
 						// The attempt deadline firing on this candidate is
 						// the remembering event, however long the open ran.
 						m.noteTransientAttemptFailure(s.ident.key, s.title, res, openCtx.Err())

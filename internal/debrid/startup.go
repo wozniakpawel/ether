@@ -66,7 +66,7 @@ func (s *Service) reusablePayload(ctx context.Context, rel core.Release) (Payloa
 			return Payload{}, false
 		}
 	}
-	if s.checkMediaPaused(p.Provider, p.URL) != nil {
+	if s.checkMediaPaused(p.Provider, p.URL) != nil && !s.isStored(p) {
 		return Payload{}, false
 	}
 	if !s.reusePlayTrial(ctx, p, false) {

@@ -27,6 +27,14 @@ concurrency:
 permissions:
   contents: read
 
+# The one limit of every go test run here. It only ends a test that hangs. It is
+# at least three times what the slowest part has ever taken (39.8 minutes), so a
+# slow runner never meets it. Don't give a part a limit of its own and don't lower
+# this one: a part that has grown long is split (scripts/ci/go-test-shards.txt).
+# The jobs' timeout-minutes follow the same rule, 20 minutes above the test's.
+env:
+  GO_TEST_LIMIT: 2h
+
 jobs:
   changes:
     name: Detect code changes
@@ -63,7 +71,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     permissions:
       contents: read
       # golangci-lint-action reads the pull request diff for only-new-issues.
@@ -168,16 +176,15 @@ jobs:
       - name: Build Ether
         run: go build -o "$RUNNER_TEMP/ether-ci" ./cmd/ether
       - name: Test configuration and protocol IDs
-        run: go test -count=1 -timeout 3m ./internal/config ./internal/frontend/kit/ids -run '^(TestDatabaseEffective|TestIdentityRulePrecedence|TestGUIDNamespacesAndFormats|TestDecimal)$'
+        shell: bash
+        run: go test -count=1 -timeout "$GO_TEST_LIMIT" ./internal/config ./internal/frontend/kit/ids -run '^(TestDatabaseEffective|TestIdentityRulePrecedence|TestGUIDNamespacesAndFormats|TestDecimal)$'
 
   go:
     name: Go (${{ matrix.os }} / ${{ matrix.shard }})
     needs: [changes, beta-preflight]
     # Keep the full matrix scheduled after preflight even if preflight failed.
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.code == 'true' }}
-    # Ubuntu rest also runs vet and linker checks. Run 51003169838 hit the
-    # 45-minute job limit as the final race packages reported their results.
-    timeout-minutes: ${{ (matrix.os == 'macos-latest' || (matrix.os == 'ubuntu-latest' && matrix.shard == 'rest')) && 70 || (matrix.shard == 'app-upgrade-constant' || matrix.shard == 'app-upgrade-older-swaps-v0248') && 55 || matrix.shard == 'app-upgrade' && 50 || 45 }}
+    timeout-minutes: 140
     env:
       GOEXPERIMENT: simd
     runs-on: ${{ matrix.os }}
@@ -328,6 +335,8 @@ jobs:
             shard: catalog-large
           - os: ubuntu-latest
             shard: protocols
+          - os: ubuntu-latest
+            shard: debrid
           - os: ubuntu-latest
             shard: resolver-a-o
           - os: ubuntu-latest
@@ -537,27 +546,27 @@ jobs:
           CGO_ENABLED: "0"
           GOEXPERIMENT: ""
         shell: bash
-        run: bash scripts/ci/checks.sh run go test ./internal/yenc ./internal/usenet
+        run: bash scripts/ci/checks.sh run go test -timeout "$GO_TEST_LIMIT" ./internal/yenc ./internal/usenet
       - name: Test RapidYenc pure-Go SIMD response path
         if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest') }}
         env:
           CGO_ENABLED: "0"
         shell: bash
-        run: bash scripts/ci/checks.sh run go test -count=1 ./internal/usenet -run '^TestRapid'
+        run: bash scripts/ci/checks.sh run go test -timeout "$GO_TEST_LIMIT" -count=1 ./internal/usenet -run '^TestRapid'
       - name: Race-check RapidYenc pure-Go SIMD response path
         if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && runner.os == 'macOS' && matrix.shard == 'rest' }}
         env:
           CGO_ENABLED: "0"
           GOEXPERIMENT: simd
         shell: bash
-        run: bash scripts/ci/checks.sh run go test -race -count=1 -timeout=20m ./internal/usenet ./internal/yenc ./internal/stream
+        run: bash scripts/ci/checks.sh run go test -race -count=1 -timeout "$GO_TEST_LIMIT" ./internal/usenet ./internal/yenc ./internal/stream
       - name: Fuzz RapidYenc pure-Go SIMD response path
         if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && runner.os == 'Linux' && matrix.shard == 'rest' }}
         env:
           CGO_ENABLED: "0"
           GOEXPERIMENT: simd
         shell: bash
-        run: bash scripts/ci/checks.sh run go test ./internal/usenet -run '^$' -fuzz '^FuzzRapidDifferential$' -fuzztime=100000x -parallel=2 -timeout=3m
+        run: bash scripts/ci/checks.sh run go test ./internal/usenet -run '^$' -fuzz '^FuzzRapidDifferential$' -fuzztime=100000x -parallel=2 -timeout "$GO_TEST_LIMIT"
       - name: Test yEnc without AVX2
         if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && runner.os == 'Linux' && matrix.shard == 'rest' }}
         shell: bash
@@ -566,8 +575,8 @@ jobs:
           GODEBUG: cpu.avx2=off
         run: |
           source scripts/ci/checks.sh
-          run_ci_check go test -count=1 ./internal/yenc
-          run_ci_check go test -count=1 ./internal/usenet -run '^TestRapid'
+          run_ci_check go test -timeout "$GO_TEST_LIMIT" -count=1 ./internal/yenc
+          run_ci_check go test -timeout "$GO_TEST_LIMIT" -count=1 ./internal/usenet -run '^TestRapid'
           finish_ci_checks
       - name: Verify bundled TMDB linker symbol
         if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest') }}
@@ -575,14 +584,14 @@ jobs:
           CGO_ENABLED: "0"
           ETHER_TEST_BUNDLED_KEY: ether-linker-smoke
         shell: bash
-        run: bash scripts/ci/checks.sh run go test ./internal/tmdb -run TestBundledKeyLinker -ldflags "-X github.com/braedonsaunders/ether/internal/tmdb.BundledKey=ether-linker-smoke"
+        run: bash scripts/ci/checks.sh run go test -timeout "$GO_TEST_LIMIT" ./internal/tmdb -run TestBundledKeyLinker -ldflags "-X github.com/braedonsaunders/ether/internal/tmdb.BundledKey=ether-linker-smoke"
       - name: Verify bundled TheTVDB linker symbol
         if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest') }}
         env:
           CGO_ENABLED: "0"
           ETHER_TEST_BUNDLED_KEY: ether-linker-smoke
         shell: bash
-        run: bash scripts/ci/checks.sh run go test ./internal/tvdb -run TestBundledKeyLinker -ldflags "-X github.com/braedonsaunders/ether/internal/tvdb.BundledKey=ether-linker-smoke"
+        run: bash scripts/ci/checks.sh run go test -timeout "$GO_TEST_LIMIT" ./internal/tvdb -run TestBundledKeyLinker -ldflags "-X github.com/braedonsaunders/ether/internal/tvdb.BundledKey=ether-linker-smoke"
       - name: Vet
         if: ${{ !cancelled() && steps.verify-ffmpeg.outcome == 'success' && (matrix.shard == 'rest') }}
         env:
@@ -620,18 +629,22 @@ jobs:
               # Prepare a fresh SQLite image from this checkout's migrations
               # and library before instrumenting the search gate itself.
               snapshot="$RUNNER_TEMP/search-gate-library.db"
-              run_ci_check env ETHER_SEARCH_GATE_WRITE_SNAPSHOT="$snapshot" go test -v -count=1 ./internal/catalog -run '^TestSearchGateWriteSnapshot$'
+              run_ci_check env ETHER_SEARCH_GATE_WRITE_SNAPSHOT="$snapshot" go test -timeout "$GO_TEST_LIMIT" -v -count=1 ./internal/catalog -run '^TestSearchGateWriteSnapshot$'
               if finish_ci_checks; then
-                run_ci_check env ETHER_SEARCH_GATE_SNAPSHOT="$snapshot" go test -race -v -timeout 30m ./internal/catalog -run 'Large|^TestSearchQualityGate$'
+                run_ci_check env ETHER_SEARCH_GATE_SNAPSHOT="$snapshot" go test -race -v -timeout "$GO_TEST_LIMIT" ./internal/catalog -run 'Large|^TestSearchQualityGate$'
               fi
               ;;
             protocols)
               # internal/frontends/plex and internal/resolver have shards of
               # their own (plex-*, resolver-*).
               # shellcheck disable=SC2016 # $ is a regex anchor
-              pkgs=$(go list ./internal/frontends/... ./internal/debrid/... | grep -vE '/ether/internal/frontends/plex($|/)')
+              pkgs=$(go list ./internal/frontends/... | grep -vE '/ether/internal/frontends/plex($|/)')
               # shellcheck disable=SC2086 # one argument per package
-              run_ci_check go test -race -timeout 20m $pkgs
+              run_ci_check go test -race -timeout "$GO_TEST_LIMIT" $pkgs
+              ;;
+            debrid)
+              # Beside the frontends it ran out of 20 minutes in run 51654709196.
+              run_ci_check go test -race -timeout "$GO_TEST_LIMIT" ./internal/debrid/...
               ;;
             rest|rest-a-c|rest-p|rest-n-z)
               # Run 48727540558 spent nearly 33 minutes testing these
@@ -648,7 +661,7 @@ jobs:
                 rest-n-z)  pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/[noq-z]') ;;
               esac
               # shellcheck disable=SC2086 # one argument per package
-              run_ci_check go test -race -timeout 20m $pkgs
+              run_ci_check go test -race -timeout "$GO_TEST_LIMIT" $pkgs
               ;;
             *)
               # Every other shard is a list of go test commands in
@@ -692,7 +705,7 @@ jobs:
               esac
               # shellcheck disable=SC2016 # $ is a regex anchor
               pkgs=$(go list ./... | grep -vE '/ether/internal/(app|transcode|playback)($|/)')
-              printf '%s\n' "$pkgs" | grep -E "$pattern" | grep -vE "$exclude" | xargs -n 50 bash scripts/ci/checks.sh run go test -timeout 25m
+              printf '%s\n' "$pkgs" | grep -E "$pattern" | grep -vE "$exclude" | xargs -n 50 bash scripts/ci/checks.sh run go test -timeout "$GO_TEST_LIMIT"
               ;;
             *)
               # internal/app, transcode and playback: scripts/ci/go-test-shards.txt.
@@ -722,7 +735,7 @@ jobs:
                 rest-n-z) pkgs=$(printf '%s\n' "$pkgs" | grep -E '/ether/internal/[n-z]') ;;
               esac
               # shellcheck disable=SC2086 # one argument per package
-              run_ci_check go test -timeout 25m $pkgs
+              run_ci_check go test -timeout "$GO_TEST_LIMIT" $pkgs
               ;;
             *)
               # internal/app and the media, catalogue and Live TV packages:
@@ -748,7 +761,7 @@ jobs:
     name: Cross-compile Go
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    timeout-minutes: 45
+    timeout-minutes: 50
     runs-on: ubuntu-latest
     env:
       CGO_ENABLED: "0"
@@ -781,8 +794,7 @@ jobs:
     name: PostgreSQL 14 (${{ matrix.shard || matrix.package }})
     needs: [changes, beta-preflight]
     if: ${{ !cancelled() && needs.changes.result == 'success' && needs.changes.outputs.code == 'true' }}
-    # Allow ten minutes for setup and reporting around the package timeout.
-    timeout-minutes: ${{ matrix.shard == 'livetv-m-z' && 68 || matrix.shard == 'app-2' && 45 || 40 }}
+    timeout-minutes: 140
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -989,9 +1001,8 @@ jobs:
           PACKAGE: ${{ matrix.package }}
           RUN: ${{ matrix.run }}
           SKIP: ${{ matrix.skip }}
-          TEST_TIMEOUT: ${{ matrix.shard == 'livetv-m-z' && '52m30s' || '30m' }}
         shell: bash
-        run: bash scripts/ci/checks.sh run go test -count=1 -timeout "$TEST_TIMEOUT" ${RUN:+-run "$RUN"} ${SKIP:+-skip "$SKIP"} "./internal/$PACKAGE/..."
+        run: bash scripts/ci/checks.sh run go test -count=1 -timeout "$GO_TEST_LIMIT" ${RUN:+-run "$RUN"} ${SKIP:+-skip "$SKIP"} "./internal/$PACKAGE/..."
       - name: Summarize test failures
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         shell: bash
@@ -1050,7 +1061,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 140
     outputs:
       digest: ${{ steps.fingerprint.outputs.digest }}
     steps:
@@ -1066,7 +1077,7 @@ jobs:
           CGO_ENABLED: "0"
           ETHER_ROUTE_SWEEP_BUILD_SQLITE_FIXTURES: ${{ runner.temp }}/route-sweep-fixtures
         shell: bash
-        run: bash scripts/ci/checks.sh run go test -short ./internal/app -run '^TestBuildRouteSweepSQLiteFixtures$' -count=1 -timeout 35m -v
+        run: bash scripts/ci/checks.sh run go test -short ./internal/app -run '^TestBuildRouteSweepSQLiteFixtures$' -count=1 -timeout "$GO_TEST_LIMIT" -v
       - name: Fingerprint both scales
         id: fingerprint
         shell: bash
@@ -1092,9 +1103,7 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
-    # Two go test steps of at most 30 minutes each (generate, then load),
-    # plus setup, dump, cache and upload.
-    timeout-minutes: 70
+    timeout-minutes: 140
     outputs:
       digest: ${{ steps.dump.outputs.digest }}
     services:
@@ -1152,7 +1161,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$ETHER_ROUTE_SWEEP_PG_STAGING"
-          bash scripts/ci/checks.sh run go test ./internal/app -run '^TestBuildRouteSweepPostgresStaging$' -count=1 -timeout 30m -v
+          bash scripts/ci/checks.sh run go test ./internal/app -run '^TestBuildRouteSweepPostgresStaging$' -count=1 -timeout "$GO_TEST_LIMIT" -v
       # One after the other, on the stock server settings users run: each
       # load creates the schema in one transaction (~6,900 locks), and two
       # at once overflow the default lock table.
@@ -1169,7 +1178,7 @@ jobs:
           for scale in small large; do
             docker exec "$PG_CONTAINER" createdb -U ether "ether_gate_route_${scale}_fixture"
           done
-          bash scripts/ci/checks.sh run go test ./internal/app -run '^TestBuildRouteSweepPostgresFixtures$' -count=1 -timeout 30m -v
+          bash scripts/ci/checks.sh run go test ./internal/app -run '^TestBuildRouteSweepPostgresFixtures$' -count=1 -timeout "$GO_TEST_LIMIT" -v
           # The dumps are what later jobs need; free the runner's disk.
           rm -rf "$ETHER_ROUTE_SWEEP_PG_STAGING"
       - name: Dump both scales
@@ -1278,7 +1287,7 @@ jobs:
               mv "$part" "$ETHER_ROUTE_SWEEP_MERGE/shard-$index"
             fi
           done
-          bash scripts/ci/checks.sh run go test ./internal/app -run '^TestRouteScalingSweep$' -count=1 -timeout 2m -v
+          bash scripts/ci/checks.sh run go test ./internal/app -run '^TestRouteScalingSweep$' -count=1 -timeout "$GO_TEST_LIMIT" -v
       - name: Publish the sweep report excerpt
         if: always()
         shell: bash
@@ -1313,7 +1322,7 @@ jobs:
     name: Library-scale performance gate
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    timeout-minutes: 105
+    timeout-minutes: 140
     runs-on: ubuntu-latest
     steps:
       - id: checkout
@@ -1337,7 +1346,7 @@ jobs:
           # request started to that request even after its starter exits.
           GODEBUG: tracebackancestors=16
         shell: bash
-        run: bash scripts/ci/checks.sh run go test ./internal/app -run '^TestPerformanceGate$' -count=1 -timeout 60m -v
+        run: bash scripts/ci/checks.sh run go test ./internal/app -run '^TestPerformanceGate$' -count=1 -timeout "$GO_TEST_LIMIT" -v
       - name: Publish the gate report
         if: always()
         shell: bash
@@ -1387,7 +1396,7 @@ jobs:
     name: Web UI
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    timeout-minutes: 20
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     outputs:
       bundle-uploaded: ${{ steps.bundle.outcome == 'success' }}
@@ -1463,7 +1472,7 @@ jobs:
     name: Packaging checks
     needs: [changes, web]
     if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
-    timeout-minutes: 30
+    timeout-minutes: 140
     runs-on: ubuntu-latest
     steps:
       - id: checkout
@@ -1492,7 +1501,7 @@ jobs:
         shell: bash
         run: |
           source scripts/ci/checks.sh
-          run_ci_check go test -count=1 ./internal/admin -run '^(TestOwnerUIAndEmbeddedAssetsRemainAvailable|TestConsoleScriptPolicyMatchesServedIndex|TestSPAFallbackAndAssets|TestDashboardFramePolicy)$'
+          run_ci_check go test -timeout "$GO_TEST_LIMIT" -count=1 ./internal/admin -run '^(TestOwnerUIAndEmbeddedAssetsRemainAvailable|TestConsoleScriptPolicyMatchesServedIndex|TestSPAFallbackAndAssets|TestDashboardFramePolicy)$'
           run_ci_check go build -trimpath -o "$RUNNER_TEMP/ether-ui-check" ./cmd/ether
           finish_ci_checks
       - name: Goreleaser config check

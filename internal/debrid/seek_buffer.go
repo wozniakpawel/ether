@@ -114,12 +114,10 @@ func (f *remoteFile) warmSeekNeighbours(ctx context.Context, first, demandBlocks
 		if count <= 0 || start < 0 || start >= f.nblocks || ctx.Err() != nil {
 			break
 		}
-		f.bmu.Lock()
-		for count > 0 && f.presentLocked(start) {
+		for count > 0 && f.present(start) {
 			start++
 			count--
 		}
-		f.bmu.Unlock()
 		if count == 0 {
 			continue
 		}

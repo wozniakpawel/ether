@@ -228,17 +228,17 @@ func peekOpenSegment(f cacheFile, size int64, n int) ([]byte, error) {
 }
 
 // writeFileAtomic writes data to path via a temp file in the same directory
-// and a rename. With sync the temp file is fsynced before the rename.
-func writeFileAtomic(path string, data []byte, sync bool) error {
+// and a rename. Nothing here is synced: the pieces aren't either, a file torn
+// by a power cut reads as corrupt and its film is fetched again. The first
+// piece of a film, for which somebody waits, comes after its release.json, and
+// a sync takes as long as a busy hard disk likes.
+func writeFileAtomic(path string, data []byte) error {
 	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*"+tmpExt)
 	if err != nil {
 		return err
 	}
 	tmp := f.Name()
 	_, err = f.Write(data)
-	if err == nil && sync {
-		err = f.Sync()
-	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -260,7 +260,7 @@ func writeReleaseMeta(dir, releaseID string) error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(filepath.Join(dir, metaFileName), b, true)
+	return writeFileAtomic(filepath.Join(dir, metaFileName), b)
 }
 
 func readReleaseMeta(dir string) (string, error) {

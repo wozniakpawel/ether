@@ -72,11 +72,14 @@ type liveCheckpointProbe struct {
 func (p *liveCheckpointProbe) Prepare(query string) (driver.Stmt, error) {
 	u := strings.ToUpper(query)
 	if strings.Contains(u, "WAL_CHECKPOINT") {
-		if u != "PRAGMA WAL_CHECKPOINT(PASSIVE)" {
+		switch u {
+		case "PRAGMA WAL_CHECKPOINT(PASSIVE)":
+			p.passive++
+		case "PRAGMA WAL_CHECKPOINT(NOOP)": // copies nothing, only counts
+		default:
 			p.strong++
 			return nil, fmt.Errorf("live pool selected strong checkpoint: %s", query)
 		}
-		p.passive++
 	}
 	return p.Conn.Prepare(query)
 }

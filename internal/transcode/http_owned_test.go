@@ -29,6 +29,8 @@ func TestOwnedHTTPRetirementFencesLazyStartAndWriter(t *testing.T) {
 		t.Run(map[bool]string{true: "late-start", false: "blocked-writer"}[blockedStart], func(t *testing.T) {
 			fr := newFakeRunner()
 			m := newTestManager(t, fr, config.Transcode{})
+			// Whoever waits for the encoder must not be through before the test gives up.
+			m.encoderTimeout = time.Minute
 			entered, release := make(chan struct{}), make(chan struct{})
 			released := false
 			defer func() {
@@ -67,7 +69,7 @@ func TestOwnedHTTPRetirementFencesLazyStartAndWriter(t *testing.T) {
 			go func() { _ = stream.RetireEncoder(); close(retired) }()
 			select {
 			case <-retired:
-			case <-time.After(time.Second):
+			case <-time.After(10 * time.Second):
 				t.Fatal("RetireEncoder waited on blocked producer")
 			}
 			assertEncoderPending(t, proof)

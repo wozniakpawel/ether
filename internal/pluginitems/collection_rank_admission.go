@@ -24,7 +24,7 @@ type collectionRankFilter struct {
 
 func rankedCollectionFilter(ctx context.Context, q BrowseQuery) (collectionRankFilter, bool) {
 	var f collectionRankFilter
-	if q.TitleFilter != nil || q.ParentRef != "" || q.Hidden || q.PersonID > 0 || len(q.ExcludeKeys) > 0 || q.ReleaseFrom != nil ||
+	if q.TitleFilter != nil || q.ProjectedVisibility != "" || q.ParentRef != "" || q.Hidden || q.PersonID > 0 || len(q.ExcludeKeys) > 0 || q.ReleaseFrom != nil ||
 		hasActiveFacets(q.Facets) || hasActiveFacets(q.AllFacets) || hasActiveFacets(q.ExcludeFacets) ||
 		hasActiveAnyGroups(q.AnyGroups) || len(q.Empty) > 0 || hasActiveExcludeQuery(q.ExcludeQuery) {
 		return f, false

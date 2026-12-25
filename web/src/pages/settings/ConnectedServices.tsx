@@ -497,6 +497,10 @@ function mergeSection(
           baseUrl: textField(section, "baseUrl", base.llm.baseUrl),
           apiKey: textField(section, "apiKey", base.llm.apiKey),
           model: textField(section, "model", base.llm.model),
+          answerTokens:
+            typeof section.answerTokens === "number"
+              ? section.answerTokens
+              : (base.llm.answerTokens ?? 0),
           ...(builtIn ? { builtIn: true } : {}),
           speechBaseUrl: textField(section, "speechBaseUrl", base.llm.speechBaseUrl ?? ""),
           speechApiKey: textField(section, "speechApiKey", base.llm.speechApiKey ?? ""),
@@ -1488,7 +1492,32 @@ export function ConnectedServices({
                   endpoints={metadataEndpoints}
                 />
               ) : (
-                <SchemaGroups service={s} value={value} set={set} errors={errors} footer={null} />
+                <SchemaGroups
+                  service={s}
+                  value={value}
+                  set={set}
+                  errors={errors}
+                  footer={null}
+                  shared={
+                    s.tab !== "opensubtitles" && BUILTIN_SUBTITLES.some((id) => id === s.tab)
+                      ? S.AUTOMATIC_SUBTITLES.map((f) => (
+                          <SchemaField
+                            key={f.key}
+                            def={f}
+                            value={draft.openSubtitles?.[f.key]}
+                            path={`openSubtitles.${f.key}`}
+                            error={errors[`openSubtitles.${f.key}`]}
+                            onChange={(v) =>
+                              setDraft({
+                                ...draft,
+                                openSubtitles: { ...draft.openSubtitles, [f.key]: v },
+                              })
+                            }
+                          />
+                        ))
+                      : null
+                  }
+                />
               )}
             </IntegrationTab>
             {s.tab === "llm" ? (
@@ -1640,12 +1669,15 @@ function SchemaGroups({
   set,
   errors,
   footer,
+  shared,
 }: {
   service: Service;
   value: Obj;
   set: (next: Obj) => void;
   errors: Record<string, string>;
   footer?: ReactNode;
+  /** Settings this service has in common with others. */
+  shared?: ReactNode;
 }) {
   const known = new Set(
     service.groups.flatMap((g) => [...g.fields, ...(g.more ?? [])].map((f) => f.key)),
@@ -1677,6 +1709,7 @@ function SchemaGroups({
                 onChange={(v) => set({ ...value, [f.key]: v })}
               />
             ))}
+            {last ? shared : null}
             {last && extra.length ? (
               <GenericFields
                 value={value}

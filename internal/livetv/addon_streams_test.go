@@ -220,7 +220,6 @@ func TestOwnerChannelReadPreservesPlaybackSnapshot(t *testing.T) {
 				t.Fatal(err)
 			}
 			viewer := &core.User{ID: 123}
-			s.sweepChannels(ctx)
 			before, err := s.AllowedChannels(ctx, viewer)
 			if err != nil || len(before) != 1 {
 				t.Fatalf("before owner read: %d channels, %v", len(before), err)
@@ -234,7 +233,6 @@ func TestOwnerChannelReadPreservesPlaybackSnapshot(t *testing.T) {
 			if response.Code != 200 || strings.Contains(response.Body.String(), "fixture-secret") || !strings.Contains(response.Body.String(), redactedSecret) {
 				t.Fatal("owner response failed or leaked input credentials", response.Code)
 			}
-			s.sweepChannels(ctx)
 			after, err := s.AllowedChannels(ctx, viewer)
 			if err != nil || len(after) != 1 || after[0].ID != before[0].ID {
 				t.Fatalf("owner read changed viewer lineup: before=%d after=%d err=%v", len(before), len(after), err)
@@ -243,8 +241,8 @@ func TestOwnerChannelReadPreservesPlaybackSnapshot(t *testing.T) {
 			if err != nil || len(cached) != 1 {
 				t.Fatal("cached lineup unavailable", err)
 			}
-			if s.sweepState(cached[0]) != "available" || cached[0].StreamSources[0].URL != c.StreamURL || cached[0].StreamSources[0].Headers["X-Token"] != "fixture-secret" {
-				t.Fatal("owner read corrupted playback inputs or health verdict")
+			if cached[0].StreamSources[0].URL != c.StreamURL || cached[0].StreamSources[0].Headers["X-Token"] != "fixture-secret" {
+				t.Fatal("owner read corrupted playback inputs")
 			}
 		})
 	}

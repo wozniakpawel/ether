@@ -306,7 +306,7 @@ func (s *Service) downloadSubDL(ctx context.Context, c Candidate) ([]byte, error
 		return nil, logredact.TransportError(err, "subdl", nil)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("subdl download: HTTP %d", resp.StatusCode)
+		return nil, refusedResponse(fmt.Errorf("subdl download: HTTP %d", resp.StatusCode), resp, s.now())
 	}
 	if len(raw) > maxSubtitleBytes {
 		return nil, fmt.Errorf("subtitle download too large")

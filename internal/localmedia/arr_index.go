@@ -51,6 +51,7 @@ func newArrScanIndex(ctx context.Context) (*arrScanIndex, error) {
 		);
 		CREATE INDEX files_dir ON files(dir,rel);
 		CREATE INDEX files_key ON files(key);
+		CREATE INDEX files_disk ON files(disk);
 		CREATE TABLE folders (path TEXT PRIMARY KEY, stamp TEXT NOT NULL);
 		CREATE TABLE title_folders (source TEXT NOT NULL, id INTEGER NOT NULL, path TEXT NOT NULL, PRIMARY KEY(source,id,path));
 		CREATE TABLE titles (source TEXT NOT NULL, id INTEGER NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(source,id));
@@ -331,6 +332,13 @@ func (idx *arrScanIndex) Record(ctx context.Context, rel string) (scan.IndexedFi
 	err := idx.db.QueryRowContext(ctx, `SELECT key,size,previous,disk,revision FROM files WHERE rel=?`, rel).
 		Scan(&f.IndexKey, &f.IndexedSize, &f.PreviousPath, &f.DiskRelPath, &f.IndexRevision)
 	return f, ignoreNoRows(err)
+}
+
+// OnDisk reports a file that the Arr lists under this or another name.
+func (idx *arrScanIndex) OnDisk(ctx context.Context, disk string) (bool, error) {
+	var listed bool
+	err := idx.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM files WHERE disk=?)`, disk).Scan(&listed)
+	return listed, err
 }
 
 func (idx *arrScanIndex) Unique(ctx context.Context, key string) (bool, error) {

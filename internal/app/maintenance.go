@@ -78,7 +78,6 @@ func (a *App) pruners() []pruner {
 		return store.PruneBatched(ctx, store.BackgroundDB(a.db), `DELETE FROM frontend_clients_seen WHERE (surface,device_hash) IN (SELECT surface,device_hash FROM frontend_clients_seen WHERE last_seen<? ORDER BY last_seen LIMIT ?)`, time.Now().Add(-30*24*time.Hour).Unix())
 	})
 	add("artwork", a.artwork != nil, func(ctx context.Context) (int64, error) { return a.artwork.Prune(ctx) })
-	add("plex", a.frontends != nil, func(ctx context.Context) (int64, error) { return a.frontends.prune(ctx, "plex") })
 	add("pre-rolls", a.prerolls != nil, func(ctx context.Context) (int64, error) { return 0, a.prerolls.Prune(ctx) })
 	add("flows", a.flowsRT != nil && a.flowsRT.engine != nil, func(ctx context.Context) (int64, error) { return 0, a.flowsRT.engine.Prune(ctx) })
 	add("recommendations", a.personalize != nil, func(ctx context.Context) (int64, error) { return a.personalize.Prune(ctx) })
@@ -92,6 +91,8 @@ func (a *App) pruners() []pruner {
 			})
 		}
 	}
+	// Last, since an update can leave it work for hours: millions of old numbers.
+	add("plex", a.frontends != nil, func(ctx context.Context) (int64, error) { return a.frontends.prune(ctx, "plex") })
 	return ps
 }
 

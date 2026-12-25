@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontends/xtream"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/testutil/perfbudget"
 )
@@ -235,11 +236,6 @@ func seedExportGuide(t *testing.T, a *App, now time.Time, count int) {
 		t.Fatal(err)
 	}
 	defer channels.Close()
-	programmes, err := tx.PrepareContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer programmes.Close()
 	var slots [40]struct {
 		start, end int64
 		data       []byte
@@ -271,7 +267,7 @@ func seedExportGuide(t *testing.T, a *App, now time.Time, count int) {
 			t.Fatal(err)
 		}
 		for _, slot := range slots {
-			if _, err = programmes.ExecContext(ctx, "export", id, slot.start, slot.end, slot.data); err != nil {
+			if _, err = livetvtest.InsertAiring(ctx, tx, "export", id, slot.start, slot.end, slot.data); err != nil {
 				t.Fatal(err)
 			}
 		}

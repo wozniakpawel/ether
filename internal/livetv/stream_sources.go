@@ -109,6 +109,7 @@ type StreamSourceStatus struct {
 
 type streamSourceHealth struct {
 	StreamSourceStatus
+	gone bool // the provider's last answer (streamGone)
 }
 
 func validStreamURL(raw string) bool {
@@ -572,6 +573,7 @@ func (s *Service) recordSourceHealth(channelID string, src StreamSource, err err
 	key := sourceHealthKey(channelID, src)
 	h := s.sourceHealth[key]
 	h.ID, h.LastChecked = src.ID, s.o.Now()
+	h.gone = streamGone(err)
 	if err != nil {
 		h.Failures++
 		cooldown := 15 * time.Second
@@ -615,6 +617,7 @@ func (s *Service) recordSourceHealth(channelID string, src StreamSource, err err
 	failures, retryAfter, checkedAt := h.Failures, h.RetryAfter, h.LastChecked
 	s.sourceMu.Unlock()
 	s.bumpHealthRevision()
+	s.noteChannelHealth(channelID, err)
 	if err != nil {
 		expiry := retryAfter
 		if failures >= watchConsecutiveOpenFailures {

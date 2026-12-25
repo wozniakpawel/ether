@@ -75,10 +75,9 @@ func TestPlaybackCDNSourceGrants(t *testing.T) {
 	if _, _, err := s.resolveStreamSource(t.Context(), Channel{SourceID: "b"}, &input); err != nil {
 		t.Fatalf("first URL on merged source: %v", err)
 	}
-	probe := &session{info: SessionInfo{Channel: Channel{SourceID: "b"}}, sweepEvidence: &sweepProbeEvidence{}}
-	// Health sweeps judge the channel with the same source grant a tune uses.
+	probe := &session{info: SessionInfo{Channel: Channel{SourceID: "b"}}}
 	if err := s.grantInputForContext(t.Context(), probe, input, nil, false, 0); errors.Is(err, errStreamDestination) {
-		t.Fatalf("background sweep ignored the source grant: %v", err)
+		t.Fatalf("a merged source ignored its grant: %v", err)
 	}
 	policy := *input.resolvedPolicy
 	other, err := s.streamPolicy(t.Context(), Channel{SourceID: "b"}, StreamSource{URL: edge})

@@ -439,10 +439,13 @@ func (s *Server) liveDiscoveryToMetadata(r *http.Request, ps []frontend.LiveTVPr
 	for _, p := range ps {
 		c := cs[p.ChannelID]
 		if p.ID == "" {
-			out = append(out, s.liveChannelMetadata(r, c))
+			md := s.liveChannelMetadata(r, c)
+			md.LiveChannel = c.ID
+			out = append(out, md)
 			continue
 		}
 		md, onAir := s.liveChannelMatchAiringMetadata(r, c, p, now, "")
+		md.LiveChannel, md.LiveStart, md.LiveEnd = c.ID, p.Start.Unix(), p.End.Unix()
 		if onAir && c.Name != "" {
 			// Keep the programme visible on narrow cards even when the
 			// channel name is long. For episodes, the series has its own line.

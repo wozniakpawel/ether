@@ -465,6 +465,7 @@ type memCache struct {
 	mu   sync.Mutex
 	segs map[string][]byte
 	puts atomic.Int64
+	asks atomic.Int64 // for single blocks
 }
 
 func newMemCache() *memCache { return &memCache{segs: map[string][]byte{}} }
@@ -479,10 +480,22 @@ func (c *memCache) Get(id string, seg int) ([]byte, bool) {
 }
 
 func (c *memCache) Has(id string, seg int) bool {
+	c.asks.Add(1)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	_, ok := c.segs[c.key(id, seg)]
 	return ok
+}
+
+func (c *memCache) ReleaseBytes(id string) (n int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for key, data := range c.segs {
+		if strings.HasPrefix(key, id+"/") {
+			n += int64(len(data))
+		}
+	}
+	return n
 }
 
 func (c *memCache) Put(id string, seg int, data []byte) error {

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"sync"
@@ -26,7 +25,7 @@ func ServeChecked(w http.ResponseWriter, r *http.Request, name, identity string,
 	}
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
-	reader := &checkedReader{src: src, ctx: ctx, download: core.DownloadRange(ctx)}
+	reader := &checkedReader{src: src, ctx: ctx}
 	out := &checkedResponse{ResponseWriter: w, reader: reader, hasBody: r.Method != http.MethodHead && size > 0}
 	if policy, _ := core.RangeResponseFrom(ctx); policy.Serve != nil {
 		if out.Header().Get(core.EncoderPacedHeader) == "" {
@@ -46,7 +45,6 @@ func ServeChecked(w http.ResponseWriter, r *http.Request, name, identity string,
 				if length == 0 {
 					out.hasBody = false
 				}
-				reader.setDownloadEnd(start + length)
 				out.WriteHeader(status)
 				if r.Method == http.MethodHead || length == 0 {
 					return nil
@@ -119,7 +117,6 @@ type checkedReader struct {
 	src            io.ReaderAt
 	ctx            context.Context
 	reportOnDemand bool
-	download       bool
 	hasData        atomic.Bool // ServeContent reads multipart bodies from a pipe producer.
 	mu             sync.Mutex
 	failure        *checkedFailure
@@ -152,15 +149,6 @@ func (r *checkedReader) ReadAt(p []byte, off int64) (n int, err error) {
 	return n, err
 }
 
-func (r *checkedReader) setDownloadEnd(end int64) {
-	if !r.download || end <= 0 {
-		return
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.ctx = core.WithDownloadEnd(r.ctx, end)
-}
-
 // recordFailure must be called with r.mu held.
 func (r *checkedReader) recordFailure(offset int64, err error) {
 	if r.failure == nil {
@@ -180,22 +168,6 @@ type checkedResponse struct {
 
 func (w *checkedResponse) WriteHeader(status int) {
 	w.status = status
-	if w.hasBody && w.reader.download && w.reader.reportOnDemand {
-		// ServeContent sets these before copying a full or single-range
-		// response. Multipart downloads have no single contiguous end.
-		var start, end, size int64
-		switch status {
-		case http.StatusOK:
-			if _, err := fmt.Sscan(w.Header().Get("Content-Length"), &size); err == nil {
-				w.reader.setDownloadEnd(size)
-			}
-		case http.StatusPartialContent:
-			if _, err := fmt.Sscanf(w.Header().Get("Content-Range"), "bytes %d-%d/%d", &start, &end, &size); err == nil &&
-				start >= 0 && end >= start && end < size {
-				w.reader.setDownloadEnd(end + 1)
-			}
-		}
-	}
 	if !w.hasBody || (status != http.StatusOK && status != http.StatusPartialContent) {
 		w.commit()
 	}

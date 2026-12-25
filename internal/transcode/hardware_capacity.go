@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -312,7 +314,7 @@ func (g *hardwareCapacity) acquire(ctx context.Context, c Command, log *slog.Log
 	if c.hardwareProbe {
 		// A busy device must not be mistaken for a missing encoder when
 		// another Manager initializes or checks a supported profile.
-		queueLimit = 20 * time.Second
+		queueLimit = hardwareTestLimit(ctx, 20*time.Second)
 	}
 	afterBrief := time.Until(c.hardwareAfterBrief)
 	if afterBrief > 0 {
@@ -485,6 +487,24 @@ type hardwareRunner struct {
 	log  *slog.Logger
 	// channels is charged for software encodes that Live TV must leave room for.
 	channels *channelLedger
+	// cutShort, when set, notes a command that ended without an answer.
+	cutShort *atomic.Bool
+}
+
+// endedWithoutAnswer tells a failure that says nothing about the hardware from
+// one that FFmpeg reported: the time limit, a signal, or no start at all.
+func endedWithoutAnswer(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil {
+		return err != nil && ctx.Err() == context.DeadlineExceeded
+	}
+	if errors.Is(err, errHardwareCapacity) {
+		return true
+	}
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+		return exit.ExitCode() < 0 || exit.ExitCode() >= 127
+	}
+	_, refused := errors.AsType[syscall.Errno](err)
+	return refused
 }
 
 func (r hardwareRunner) Start(c Command) (Process, error) {
@@ -567,7 +587,25 @@ func (r hardwareRunner) startUsing(ctx context.Context, c Command, start func(Co
 	return wrapped, err
 }
 
-func (r hardwareRunner) Run(ctx context.Context, c Command) error {
+func (r hardwareRunner) Run(ctx context.Context, c Command) (err error) {
+	if r.cutShort != nil {
+		defer func() {
+			// A card that films use can refuse a test, and FFmpeg reports that
+			// like an ordinary no.
+			refused := err != nil && c.hardwareProbe && besideViewers(ctx) && ctx.Err() == nil
+			if refused || endedWithoutAnswer(ctx, err) {
+				r.cutShort.Store(true)
+			}
+		}()
+	}
+	if besideViewers(ctx) {
+		c.Background = true
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(besideViewersPause):
+		}
+	}
 	res, err := r.gate.acquire(ctx, c, r.log)
 	if err != nil {
 		return err

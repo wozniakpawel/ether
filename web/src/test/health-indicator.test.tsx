@@ -5,7 +5,9 @@ import { renderApp } from "./harness";
 /** Follow the header pill to Problems, then open the full health detail from its status line. */
 async function openHealthDetail(status: string): Promise<HTMLElement> {
   fireEvent.click(await screen.findByRole("link", { name: `Server health: ${status}` }));
-  fireEvent.click(await screen.findByRole("button", { name: `Server health: ${status}` }));
+  // A label that counts health items opens them at once.
+  if (!/^\d/.test(status))
+    fireEvent.click(await screen.findByRole("button", { name: `Server health: ${status}` }));
   return screen.findByRole("dialog");
 }
 
@@ -283,7 +285,11 @@ describe("health reporting", () => {
       };
     });
     const detail = await openHealthDetail("2 things to set up");
-    expect(within(detail).getByRole("region", { name: "To set up" })).toBeInTheDocument();
+    const setUp = within(detail).getByRole("region", { name: "To set up" });
+    expect(within(setUp).getAllByRole("link")).toHaveLength(2);
     expect(screen.queryByRole("link", { name: "Server health: Problem" })).toBeNull();
+    // An item closes the detail and leads to its own page.
+    fireEvent.click(within(setUp).getByRole("link", { name: /Catalog/ }));
+    expect(await screen.findByRole("heading", { level: 1, name: "Libraries" })).toBeInTheDocument();
   });
 });

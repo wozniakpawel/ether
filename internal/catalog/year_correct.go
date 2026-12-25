@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -167,49 +168,77 @@ func (c *Catalog) countPendingMovieYears(ctx context.Context) (int, error) {
 	return n, err
 }
 
-// updateMovieYearsChunked runs one UPDATE of the pending movies
-// (year_source=”). While at most yearChunk movies are pending it is the
-// single statement it always was. On a large upgrade sweep it runs in
-// key-ordered windows of yearChunk pending movies, one statement (one
-// write transaction) per window, so the sweep yields the writer between
-// windows instead of holding it for every pending movie at once (#407).
-// update takes the window as `AND key>? AND key<=?` appended here. The
-// predicates it is used with only shrink as rows are written (year_source
-// leaves ”), so no window needs a second pass.
-const yearChunk = 5000
+// The correction rewrites every movie of an old catalogue, on a slow disk over
+// a page that is read first. It does so in windows of pending movies whose size
+// follows what the last one took, one short turn of the writer each. Between two
+// of them it rests as long as the window took, and while a client waits for a
+// page.
+const (
+	yearWindowFirst  = 100
+	yearWindowMost   = 5000
+	yearWindowTarget = 50 * time.Millisecond
+	yearGiveWay      = 30 * time.Second // longest wait for clients before one window
+)
 
-func (c *Catalog) updateMovieYearsChunked(ctx context.Context, pending int, update string, args ...any) (int64, error) {
-	if pending <= yearChunk {
-		res, err := store.WorkDB(ctx, c.db).ExecContext(ctx, update, args...)
-		if err != nil {
-			return 0, err
-		}
-		return res.RowsAffected()
+// nextYearWindow is the size of the window after one of rows that took took.
+func nextYearWindow(rows int, took time.Duration) int {
+	next := yearWindowMost
+	if took > 0 {
+		next = int(min(int64(yearWindowMost), int64(rows)*int64(yearWindowTarget)/int64(took)))
+	}
+	return max(yearWindowFirst/10, min(next, rows*2))
+}
+
+// updateMovieYearsChunked runs one UPDATE of the pending movies
+// (year_source=”), which takes the window as `AND key>? AND key<=?` appended
+// here. The predicates it is used with only shrink as rows are written
+// (year_source leaves ”), so no window needs a second pass.
+func (c *Catalog) updateMovieYearsChunked(ctx context.Context, update string, args ...any) (int64, error) {
+	titles := "catalog_titles"
+	if store.DialectOf(c.db) == store.SQLite {
+		// By the primary key. Without statistics, or with those from before the
+		// films were pending, SQLite reads all of them for each window.
+		titles += " NOT INDEXED"
+		update = strings.Replace(update, "UPDATE catalog_titles SET", "UPDATE "+titles+" SET", 1)
 	}
 	var total int64
-	last := int64(-1 << 62)
+	last, rows := int64(-1<<62), yearWindowFirst
 	for {
+		if err := store.GiveWay(ctx, c.db, yearGiveWay); err != nil {
+			return total, err
+		}
 		var next sql.NullInt64
 		var window int
-		if err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT MAX(key), COUNT(*) FROM (SELECT key FROM catalog_titles WHERE type='movie' AND year_source='' AND key>? ORDER BY key LIMIT ?) s`, last, yearChunk).Scan(&next, &window); err != nil {
+		if err := store.WorkDB(ctx, c.db).QueryRowContext(ctx, `SELECT MAX(key), COUNT(*) FROM (SELECT key FROM `+titles+` WHERE type='movie' AND year_source='' AND key>? ORDER BY key LIMIT ?) s`, last, rows).Scan(&next, &window); err != nil {
 			return total, err
 		}
 		if !next.Valid {
 			return total, nil
 		}
-		res, err := store.WorkDB(ctx, c.db).ExecContext(ctx, update+` AND key>? AND key<=?`, append(append([]any{}, args...), last, next.Int64)...)
-		if err != nil {
-			return total, err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
+		var took time.Duration
+		var n int64
+		if err := store.GiveWayToSaves(ctx, c.db, func(ctx context.Context) error {
+			return store.RunChunkTx(ctx, c.db, func(tx *sql.Tx) error {
+				began := time.Now()
+				defer func() { took += time.Since(began) }() // a run that gave way counts too
+				res, err := tx.ExecContext(ctx, update+` AND key>? AND key<=?`, append(append([]any{}, args...), last, next.Int64)...)
+				if err != nil {
+					return err
+				}
+				n, err = res.RowsAffected()
+				return err
+			})
+		}); err != nil {
 			return total, err
 		}
 		total += n
-		if window < yearChunk {
+		if window < rows {
 			return total, nil
 		}
-		last = next.Int64
+		last, rows = next.Int64, nextYearWindow(rows, took)
+		if !waitGap(ctx, took) {
+			return total, ctx.Err()
+		}
 	}
 }
 
@@ -225,12 +254,12 @@ func (c *Catalog) rederiveStoredMovieYears(ctx context.Context) (int, error) {
 	}
 	dialect := store.DialectOf(c.db)
 	total := 0
-	n, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET primary_released_ts=released_ts, year=`+movieYearSQL(dialect, "released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND detail=0 AND release_known=1 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
+	n, err := c.updateMovieYearsChunked(ctx, `UPDATE catalog_titles SET primary_released_ts=released_ts, year=`+movieYearSQL(dialect, "released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND detail=0 AND release_known=1 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
 	if err != nil {
 		return 0, err
 	}
 	total += int(n)
-	n, err = c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year=`+movieYearSQL(dialect, "primary_released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND primary_released_ts<>0 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
+	n, err = c.updateMovieYearsChunked(ctx, `UPDATE catalog_titles SET year=`+movieYearSQL(dialect, "primary_released_ts")+`, year_source=? WHERE type='movie' AND year_source='' AND primary_released_ts<>0 AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='year')`, yearSourcePrimary)
 	if err != nil {
 		return total, err
 	}
@@ -251,10 +280,10 @@ func (c *Catalog) settleUnchangedMovieYears(ctx context.Context) error {
 		return nil
 	}
 	month := movieReleaseMonthSQL(store.DialectOf(c.db))
-	if _, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND release_known=0`, yearSourceNone); err != nil {
+	if _, err := c.updateMovieYearsChunked(ctx, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND release_known=0`, yearSourceNone); err != nil {
 		return err
 	}
-	_, err := c.updateMovieYearsChunked(ctx, pending, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND NOT (detail=1 AND release_known=1 AND `+month+` BETWEEN 1 AND 3)`, yearSourceReleased)
+	_, err := c.updateMovieYearsChunked(ctx, `UPDATE catalog_titles SET year_source=? WHERE type='movie' AND year_source='' AND NOT (detail=1 AND release_known=1 AND `+month+` BETWEEN 1 AND 3)`, yearSourceReleased)
 	return err
 }
 

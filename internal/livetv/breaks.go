@@ -149,6 +149,7 @@ func (s *Service) analyzeUpcomingBreaks(retry map[core.RatingKey]time.Time, view
 		ownerID := s.breakOwners[c.ID]
 		s.mu.Unlock()
 		needsScan := viewed == nil || viewed(c.ID)
+		c.lengths = s.knownChannelLengths(c.ID)
 		for _, p := range Schedule(c, now, now.Add(2*time.Hour)) {
 			if p.Item.Key == 0 || !eligible[p.Item.Key] || (p.Item.Key.Kind() != core.KindEpisode && p.Item.ShowKey == 0 && p.Item.MediaType != "episode") || !p.Start.After(now.Add(time.Minute)) {
 				continue

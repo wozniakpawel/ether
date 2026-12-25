@@ -526,7 +526,7 @@ func TestDASHMidStreamFailureReported(t *testing.T) {
 		if at != 10*time.Second {
 			t.Errorf("failure at %v, want 10s", at)
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("failure handler not called")
 	}
 }

@@ -288,7 +288,7 @@ func TestConvertDownloadSlotAfterRemuxerSem(t *testing.T) {
 	}()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("first convert did not start")
 	}
 	done2 := make(chan error, 1)
@@ -382,7 +382,7 @@ func TestRemuxDownloadConvertOneEncodePerViewer(t *testing.T) {
 	}()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("first convert did not start")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)

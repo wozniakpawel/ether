@@ -32,6 +32,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -128,6 +129,7 @@ type IndexedSource interface {
 	NextDirectory(context.Context, string) (string, bool, error)
 	Record(context.Context, string) (IndexedFile, error)
 	Unique(context.Context, string) (bool, error)
+	OnDisk(context.Context, string) (bool, error)
 }
 
 type IndexedFile struct {
@@ -220,6 +222,12 @@ type State interface {
 	RootRecord(rootID string) (RootRecord, bool, error)
 }
 
+// heldFolderState names the folders with files that Arr listed and that are
+// marked unreadable. They are looked at again even when nothing in them changed.
+type heldFolderState interface {
+	HeldDirectories(rootID string) ([]string, error)
+}
+
 type indexedFolderState interface {
 	IndexedDirectories(rootID string) ([]string, error)
 }
@@ -266,9 +274,54 @@ type Summary struct {
 	SkippedLinks        []string
 	BrokenLinkCount     int
 	RejectedLinkTargets []string
-	Incomplete          bool // an I/O error prevented a complete walk
-	linksFollowed       int  // links resolved to their destination in a listing
+	Unlisted            int64 // videos the folder manager doesn't list
+	FirstUnlisted       string
+	Dropped             []Entry // the manager no longer lists them, and they are still there
+	// Interrupted: the scan made room for another one (Scanner.Yield). Rest is
+	// what a walk had not reached.
+	Interrupted   bool
+	Rest          *Rest
+	Incomplete    bool // an I/O error prevented a complete walk
+	linksFollowed int  // links resolved to their destination in a listing
 }
+
+// Rest is where an interrupted scan goes on: in the manager's list, at the
+// directory listed, or in the walk after it.
+type Rest struct {
+	inList bool
+	listed string
+	jobs   []dirJob
+}
+
+// InList reports that the scan had not come to the end of the manager's list.
+func (r *Rest) InList() bool { return r != nil && r.inList }
+
+type dirJob struct {
+	rel, diskRel, abs string
+	ancestors         []FileKey
+	fromState         bool
+}
+
+// Merge adds what an earlier part of the same scan observed.
+func (s *Summary) Merge(before Summary) {
+	s.FilesSeen += before.FilesSeen
+	s.DirsSeen += before.DirsSeen
+	s.DirsSkipped += before.DirsSkipped
+	s.Changes += before.Changes
+	s.Pending = append(before.Pending, s.Pending...)
+	s.Recheck = append(before.Recheck, s.Recheck...)
+	s.Dropped = append(before.Dropped, s.Dropped...)
+	s.SkippedLinks = append(before.SkippedLinks, s.SkippedLinks...)
+	s.BrokenLinkCount += before.BrokenLinkCount
+	s.RejectedLinkTargets = append(before.RejectedLinkTargets, s.RejectedLinkTargets...)
+	s.Incomplete = s.Incomplete || before.Incomplete
+	s.Unlisted += before.Unlisted
+	if before.FirstUnlisted != "" {
+		s.FirstUnlisted = before.FirstUnlisted
+	}
+}
+
+var errYield = errors.New("scan: another scan of this folder waits")
 
 type pendingSample struct {
 	version  FileVersion
@@ -301,6 +354,12 @@ type Scanner struct {
 	IndexedFiles  func(context.Context, Root) map[string]IndexedFile
 	IndexedOnly   func(context.Context) bool
 	IndexedSource func(context.Context) IndexedSource
+	// Managed reports a full walk of a folder whose manager supplied IndexedSource.
+	Managed func(context.Context) bool
+	// Yield reports that somebody waits for this root. The scan then ends
+	// before its next directory, and Resume supplies its Rest to go on.
+	Yield  func(context.Context) bool
+	Resume func(context.Context) *Rest
 
 	// readDirFn is overridden in tests to inject mid-walk ReadDir errors.
 	readDirFn func(abs string) ([]os.DirEntry, error)
@@ -396,7 +455,7 @@ func (s *Scanner) ScanRoot(ctx context.Context, rootID string) (Summary, error) 
 	if !ok {
 		return Summary{}, fmt.Errorf("scan: unknown root %q", rootID)
 	}
-	return s.scan(ctx, r, "", "", false, false)
+	return s.scan(ctx, r, "", "", false, false, nil)
 }
 
 // Rescan rescans one directory of a root (for watch events and Arr
@@ -409,7 +468,7 @@ func (s *Scanner) Rescan(ctx context.Context, rootID, dirRel string) (Summary, e
 		return Summary{}, fmt.Errorf("scan: unknown root %q", rootID)
 	}
 	raw := slashClean(dirRel)
-	return s.scan(ctx, r, normName(raw), raw, true, false)
+	return s.scan(ctx, r, normName(raw), raw, true, false, nil)
 }
 
 // RescanTree lists every directory in an owner-requested rescan, even
@@ -420,7 +479,16 @@ func (s *Scanner) RescanTree(ctx context.Context, rootID, dirRel string) (Summar
 		return Summary{}, fmt.Errorf("scan: unknown root %q", rootID)
 	}
 	raw := slashClean(dirRel)
-	return s.scan(ctx, r, normName(raw), raw, true, true)
+	return s.scan(ctx, r, normName(raw), raw, true, true, nil)
+}
+
+// RescanDirs lists these directories and none below them, in one scan.
+func (s *Scanner) RescanDirs(ctx context.Context, rootID string, dirs []string) (Summary, error) {
+	r, ok := s.root(rootID)
+	if !ok {
+		return Summary{}, fmt.Errorf("scan: unknown root %q", rootID)
+	}
+	return s.scan(ctx, r, "", "", true, true, dirs)
 }
 
 // PollOnce is one cheap rescan of a root, for network shares where file
@@ -446,6 +514,7 @@ type scanRun struct {
 	force         bool // full walk
 	forceDir      bool // targeted rescan: always list forceRel
 	forceRel      string
+	dirs          []string // only these, without what is below them
 	batch         []Change
 	pendingInDir  int
 	moves         *moveBuffer
@@ -455,12 +524,15 @@ type scanRun struct {
 	links         LinkResolver
 	linksChecked  bool // every link was checked against today's allowed folders
 	sampleVolumes map[uint64]bool
+	heldDirs      map[string]bool
 	indexedDirs   map[string]map[string]IndexedFile
 	indexedKeys   map[string]int
 	indexedSource IndexedSource
+	managed       bool   // a full walk of a folder that has a manager
+	listAt        string // the directory of the manager's list that is next
 }
 
-func (s *Scanner) scan(ctx context.Context, root Root, onlyDir, onlyDiskRel string, targeted, force bool) (Summary, error) {
+func (s *Scanner) scan(ctx context.Context, root Root, onlyDir, onlyDiskRel string, targeted, force bool, dirs []string) (Summary, error) {
 	if s.State == nil || s.Sink == nil {
 		return Summary{}, errors.New("scan: State and Sink are required")
 	}
@@ -478,7 +550,7 @@ func (s *Scanner) scan(ctx context.Context, root Root, onlyDir, onlyDiskRel stri
 	run := &scanRun{
 		s: s, root: root, rec: rec, haveRec: haveRec,
 		device: status.Device, now: s.now(),
-		force: force || s.Full || rec.DirTimesUnreliable, forceDir: targeted, forceRel: onlyDir,
+		force: force || s.Full || rec.DirTimesUnreliable, forceDir: targeted, forceRel: onlyDir, dirs: dirs,
 		moves: newMoveBuffer(8192),
 	}
 	paths := LinkPaths{}
@@ -534,11 +606,42 @@ func (s *Scanner) scan(ctx context.Context, root Root, onlyDir, onlyDiskRel stri
 		}
 	}
 
-	if s.IndexedOnly != nil && s.IndexedOnly(ctx) {
-		if err := run.reconcileIndexedFolders(ctx, onlyDir); err != nil {
+	if state, ok := s.State.(heldFolderState); ok {
+		dirs, err := state.HeldDirectories(root.ID)
+		if err != nil {
 			return run.sum, err
 		}
-		return run.finish(ctx)
+		run.heldDirs = make(map[string]bool, len(dirs))
+		for _, dir := range dirs {
+			run.heldDirs[dir] = true
+		}
+	}
+
+	run.managed = s.Managed != nil && s.Managed(ctx)
+	var rest *Rest
+	if s.Resume != nil {
+		rest = s.Resume(ctx)
+	}
+	if rest.InList() {
+		run.listAt = rest.listed
+	}
+	if (rest == nil || rest.inList) && (run.managed || s.IndexedOnly != nil && s.IndexedOnly(ctx)) {
+		if err := run.reconcileIndexedFolders(ctx, onlyDir); errors.Is(err, errYield) {
+			return run.interrupt(ctx, &Rest{inList: true, listed: run.listAt})
+		} else if err != nil {
+			return run.sum, err
+		}
+		if !run.managed {
+			return run.finish(ctx)
+		}
+		if run.offline {
+			return run.sum, nil
+		}
+		// The walk below reads what is stored now, and only adds the files
+		// that the manager doesn't list.
+		if err := run.settleMoves(ctx); err != nil {
+			return run.sum, err
+		}
 	}
 
 	startRel, startDiskRel, startAbs := onlyDir, onlyDiskRel, root.Path
@@ -550,12 +653,16 @@ func (s *Scanner) scan(ctx context.Context, root Root, onlyDir, onlyDiskRel stri
 		startFromState = true
 		startAbs = filepath.Join(root.Path, filepath.FromSlash(startDiskRel))
 	}
-	type dirJob struct {
-		rel, diskRel, abs string
-		ancestors         []FileKey
-		fromState         bool
-	}
 	stack := []dirJob{{rel: startRel, diskRel: startDiskRel, abs: startAbs, fromState: startFromState}}
+	if dirs != nil {
+		stack = stack[:0]
+		for _, dir := range slices.Backward(dirs) {
+			stack = append(stack, dirJob{rel: dir, diskRel: dir, abs: filepath.Join(root.Path, filepath.FromSlash(dir)), fromState: true})
+		}
+	}
+	if rest != nil && !rest.inList {
+		stack = rest.jobs
+	}
 	for len(stack) > 0 {
 		if run.offline {
 			return run.sum, nil
@@ -566,11 +673,17 @@ func (s *Scanner) scan(ctx context.Context, root Root, onlyDir, onlyDiskRel stri
 		job := stack[len(stack)-1]
 		stack = stack[:len(stack)-1]
 		subs, err := run.visitDir(ctx, job.rel, job.diskRel, job.abs, job.ancestors, job.fromState)
+		if errors.Is(err, errYield) {
+			return run.interrupt(ctx, &Rest{jobs: append(stack, job)})
+		}
 		if err != nil {
 			return run.sum, err
 		}
 		if run.offline {
 			return run.sum, nil
+		}
+		if dirs != nil {
+			continue
 		}
 		// Append reversed so traversal is in name order.
 		for i := len(subs) - 1; i >= 0; i-- {
@@ -723,7 +836,7 @@ func (run *scanRun) visitDir(ctx context.Context, rel, diskRel, abs string, ance
 		} else {
 			abs = resolved
 		}
-		if run.forceDir && run.forceRel == rel && run.isAncestorIgnored(rel, diskRel) {
+		if run.forceDir && (run.forceRel == rel || run.dirs != nil) && run.isAncestorIgnored(rel, diskRel) {
 			return nil, nil
 		}
 	}
@@ -757,7 +870,7 @@ func (run *scanRun) visitDir(ctx context.Context, rel, diskRel, abs string, ance
 		}
 	}
 	_, indexed := run.indexedDirs[rel]
-	canSkip := haveFP && !run.force && !indexed && !(run.forceDir && run.forceRel == rel) && priorFP.ModTime.Equal(info.ModTime())
+	canSkip := haveFP && !run.force && !indexed && !run.heldDirs[rel] && !(run.forceDir && run.forceRel == rel) && priorFP.ModTime.Equal(info.ModTime())
 	if canSkip && runtime.GOOS != "windows" {
 		return run.skipDirectory(knownSubs, childAncestors), nil
 	}
@@ -782,8 +895,12 @@ func (run *scanRun) skipDirectory(knownSubs []string, childAncestors []FileKey) 
 }
 
 func (run *scanRun) waitGate(ctx context.Context) error {
-	if run.s.Gate == nil {
-		return nil
+	yield := func() bool { return run.s.Yield != nil && run.s.Yield(ctx) }
+	if yield() {
+		return errYield
+	}
+	if run.s.Gate == nil || run.forceDir && run.forceRel != "" {
+		return nil // one folder is quickly read, and somebody waits for its film
 	}
 	wait := run.s.GateWait
 	if wait <= 0 {
@@ -797,8 +914,23 @@ func (run *scanRun) waitGate(ctx context.Context) error {
 			return ctx.Err()
 		case <-t.C:
 		}
+		if yield() {
+			return errYield
+		}
 	}
 	return nil
+}
+
+// interrupt stores what the scan has found so far.
+func (run *scanRun) interrupt(ctx context.Context, rest *Rest) (Summary, error) {
+	if run.moves.hasMissing() {
+		if offline, err := run.checkOffline(); offline || err != nil {
+			return run.sum, err
+		}
+	}
+	err := run.settleMoves(ctx)
+	run.sum.Interrupted, run.sum.Rest = true, rest
+	return run.sum, err
 }
 
 // finish flushes the move window and the final batch, then reports status.
@@ -815,12 +947,7 @@ func (run *scanRun) finish(ctx context.Context) (Summary, error) {
 			return run.sum, nil
 		}
 	}
-	for _, c := range run.moves.drain() {
-		if err := run.emitUnpaired(ctx, c); err != nil {
-			return run.sum, err
-		}
-	}
-	if err := run.flush(ctx); err != nil {
+	if err := run.settleMoves(ctx); err != nil {
 		return run.sum, err
 	}
 	run.sum.Status.Online = true
@@ -828,6 +955,15 @@ func (run *scanRun) finish(ctx context.Context) (Summary, error) {
 		return run.sum, err
 	}
 	return run.sum, nil
+}
+
+func (run *scanRun) settleMoves(ctx context.Context) error {
+	for _, c := range run.moves.drain() {
+		if err := run.emitUnpaired(ctx, c); err != nil {
+			return err
+		}
+	}
+	return run.flush(ctx)
 }
 
 func (run *scanRun) emit(ctx context.Context, c Change) error {
@@ -857,6 +993,11 @@ func (run *scanRun) emitMissingTree(ctx context.Context, rel string) error {
 		return err
 	}
 	for _, f := range files {
+		if listed, err := run.listed(ctx, f); err != nil {
+			return err
+		} else if listed {
+			continue
+		}
 		if err := run.movesMissing(ctx, f); err != nil {
 			return err
 		}

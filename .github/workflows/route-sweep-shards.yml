@@ -19,7 +19,9 @@ permissions:
 jobs:
   route-sweep:
     name: Client route scaling sweep (${{ inputs.backend }} / shard ${{ matrix.shard }})
-    timeout-minutes: ${{ inputs.backend == 'postgres' && 105 || 65 }}
+    # A shard has taken up to 61 minutes. The limits only end one that hangs and are
+    # three times that (see GO_TEST_LIMIT in ci.yml).
+    timeout-minutes: 220
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -143,7 +145,6 @@ jobs:
           # Each PostgreSQL worker holds a full copy. Leave room on the runner
           # for both scales to reset their clones and for PostgreSQL to write WAL.
           ETHER_ROUTE_SWEEP_WORKERS: ${{ inputs.backend == 'postgres' && '1' || '2' }}
-          SWEEP_TEST_TIMEOUT: ${{ inputs.backend == 'postgres' && '90m' || '55m' }}
           # Goroutine stacks name every ancestor, so the gate traces work a
           # request started to that request even after its starter exits.
           GODEBUG: tracebackancestors=16
@@ -155,7 +156,7 @@ jobs:
           if [ "$MODE" = quick ]; then args+=(-short); fi
           # Database replicas are cloned next to the fixtures they come from.
           if [ -n "${ROUTE_SWEEP_TMPDIR:-}" ]; then export TMPDIR="$ROUTE_SWEEP_TMPDIR"; fi
-          bash scripts/ci/checks.sh run go test "${args[@]}" ./internal/app -run '^TestRouteScalingSweep$' -count=1 -timeout "$SWEEP_TEST_TIMEOUT" -v -args -perf-gate="$MODE"
+          bash scripts/ci/checks.sh run go test "${args[@]}" ./internal/app -run '^TestRouteScalingSweep$' -count=1 -timeout 200m -v -args -perf-gate="$MODE"
       - name: Remove synthetic credentials from the shard report
         if: always()
         shell: bash
@@ -196,7 +197,7 @@ jobs:
   # budgets and gates writer priority, viewer service and upgrade progress.
   db-census:
     name: Idle database census (${{ inputs.backend }})
-    timeout-minutes: 60
+    timeout-minutes: 140
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -276,7 +277,7 @@ jobs:
           export ETHER_DB_CENSUS_REPORT="$RUNNER_TEMP/db-census/db-census-$BACKEND.md"
           bash scripts/ci/checks.sh run go test ./internal/app \
             -run '^(TestIdleDatabaseCensus|TestUpgradeIndexBuildAtIdle|TestUpgradeBackfillWhileWriting|TestDatabaseCensusCatchesABackgroundWriter)$' \
-            -count=1 -timeout 50m -v
+            -count=1 -timeout 2h -v
       - name: Publish database census summary
         if: always()
         env:

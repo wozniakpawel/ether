@@ -283,7 +283,7 @@ export const entries: Record<string, Explain> = {
     tier: "more",
     get what() {
       return t(
-        "Sets how much of the start of a title is downloaded when a detail page is warmed. Left unset, Ether warms about 40 seconds of the source, up to 256 MiB. You can set 2 to 64 MiB.",
+        "Sets how much of the start of a title is downloaded when a detail page is warmed. Left unset, Ether warms about 25 seconds of the source, up to 256 MiB. You can set 2 to 64 MiB.",
       );
     },
     get impact() {
@@ -295,7 +295,7 @@ export const entries: Record<string, Explain> = {
       return t("Leave at the automatic value unless starts are slow on a fast connection.");
     },
     get default() {
-      return t("Automatic: about 40 seconds of the source, capped at 256 MiB.");
+      return t("Automatic: about 25 seconds of the source, capped at 256 MiB.");
     },
     related: ["warm-detail-pages", "media-disk-budget"],
   },

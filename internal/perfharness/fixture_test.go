@@ -268,6 +268,8 @@ func TestGenerateMatchesLiveTriggers(t *testing.T) {
 	for _, skip := range []string{"catalog_title_short_pending", "catalog_alt_short_pending", "catalog_short_bootstrap"} {
 		delete(tables, skip)
 	}
+	// Its numbers are random, and a series without one has not changed since.
+	delete(tables, "catalog_show_version")
 	// A series' rating that no episode carries any more keeps a zero row.
 	tables["catalog_show_episode_ratings"] = `SELECT * FROM catalog_show_episode_ratings WHERE known<>0`
 	// A search name's ID only orders it among its title's names (which

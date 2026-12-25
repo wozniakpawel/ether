@@ -36,7 +36,8 @@ func (s *Service) withProviderCapacity(ctx context.Context, c Channel, src Strea
 	if errors.Is(err, ErrProviderBusy) && ctx.Err() == nil && s.preemptIdleProvider(account, c.ID) {
 		err = admit(ctx)
 	}
-	if errors.Is(err, ErrProviderBusy) && account != "" && lookupErr == nil && tx != nil &&
+	// No recording is stopped for a place that is just getting free.
+	if errors.Is(err, ErrProviderBusy) && account != "" && lookupErr == nil && tx != nil && !s.roomSoon(account) &&
 		tx.yieldRecording(ctx, viewerCapacity{account: account, entry: entry}) {
 		err = admit(ctx)
 	}

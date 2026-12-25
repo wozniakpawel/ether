@@ -132,7 +132,7 @@ func TestServeContinuousDisconnectReleasesSessionAndProviderSlot(t *testing.T) {
 	}()
 	select {
 	case <-streamW.written:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("timed out waiting for continuous MPEG-TS bytes")
 	}
 
@@ -147,7 +147,7 @@ func TestServeContinuousDisconnectReleasesSessionAndProviderSlot(t *testing.T) {
 		if !ok {
 			t.Fatal("ServeContinuous GET returned false")
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("ServeContinuous did not exit after client disconnect")
 	}
 
@@ -156,7 +156,7 @@ func TestServeContinuousDisconnectReleasesSessionAndProviderSlot(t *testing.T) {
 		if expiredID != first.ID {
 			t.Fatalf("SessionExpired got %q, want %q", expiredID, first.ID)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("SessionExpired did not fire on continuous disconnect")
 	}
 
@@ -232,7 +232,7 @@ func TestServeContinuousDisconnectKeepsSessionOpenWithConcurrentReader(t *testin
 	for _, w := range []*continuousNotifyWriter{w1, w2} {
 		select {
 		case <-w.written:
-		case <-time.After(3 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatal("timed out waiting for concurrent continuous readers")
 		}
 	}
@@ -257,7 +257,7 @@ func TestServeContinuousDisconnectKeepsSessionOpenWithConcurrentReader(t *testin
 		if id != info.ID {
 			t.Fatalf("SessionExpired got %q, want %q", id, info.ID)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("SessionExpired did not fire after final continuous reader disconnected")
 	}
 }

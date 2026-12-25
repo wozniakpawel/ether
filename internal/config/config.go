@@ -698,7 +698,7 @@ type Cache struct {
 	SpeculativeWarming string           `json:"speculativeWarming,omitempty"`
 	KeepWarmTitles     []core.RatingKey `json:"keepWarmTitles,omitempty"`
 	DetailWarmup       string           `json:"detailWarmup,omitempty"` // empty/on or off
-	DetailBytes        int64            `json:"detailBytes,omitempty"`  // zero warms 40s of source media, capped at 256 MiB
+	DetailBytes        int64            `json:"detailBytes,omitempty"`  // zero warms about 25s of source media, capped at 256 MiB
 	// PlaybackReadAheadMinutes is how many minutes of the title being played
 	// Usenet streaming keeps downloaded to the cache ahead of the viewer:
 	// 0 is off, nil is DefaultPlaybackReadAheadMinutes.
@@ -1021,6 +1021,7 @@ type Transcode struct {
 	RTXVideo RTXVideo `json:"rtxVideo"`
 
 	SeekPreviews        bool   `json:"seekPreviews"`
+	PlexMediaDir        string `json:"plexMediaDir"`     // a Plex server's Media folder; local files use the previews stored there
 	VideoTranscoding    string `json:"videoTranscoding"` // "on" (default) or "off" (movies and shows only; Live TV is unaffected)
 	FFmpegPath          string `json:"ffmpegPath"`       // empty = bundled, then PATH
 	FFprobePath         string `json:"ffprobePath"`
@@ -1232,9 +1233,6 @@ type LiveTV struct {
 	// from; no other fetch may use them. Logo fetches otherwise refuse
 	// private addresses unless the logo comes from the channel's own source.
 	LogoHosts []string `json:"logoHosts,omitempty"`
-	// HealthSweepMinutes is the channel health sweep interval: 0 uses
-	// the default (15), negative disables the sweep.
-	HealthSweepMinutes int `json:"healthSweepMinutes,omitempty"`
 	// Stability is the server-wide Live TV stability preset: how much
 	// provider stream Ether holds in reserve so blips never reach the
 	// viewer. "fastest", "balanced" or "rocksolid"; empty means balanced.
@@ -1304,6 +1302,9 @@ type LLM struct {
 	BaseURL string `json:"baseUrl"`
 	APIKey  string `json:"apiKey"`
 	Model   string `json:"model"`
+	// AnswerTokens is the most one answer may take, thinking included. Zero is
+	// no limit but the model's own.
+	AnswerTokens int `json:"answerTokens,omitempty"`
 	// OwnerConfigured records that the owner explicitly changed, disabled or
 	// cleared the language-model settings. Once true, environment defaults
 	// (ETHER_AI_BASE_URL, ETHER_AI_API_KEY, ETHER_AI_MODEL) are not applied,

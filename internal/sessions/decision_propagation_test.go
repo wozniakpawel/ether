@@ -51,7 +51,7 @@ type remuxAudioTranscoder struct {
 }
 
 func (remuxAudioTranscoder) Decide(core.MediaInfo, core.ClientCaps, core.DecideOptions) core.Decision {
-	return core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: false, AudioCodec: "aac", Container: "mpegts"}
+	return core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: false, AudioCodec: "aac", Container: "mpegts", AudioStream: 2}
 }
 
 func newDecisionBroker(t *testing.T) (*Broker, *decisionRecordingPlayback) {
@@ -89,13 +89,14 @@ func TestBrokerStartStreamRecordsDecisionOnPlayback(t *testing.T) {
 	}
 	access := frontend.SessionAccess{Viewer: v, Device: device, Protocol: "jellyfin"}
 
-	// Direct delivery first: the playback session learns it is direct play.
+	// Direct delivery first: the playback session learns it is direct play, and
+	// of which track, so that another copy can go on in its language.
 	if _, err := broker.StartStream(ctx, access, s.ID, frontend.StreamRequest{Format: frontend.StreamDirect}); err != nil {
 		t.Fatal(err)
 	}
 	playID := p.Sessions()[0].ID
-	if dec, ok := p.lastDecision(playID); !ok || dec.Kind != core.DecisionDirectPlay {
-		t.Fatalf("direct start decision = %+v (recorded %v), want directplay", dec, ok)
+	if dec, ok := p.lastDecision(playID); !ok || dec.Kind != core.DecisionDirectPlay || dec.AudioStream != 2 {
+		t.Fatalf("direct start decision = %+v (recorded %v), want directplay of track 2", dec, ok)
 	}
 
 	// Switching the same session to HLS must replace the direct decision

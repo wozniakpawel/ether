@@ -818,7 +818,7 @@ func (s *Service) launchBroadcast(ctx context.Context, ss *session, l broadcastL
 		if c.Kind == "virtual" {
 			// The source limit follows the baseline, never an upgraded picture.
 			_, sourceKbps := baselineFull(l.picture.hardware)
-			planner = &scheduleBroadcastPlanner{s: s, channel: c, user: inputUser, caps: core.ClientCaps{MaxHeight: format.Height, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}}, format: format, runner: runner, sourceKbps: sourceKbps}
+			planner = &scheduleBroadcastPlanner{s: s, channel: c, user: inputUser, caps: core.ClientCaps{MaxHeight: format.Height, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}}, format: format, runner: runner, sourceKbps: sourceKbps, firstKbps: firstCopyKbps(l.picture.hardware)}
 		} else {
 			ss.mu.Lock()
 			direct := ss.direct

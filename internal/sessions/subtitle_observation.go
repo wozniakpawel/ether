@@ -122,6 +122,10 @@ func (b *Broker) observeSubtitleSelection(ctx context.Context, s *brokerSession,
 		}
 		if audioOK {
 			s.opts.AudioStream = *t.AudioStreamIndex
+			if recorder, ok := b.deps.Playback.(core.DirectAudioRecorder); ok {
+				// An app that plays the original file changes the track by itself.
+				recorder.SetDirectAudio(s.playID, *t.AudioStreamIndex)
+			}
 		}
 		if subtitleOK {
 			s.opts.SubtitleStream = *t.SubtitleStreamIndex

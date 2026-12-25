@@ -2,6 +2,7 @@ package reqmemo
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -78,5 +79,28 @@ func TestPointReadAndPageReadShareOneLoad(t *testing.T) {
 	_, _ = Snapshot(snap, "j", load)
 	if loads != 3 {
 		t.Fatalf("after Forget: %d loads, want one more for both reads", loads)
+	}
+}
+
+// A reader with little time gives up on a read that many share. The next one, who has
+// more, reads again, and everybody after that shares it.
+func TestSnapshotForgetsAReadThatWasCutOff(t *testing.T) {
+	ctx := WithPageSnapshot(With(t.Context()))
+	short, cancel := context.WithCancel(ctx)
+	cancel()
+	reads := 0
+	read := func(ctx context.Context) (int, error) {
+		return Snapshot(ctx, "rules", func() (int, error) { reads++; return 7, ctx.Err() })
+	}
+	if _, err := read(short); !errors.Is(err, context.Canceled) {
+		t.Fatalf("the short one got %v", err)
+	}
+	for range 2 {
+		if v, err := read(ctx); v != 7 || err != nil {
+			t.Fatalf("%d, %v", v, err)
+		}
+	}
+	if reads != 2 {
+		t.Errorf("%d reads, want 2", reads)
 	}
 }

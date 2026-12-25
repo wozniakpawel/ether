@@ -99,6 +99,10 @@ func rankedSearchOrderSQL(order core.SearchPageOrder, dialect store.Dialect) str
 	if order.Sort == core.SortKey {
 		return rank
 	}
+	if order.Sort == "" {
+		// All names that answer the query are one group (sameNameGroup).
+		return "CASE WHEN name_rank>0 THEN 0 ELSE 1 END," + rank
+	}
 	return "name_rank DESC," + rank
 }
 

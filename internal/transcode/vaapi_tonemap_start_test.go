@@ -302,6 +302,41 @@ func TestVAAPICalibrationManagedRestoresInterruptedHigherRung(t *testing.T) {
 	}
 }
 
+// What a card was measured with is known after a restart, on PostgreSQL too.
+func TestToneSpeedSurvivesARestart(t *testing.T) {
+	db := store.OpenTest(t)
+	server := func() (*hardwareState, *decodeProbeCache) {
+		m := &Manager{log: slog.New(slog.DiscardHandler)}
+		m.opts.decodeDB = db
+		st := &hardwareState{hw: core.HWAccel{Name: AccelVAAPI}}
+		decode := newDecodeProbeCache(nil, "", "", t.TempDir(), nil)
+		t.Cleanup(decode.close)
+		decode.db = db
+		decode.restoreHardwareCache(cachedHardwareDevice{DecodeBuild: "ffmpeg-build", DecodeIdentity: "gpu-driver"})
+		st.feat.decode = decode
+		st.vaapiSpeed = newVAAPISpeedCacheFor(m, st)
+		t.Cleanup(st.vaapiSpeed.close)
+		m.state.Store(st)
+		return st, decode
+	}
+	measured := map[vaapiSpeedKey]vaapiSpeedResult{
+		{vaapiToneKey: vaapiToneKey{source: rangeHDR10, encoder: "h264_vaapi"}, input: 2160, output: 1080}:                           {cpu: 1.6, cpuScale: true},
+		{vaapiToneKey: vaapiToneKey{source: rangeHDR10, encoder: "hevc_vaapi", tenBit: true, full: true}, input: 2160, output: 2160}: {cpu: 1.7, softwareDecode: true, cpuScale: true},
+	}
+	st, _ := server()
+	for key, result := range measured {
+		st.vaapiSpeed.saveMeasurement(key, result)
+	}
+	again, decode := server()
+	again.vaapiSpeed.loadStored(t.Context(), decode)
+	for key, want := range measured {
+		want.restored = true
+		if got, ok := again.vaapiSpeed.measured(key); !ok || got != want {
+			t.Errorf("%+v: %+v (known: %v), want %+v", key, got, ok, want)
+		}
+	}
+}
+
 func TestLiveSDRCalibrationManagedRetriesTimeout(t *testing.T) {
 	db := store.OpenTest(t)
 	dir := t.TempDir()

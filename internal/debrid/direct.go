@@ -464,7 +464,7 @@ func directMediaError(p Payload, err error) error {
 func (s *Service) directRequest(hc *http.Client, req *http.Request, p Payload) (*http.Response, error) {
 	if p.PluginStream && s.opts.IsIndexerHost != nil {
 		check := func(u *url.URL) error {
-			if s.opts.IsIndexerHost(u.Hostname()) {
+			if s.opts.IsIndexerHost(u.Hostname(), safefetch.URLPort(u)) {
 				return fmt.Errorf("plugin streams must use the indexer host API (nzb_request): %w", core.ErrReleaseRejected)
 			}
 			return nil

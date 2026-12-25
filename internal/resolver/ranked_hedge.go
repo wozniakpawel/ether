@@ -127,6 +127,60 @@ func equivalentHedge(lead, backup candidate, margin float64) bool {
 		!lead.verified && !cachedUsenetPrecedes(lead, backup) && backup.rel.Score >= lead.rel.Score-margin
 }
 
+// graceHedge reports whether a ready backup may start once the lead has had
+// rankedSourceGrace. On a viewer's Auto Play a few format points, a repack or
+// a hybrid Dolby Vision copy are worth no longer wait than that.
+func graceHedge(ctx context.Context, lead, backup candidate, margin float64) bool {
+	if equivalentHedge(lead, backup, margin) {
+		return true
+	}
+	if !coldPlay(ctx) || backup.bandwidth < lead.bandwidth || backup.playbackSlowness > lead.playbackSlowness {
+		return false
+	}
+	backup.bandwidth, backup.playbackSlowness = lead.bandwidth, lead.playbackSlowness
+	backup.cf, backup.keys.revision, backup.hybridDV = lead.cf, lead.keys.revision, lead.hybridDV
+	return equivalentHedge(lead, backup, margin)
+}
+
+// playStartHedge returns when a ready backup may start although the lead is
+// better in more than graceHedge allows, or zero while it has to wait for the
+// lead. leadStarted is when the lead's check began.
+func playStartHedge(ctx context.Context, lead, backup candidate, leadStarted time.Time) time.Time {
+	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	if p == nil || p.playDeadline.IsZero() || !coldPlay(ctx) || lead.verified ||
+		worseLanguageOrIdentity(lead, backup) || !p.identifying(lead.rel.ID) && !onlyWorsePicture(lead, backup) {
+		return time.Time{}
+	}
+	end := p.playDeadline
+	if fair := leadStarted.Add(minForegroundHealthCheck); fair.After(end) {
+		end = fair
+	}
+	return end
+}
+
+// worseLanguageOrIdentity reports whether backup lacks the audio or the
+// certainty of the right title that lead has. No start time makes up for it.
+func worseLanguageOrIdentity(lead, backup candidate) bool {
+	return lead.langOK != backup.langOK || lead.langRank != backup.langRank ||
+		lead.trackPreference != backup.trackPreference || lead.audioPenalty != backup.audioPenalty ||
+		backup.audioEvidence < lead.audioEvidence || backup.audioUnverified && !lead.audioUnverified ||
+		backup.audioKnownWrong && !lead.audioKnownWrong ||
+		backup.identityWeak && !lead.identityWeak || backup.identityConflict && !lead.identityConflict ||
+		lead.seasonEvidence && !backup.seasonEvidence || !core.SameReleaseCut(lead.rel.Info, backup.rel.Info)
+}
+
+// onlyWorsePicture reports whether the owner's order of sources, tiers and
+// rules treats both alike, so that picture quality alone puts lead first.
+func onlyWorsePicture(lead, backup candidate) bool {
+	return !lead.rel.OpensOnDemand() && lead.keys.addonOrder == 0 && backup.keys.addonOrder == 0 &&
+		lead.keys.sourceBand == backup.keys.sourceBand && lead.localFirst == backup.localFirst &&
+		lead.fallback == backup.fallback && lead.belowScore == backup.belowScore &&
+		lead.preferredStereo == backup.preferredStereo && backup.autoVideo <= lead.autoVideo &&
+		backup.playbackSlowness <= lead.playbackSlowness && backup.bandwidth >= lead.bandwidth &&
+		(lead.starved || !backup.starved) &&
+		releasepolicy.Equivalent(lead.policy, backup.policy) && pluginKeysEqual(lead, backup)
+}
+
 // equivalentGraceKey marks a viewer's Auto Play (set by Resolve). On it an
 // already healthy equivalent backup that is no worse in audio or HDR
 // (earlyEquivalent) waits less for a better-ranked lead still checking:

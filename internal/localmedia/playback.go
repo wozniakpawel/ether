@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -134,14 +135,33 @@ func (s *multiFileSource) ReadAtContext(ctx context.Context, p []byte, off int64
 func (s *multiFileSource) Size() int64       { return s.size }
 func (s *multiFileSource) Name() string      { return s.name }
 func (s *multiFileSource) ReleaseID() string { return s.releaseID }
-func (s *multiFileSource) Close() error {
-	var err error
-	for _, f := range s.files {
-		if cerr := f.Close(); cerr != nil && err == nil {
-			err = cerr
+func (s *multiFileSource) Close() error      { return closeFiles(s.files) }
+
+// closePatience is how long closing waits for the files. A close waits for the
+// reads under way, and on a mount that hangs those may never return.
+const closePatience = 100 * time.Millisecond
+
+// closeFiles closes files. One that a hanging read keeps open is closed when
+// the read returns; nobody waits for it.
+func closeFiles[F io.Closer](files []F) error {
+	closed := make(chan error, 1)
+	go func() {
+		var first error
+		for _, f := range files {
+			if err := f.Close(); err != nil && first == nil {
+				first = err
+			}
 		}
+		closed <- first
+	}()
+	patience := time.NewTimer(closePatience)
+	defer patience.Stop()
+	select {
+	case err := <-closed:
+		return err
+	case <-patience.C:
+		return nil
 	}
-	return err
 }
 
 // NoteFileUnreadable checks the root after a playback read or open failure.
@@ -211,10 +231,10 @@ func (s *Service) openSource(ctx context.Context, fileID int64, guid, releaseID 
 	if f.Kind == KindStrm || f.Unreadable || f.MatchState == StateIgnored {
 		return nil, core.ErrNotAvailable
 	}
-	if root.Network {
-		return s.openPlaybackFiles(ctx, full, root, f, stack, releaseID)
-	}
 	checkRoot := func(ctx context.Context) error {
+		if root.Network {
+			return nil
+		}
 		checkCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 		defer cancel()
 		current, err := s.GetRoot(checkCtx, root.ID)
@@ -269,7 +289,7 @@ func (s *Service) openPlaybackFiles(ctx context.Context, full string, root Root,
 	file, err := open(full)
 	if err != nil {
 		hook()
-		return nil, core.ErrNotAvailable
+		return nil, openError{err}
 	}
 	fi, err := file.Stat()
 	if err != nil || !fi.Mode().IsRegular() {
@@ -283,13 +303,32 @@ func (s *Service) openPlaybackFiles(ctx context.Context, full string, root Root,
 	}, file: file, path: full}, nil
 }
 
+// openError is a library file that did not open. Its text stays the plain
+// core.ErrNotAvailable, because the cause names the file's path. OpenFailure
+// says why.
+type openError struct{ cause error }
+
+func (openError) Error() string     { return core.ErrNotAvailable.Error() }
+func (e openError) Unwrap() []error { return []error{core.ErrNotAvailable, e.cause} }
+
+// OpenFailure names why a library file could not be opened, without its path.
+// It is empty when the error does not tell.
+func OpenFailure(err error) string {
+	for _, cause := range []error{scan.ErrLinkOutside, fs.ErrPermission, fs.ErrNotExist} {
+		if errors.Is(err, cause) {
+			return cause.Error()
+		}
+	}
+	return ""
+}
+
 func (m stackManifest) open(rootPath, name, releaseID string, hook func(), open func(string) (*os.File, error)) (*multiFileSource, error) {
 	source := &multiFileSource{name: name, releaseID: releaseID, size: m.size, onFail: hook}
 	for _, member := range m.members {
 		file, err := open(filepath.Join(rootPath, filepath.FromSlash(member.diskPath)))
 		if err != nil {
 			_ = source.Close()
-			return nil, core.ErrNotAvailable
+			return nil, openError{err}
 		}
 		source.files = append(source.files, file)
 		info, err := file.Stat()

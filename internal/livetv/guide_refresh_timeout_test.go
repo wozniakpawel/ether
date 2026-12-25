@@ -31,7 +31,7 @@ func TestGuideRefreshTimesOutBehindAnActiveBuild(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("refresh error = %v, want deadline exceeded", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("refresh did not stop waiting for the previous build")
 	}
 	select {
@@ -39,7 +39,7 @@ func TestGuideRefreshTimesOutBehindAnActiveBuild(t *testing.T) {
 		if !strings.Contains(line, "Live TV snapshot refresh timed out") || !strings.Contains(line, "snapshot=guide") {
 			t.Fatalf("unexpected refresh log %q", line)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("refresh deadline was not logged")
 	}
 }

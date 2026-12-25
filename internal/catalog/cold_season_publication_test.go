@@ -543,3 +543,91 @@ func TestFirstOpeningOutlastsALongWriter(t *testing.T) {
 		t.Errorf("%d seasons after the long writer, %v", n, err)
 	}
 }
+
+// heldSeriesProvider answers for the seasons of a series only once its gate
+// is open.
+type heldSeriesProvider struct {
+	TMDB
+	gates map[int64]chan struct{}
+	asked chan int64
+}
+
+func (p *heldSeriesProvider) TVDetails(_ context.Context, id int64) (*tmdb.TVDetails, error) {
+	return &tmdb.TVDetails{TVShow: tmdb.TVShow{ID: id, Name: "Series", FirstAirDate: "2021-10-29"}, Status: "Ended",
+		Seasons: []tmdb.SeasonSummary{{ID: id, SeasonNumber: 1, Name: "Season 1", AirDate: "2021-10-29", EpisodeCount: 2}}}, nil
+}
+
+func (p *heldSeriesProvider) SeasonDetails(ctx context.Context, id int64, season int) (*tmdb.SeasonDetails, error) {
+	p.asked <- id
+	if gate := p.gates[id]; gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	d := &tmdb.SeasonDetails{ID: id, SeasonNumber: season, Name: "Season 1", AirDate: "2021-10-29"}
+	for e := range 2 {
+		d.Episodes = append(d.Episodes, tmdb.Episode{ID: id*10 + int64(e), SeasonNumber: season, EpisodeNumber: e + 1, Name: "Part", AirDate: "2021-10-29"})
+	}
+	return d, nil
+}
+
+// Two series load their episodes. Whoever opens a third one is not refused: it
+// waits in line and loads without being asked for again. A read that is no
+// opened page starts nothing.
+func TestThirdOpenedSeriesWaitsForItsPlace(t *testing.T) {
+	gate := make(chan struct{})
+	p := &heldSeriesProvider{gates: map[int64]chan struct{}{1: gate, 2: gate}, asked: make(chan int64, 16)}
+	c, err := New(store.OpenTest(t), p, config.Catalog{TMDBKey: "k"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	open := func(id int64, opened bool) (episodes int, pending bool, err error) {
+		show := core.ShowKey(id)
+		ctx := WithReadWaitBudget(t.Context(), 0)
+		if opened {
+			ctx = core.WithColdDetail(ctx, show)
+		}
+		ctx, fields := core.WithDetailPending(ctx, show)
+		if _, err := c.Get(ctx, show); err != nil {
+			return 0, false, err
+		}
+		if _, err := c.Children(ctx, show); err != nil {
+			return 0, false, err
+		}
+		items, err := c.Grandchildren(ctx, show)
+		return len(items), len(fields.Fields()) != 0 || errors.Is(err, core.ErrDetailPending), err
+	}
+	for id := int64(1); id <= 2; id++ {
+		if _, _, err := open(id, true); errors.Is(err, core.ErrNotAvailable) {
+			t.Fatalf("series %d: %v", id, err)
+		}
+		if got := <-p.asked; got != id {
+			t.Fatalf("series %d was asked for, want %d", got, id)
+		}
+	}
+	if _, pending, err := open(3, true); errors.Is(err, core.ErrNotAvailable) || !pending {
+		t.Fatalf("a third series was refused: pending %v, %v", pending, err)
+	}
+	if err := c.UpsertDetailedTitle(t.Context(), core.Title{Key: core.ShowKey(4), Type: core.TypeShow, IDs: core.IDs{TMDB: 4}, Title: "Series", ChildCount: 1, Released: metadataDate("2021-10-29")}); err != nil {
+		t.Fatal(err)
+	}
+	c.loadSeasonsLater(t.Context(), 4, nil)
+	c.hydrateMu.Lock()
+	third, listed := c.seasonLoading[3], c.seasonLoading[4]
+	c.hydrateMu.Unlock()
+	if third == nil || listed != nil {
+		t.Fatalf("waiting: the opened series %v, the listed one %v", third != nil, listed != nil)
+	}
+	close(gate)
+	<-third.done
+	c.WaitRefreshes()
+	if n, pending, err := open(3, true); n != 2 || pending || err != nil {
+		t.Errorf("third series: %d episodes, pending %v, %v", n, pending, err)
+	}
+	if c.seasonPlaces != 0 {
+		t.Errorf("%d places are still taken", c.seasonPlaces)
+	}
+}

@@ -415,7 +415,7 @@ func TestLiveHTTPConcurrentEnsureSingleFlight(t *testing.T) {
 	}
 	select {
 	case <-tc.entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("StartHLS did not run")
 	}
 	// The second ServeHTTP must be waiting on the starting channel, not
@@ -616,6 +616,7 @@ func TestPlaybackPermissionRevokedAndRawIPTVRemux(t *testing.T) {
 		t.Fatal("revoked user tuned")
 	}
 	allowed = true
+	c.StreamURL = up.URL + "/other"
 	if _, e = s.SaveChannel(context.Background(), c); e != nil {
 		t.Fatal(e)
 	}

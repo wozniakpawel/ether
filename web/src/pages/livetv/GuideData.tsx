@@ -24,6 +24,7 @@ import { formatNumber, relativeTime } from "../../lib/format";
 import { useDebouncedValue } from "../../lib/hooks";
 import { ChannelLogo } from "./ChannelLogo";
 import {
+  hasListings,
   clock,
   dayClock,
   progress,
@@ -390,14 +391,14 @@ export function GuideWorkbench({
   const iptv = useMemo(() => scopedChannels.filter((c) => c.kind === "iptv"), [scopedChannels]);
   const live = useMemo(() => iptv.filter((c) => c.enabled), [iptv]);
   const missing = useMemo(
-    () => live.filter((c) => (coverage?.get(c.id)?.programmes ?? 0) === 0),
+    () => live.filter((c) => !hasListings(coverage?.get(c.id))),
     [live, coverage],
   );
   const using = useMemo(
     () => (source ? iptv.filter((c) => usesGuide(c, source)) : []),
     [iptv, source],
   );
-  const has = (c: ChannelSummary) => (coverage?.get(c.id)?.programmes ?? 0) > 0;
+  const has = (c: ChannelSummary) => hasListings(coverage?.get(c.id));
   const needle = query.trim().toLowerCase();
   const matches = useMemo(() => {
     if (!needle) return null;
@@ -975,7 +976,7 @@ export function GuideMatchPanel({
   const [error, setError] = useState("");
   const [pick, setPick] = useState<GuideChannel | null>(null);
   const [busy, setBusy] = useState(false);
-  const listed = (coverage?.programmes ?? 0) > 0;
+  const listed = hasListings(coverage);
 
   useEffect(() => {
     const ctl = new AbortController();

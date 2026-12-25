@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -708,4 +709,65 @@ func TestStudioClearlogoOnlyPaintedOnConfirmedTextlessArtwork(t *testing.T) {
 	if !hasLogoLayer(cp) {
 		t.Fatal("canvas preview omitted logo layer for pinned textless poster")
 	}
+}
+
+// TMDB keeps some logos only as SVG (Heat, 1995) and serves each one as PNG
+// under the same name. The poster takes the PNG, and its report only says
+// ready for a logo that can be drawn.
+func TestStudioClearlogoFromSVG(t *testing.T) {
+	db, err := store.OpenMemory(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	poster := makeTestPosterJPEG(t, 500, 750, color.RGBA{32, 48, 72, 255})
+	images := &svgLogoImages{png: makeTestLogoPNG(t, 280, 90)}
+	images.poster = poster
+	s := New(db, Options{Images: images, Variants: func(context.Context, *core.Title, string) (Artwork, error) {
+		return Artwork{Posters: []Variant{{Path: "/titled.jpg", Language: "en"}, {Path: "/textless.jpg"}}}, nil
+	}})
+	cfg := Settings{Enabled: true, ArtworkMode: ArtworkModeTextless, Vignette: VignetteNone, RatingLayout: RatingLayoutOff, RibbonShape: RibbonShapeOff, QualityStyle: QualityStyleOff}
+	if err := s.SaveSettings(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	title := &core.Title{Key: core.MovieKey(949), Type: core.TypeMovie, Title: "Heat", PosterPath: "/titled.jpg", LogoPath: "/logo.svg"}
+	look := func() (*canvasPreview, string) {
+		t.Helper()
+		cp := &canvasPreview{}
+		if _, _, err := s.Poster(context.WithValue(t.Context(), canvasPreviewKey{}, cp), nil, title, "en"); err != nil {
+			t.Fatal(err)
+		}
+		report := s.inspectWithAspect(context.WithValue(t.Context(), studioExplainKey{}, true), nil, title, cfg, "en", false)
+		for _, layer := range report.Layers {
+			if layer.Key == "logo" {
+				return cp, layer.State
+			}
+		}
+		return cp, ""
+	}
+	painted := func(cp *canvasPreview) bool {
+		return slices.ContainsFunc(cp.Layers, func(layer CanvasLayer) bool { return layer.ID == "logo" })
+	}
+	if cp, state := look(); !painted(cp) || state != "ready" {
+		t.Fatalf("SVG logo painted %v, reported %q", painted(cp), state)
+	}
+	images.png = nil
+	if cp, state := look(); painted(cp) || state != "unavailable" {
+		t.Fatalf("logo that can't be read painted %v, reported %q", painted(cp), state)
+	}
+}
+
+type svgLogoImages struct {
+	studioFakeImages
+	png []byte
+}
+
+func (f *svgLogoImages) Get(ctx context.Context, path string, w int) ([]byte, string, error) {
+	switch path {
+	case "/logo.svg":
+		return []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 4 1"><style>.a{fill:#fff}</style><path class="a" d="M0 0h4v1z"/></svg>`), "image/svg+xml", nil
+	case "/logo.png":
+		return f.png, "image/png", nil
+	}
+	return f.studioFakeImages.Get(ctx, path, w)
 }

@@ -3,7 +3,6 @@ package livetv
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -329,7 +328,7 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 		}
 	}
 
-	rated := strings.TrimSpace(u.MaxContentRating) != "" || strings.TrimSpace(pol.MaxRating) != ""
+	rated := pol.needsProgramme(u)
 	var virtualEntries map[string]*virtualGuideSnapshot
 	var currentPersonal context.Context
 	var virtualPreparing bool
@@ -596,9 +595,13 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 					args = append(args, k.source, k.guide)
 				}
 				args = append(args, fromMS, untilMS)
+				form, err := s.guideForm(ctx)
+				if err != nil {
+					return GuideWindow{}, err
+				}
 				rows, err := s.o.DB.QueryContext(ctx, `WITH ch(source_id, channel_id) AS (VALUES `+strings.Join(marks, ",")+`)
-					SELECT ch.source_id, ch.channel_id, p.data FROM ch CROSS JOIN livetv_programmes p
-					WHERE p.source_id=`+guideStorageFor("ch.source_id")+` AND p.channel_id=ch.channel_id AND p.end_ms>? AND p.start_ms<?`, args...)
+					SELECT ch.source_id, ch.channel_id, `+form.data()+` FROM ch CROSS JOIN `+form.rows("ch.source_id", "ch.channel_id")+`
+					AND `+form.endsAfter(fmt.Sprintf("?%d", len(args)-1))+` AND p.start_ms<?`, args...)
 				if err != nil {
 					return GuideWindow{}, err
 				}
@@ -623,7 +626,7 @@ func (s *Service) GuideWindowForChannels(ctx context.Context, u *core.User, from
 						return GuideWindow{}, newTooDenseError(len(ids), dur, totalProgrammes+rawDelivered+len(scanned)+extra)
 					}
 					var p Programme
-					if err = json.Unmarshal(b, &p); err != nil {
+					if err = decodeAiring(b, &p); err != nil {
 						rows.Close()
 						return GuideWindow{}, err
 					}
@@ -833,6 +836,10 @@ LEFT JOIN livetv_source_refresh r ON r.id=q.id`, args...)
 
 func (s *Service) loadGuideWindowChannelMeta(ctx context.Context, keys []guideKey) (map[guideKey]guideWindowChannelMeta, error) {
 	out := make(map[guideKey]guideWindowChannelMeta, len(keys))
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return nil, err
+	}
 	for start := 0; start < len(keys); start += guideBatch {
 		end := min(start+guideBatch, len(keys))
 		batch := keys[start:end]
@@ -845,7 +852,7 @@ func (s *Service) loadGuideWindowChannelMeta(ctx context.Context, keys []guideKe
 		rows, err := s.o.DB.QueryContext(ctx, `WITH ch(source_id, channel_id) AS (VALUES `+strings.Join(values, ",")+`)
 SELECT ch.source_id, ch.channel_id,
 	EXISTS(SELECT 1 FROM livetv_guide_channels g WHERE g.source_id=`+guideStorageFor("ch.source_id")+` AND g.guide_id=ch.channel_id),
-	(SELECT MAX(p.end_ms) FROM livetv_programmes p WHERE p.source_id=`+guideStorageFor("ch.source_id")+` AND p.channel_id=ch.channel_id)
+	`+form.lastEnd("ch.source_id", "ch.channel_id")+`
 FROM ch`, args...)
 		if err != nil {
 			return nil, err

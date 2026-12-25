@@ -97,6 +97,8 @@ type playSession struct {
 	media             frontend.MediaInfo
 	canBurn           bool
 	canHandoff        bool
+	waitingReads      atomic.Int64 // reads of the file that Ether holds back (sourceWaits)
+	waitingPath       object       // the path that says so
 	mse               bool
 	preparation       []frontend.HLSPreparationEvent
 	diagnostics       any
@@ -736,6 +738,7 @@ func (i *instance) finishPlayback(w http.ResponseWriter, r *http.Request, v *fro
 		stop()
 		return
 	}
+	i.carryStalls(ps, time.Now())
 	i.registerPlaySession(ps)
 	send(w, 200, p)
 	projectedAt := time.Now()
@@ -1792,6 +1795,7 @@ func (i *instance) switchPlaybackPath(w http.ResponseWriter, r *http.Request, v 
 	if adaptiveCap > 0 {
 		path["maxBitrate"] = adaptiveCap
 	}
+	i.forgetStalls(s)
 	delete(s.plan, "serverHandoff")
 	if handoff && s.client.Features.AdaptiveHLS {
 		s.plan["serverHandoff"] = "completed"
@@ -1997,7 +2001,9 @@ func (i *instance) observe(w http.ResponseWriter, r *http.Request) {
 		slog.DebugContext(r.Context(), "vela client error", "session", s.id, "class", clientError.Class,
 			"sourceGeneration", s.source, "seekGeneration", s.seek, "position", pos, "message", clientErrorLogText(clientError.Message))
 	}
-	s.observeDirectDelivery(time.Now(), b.State, pos, throughput)
+	observedAt := time.Now()
+	s.observeDirectDelivery(observedAt, b.State, pos, throughput)
+	i.noteStalls(s, observedAt)
 	if throughput > 0 && (b.State == "playing" || b.State == "buffering") && !archive {
 		slog.DebugContext(r.Context(), "vela playback throughput", "session", s.id, "sourceGeneration", s.source,
 			"seekGeneration", s.seek, "sequence", b.Sequence, "path", b.SelectedPathID, "throughputBps", throughput)

@@ -41,20 +41,22 @@ func TestHomeCacheRebuildsAtReleaseBoundary(t *testing.T) {
 		}
 	})
 	defer f.srv.Close()
-	check := func(want int64) {
+	check := func(want, builds int64) {
 		t.Helper()
+		defer homeQuiet(f.srv)
 		w := f.get(t, "/hubs/promoted?count=12", "Accept", "application/json", "X-Plex-Token", ownerToken,
 			"X-Plex-Client-Identifier", "release-tv", "X-Plex-Product", "Plex for Apple TV", "X-Plex-Platform", "tvOS")
-		if body := w.Body.String(); w.Code != 200 || !strings.Contains(body, fmt.Sprintf("Trending build %d", want)) || rec.n.Load() != want {
-			t.Fatalf("status %d, builds %d, want %d, body %s", w.Code, rec.n.Load(), want, body)
+		if body := w.Body.String(); w.Code != 200 || !strings.Contains(body, fmt.Sprintf("Trending build %d", want)) || builds != 0 && rec.n.Load() != builds {
+			t.Fatalf("status %d, builds %d, want build %d of %d, body %s", w.Code, rec.n.Load(), want, builds, body)
 		}
 	}
-	check(1)
+	check(1, 1)
 	clock.Store(release.Unix() - 1)
-	check(1)
+	check(1, 1)
 	clock.Store(release.Unix())
-	check(2)
-	check(2)
+	check(1, 0) // the new one is built behind it
+	check(2, 2)
+	check(2, 2)
 }
 
 func (c *buildCountingRecommender) HomeHubs(ctx context.Context, u *core.User, n int) ([]core.Hub, error) {

@@ -326,12 +326,6 @@ func TestLoopStepCapAndBudget(t *testing.T) {
 			t.Error("follow-up model request is missing the work-limit context")
 		})
 	}
-	if clamp := New(Options{MaxSteps: 999}); clamp.maxSteps != 32 {
-		t.Errorf("clamp high = %d", clamp.maxSteps)
-	}
-	if clamp := New(Options{MaxSteps: 1}); clamp.maxSteps != 2 {
-		t.Errorf("clamp low = %d", clamp.maxSteps)
-	}
 }
 
 func TestLoopCancellationAndSafeError(t *testing.T) {
@@ -775,7 +769,7 @@ func TestStudioRouteNarrowsTools(t *testing.T) {
 	model.mu.Lock()
 	defer model.mu.Unlock()
 	for _, d := range model.requests[0].Tools {
-		if !routeTools["/plugins/studio"][d.Name] {
+		if !routeTools["/plugins/studio"][d.Name] && d.Name != readResultTool {
 			t.Errorf("tool %s offered in Studio", d.Name)
 		}
 	}

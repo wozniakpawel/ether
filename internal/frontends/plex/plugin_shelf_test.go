@@ -512,7 +512,7 @@ func TestColdAppleTVHomeServesAuthorizedRetainedPluginShelves(t *testing.T) {
 				srv := newTestServer(base)
 				defer srv.Close()
 				serve := func() *httptest.ResponseRecorder {
-					ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+					ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 					defer cancel()
 					ctx = withRequest(ctx, &Request{User: tc.viewer, Format: model.JSON, Product: "Plex for Apple TV", Platform: "tvOS", Device: "Apple TV"})
 					const path = "/hubs?contentDirectoryID=1,9&pinnedContentDirectoryID=1,9&count=12&includeMeta=1&excludeFields=summary"
@@ -520,7 +520,12 @@ func TestColdAppleTVHomeServesAuthorizedRetainedPluginShelves(t *testing.T) {
 					srv.handleHubs(rr, httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil))
 					return rr
 				}
+				start := time.Now()
 				first := serve()
+				// The saved rows are on it, so nobody waits for a read that may be stuck.
+				if took := time.Since(start); took > pluginShelfHomeWait {
+					t.Errorf("first Home after %s", took)
+				}
 				visible := tc.viewer != denied && !tc.revoked
 				body := first.Body.String()
 				if first.Code != http.StatusOK || !strings.Contains(body, movie.Title) || strings.Contains(body, items[0].Title) != visible ||

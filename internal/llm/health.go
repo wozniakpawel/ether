@@ -104,7 +104,7 @@ func (h *HealthTracker) finish(generation uint64, err error) {
 func healthError(err error) string {
 	var networkError net.Error
 	switch {
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ErrStreamIdle):
+	case errors.Is(err, context.DeadlineExceeded):
 		return "timeout"
 	case errors.Is(err, errTruncated):
 		return "truncated"
@@ -112,6 +112,9 @@ func healthError(err error) string {
 		return "tools_unsupported"
 	case errors.As(err, &networkError) && networkError.Timeout():
 		return "timeout"
+	}
+	if errors.Is(err, ErrNoConnection) {
+		return "unavailable"
 	}
 	var providerError *providerHTTPError
 	if errors.As(err, &providerError) {

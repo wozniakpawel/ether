@@ -462,7 +462,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 				f.Images = imageRevision()
 			}
 			if grants != nil {
-				f.Grants = grants.Generation()
+				f.Grants = grants.Revocations()
 			}
 			if apiKeys != nil {
 				f.Grants ^= apiKeys.Generation()
@@ -480,7 +480,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 		if a.support != nil {
 			clientDiagnostics = frontendClientDiagnostics{recorder: a.support}
 		}
-		titleNames := &frontend.TitleNameSearch{Matcher: catalog.TitleNameMatcher, Ranker: catalog.RankTitleNames}
+		titleNames := &frontend.TitleNameSearch{Matcher: catalog.TitleNameMatcher, Ranker: catalog.RankTitleNames, Leader: catalog.TitleNameLeads}
 		viewerPolicy := surfaceViewerPolicy{app: a, stepAside: a.newStepAsideFor(core.Protocol(id))}
 		var velaPlayback func(context.Context, *frontend.Viewer) []frontend.VelaPlayback
 		if id == "plex" {
@@ -1089,7 +1089,7 @@ func (a *App) browseFreshness() frontend.PageFreshness {
 		f.Listed = a.watchlist.Generation()
 	}
 	if a.users != nil {
-		f.Accounts = a.users.Generation()
+		f.Accounts, f.AccountAccess = a.users.Generation(), a.users.AccessGeneration()
 	}
 	if a.safety != nil {
 		f.Safety = a.safety.Generation()
@@ -1099,7 +1099,7 @@ func (a *App) browseFreshness() frontend.PageFreshness {
 		f.LayoutSettings = a.personalize.HomeLayoutSettingsVersion()
 	}
 	if a.libraries != nil {
-		f.Libraries = a.libraries.Generation()
+		f.Libraries, f.LibraryRights = a.libraries.Generation(), a.libraries.RightsGeneration()
 	}
 	if a.pluginsRT != nil && a.pluginsRT.pluginitems != nil {
 		f.KindSync = a.pluginsRT.pluginitems.Generation()

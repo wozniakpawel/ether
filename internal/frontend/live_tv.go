@@ -31,6 +31,17 @@ type LiveTVGroups interface {
 	GroupChannels(context.Context, *core.User, string) ([]LiveTVChannel, error)
 }
 
+// LiveGuideTabs lets an app list its guide tabs without reading the TV guide,
+// which on a large one takes a slow disk half a minute.
+type LiveGuideTabs interface {
+	// GuideTabLimits returns a digest of what this viewer may see, and whether
+	// Groups depends on what airs now: an age limit or a blocked genre.
+	GuideTabLimits(context.Context, *core.User) (limits string, guide bool, err error)
+	// GroupsAmong returns those of the groups that still have a channel for
+	// this viewer. The IDs come from Groups, asked earlier under the same limits.
+	GroupsAmong(context.Context, *core.User, []string) ([]LiveGroup, error)
+}
+
 // LiveChannelSelection reads a set of channel cards and the durable revisions
 // that invalidate those cards during a long-lived screen stream.
 type LiveChannelSelection interface {
@@ -76,6 +87,12 @@ const (
 )
 
 var ErrLiveGuideQuery = errors.New("invalid live guide query")
+
+// LiveTVProgrammeMover tells what ID a programme has now that an app knows from an
+// earlier guide.
+type LiveTVProgrammeMover interface {
+	MovedProgrammeID(id string) string
+}
 
 // LiveTVGuideBatchReader combines reads for several channel batches, returning
 // one ordered programme slice per input batch. Channel IDs are distinct across
@@ -583,6 +600,11 @@ func IsLiveHomeSource(kind string) bool { return core.IsLiveHomeSource(kind) }
 type LiveHomeShelves interface {
 	LiveHomeShelves(context.Context, *Viewer, time.Time, int, ...string) (map[string]LiveHomeShelf, error)
 	LiveHomeRevision(context.Context, *Viewer) string
+}
+
+// LiveOnNow reads what is on now on some channels, as far as the viewer may see it.
+type LiveOnNow interface {
+	LiveOnNow(ctx context.Context, viewer *Viewer, now time.Time, channels []string) ([]LiveTVChannel, []LiveTVProgramme, error)
 }
 
 type LiveHomeShelf struct {

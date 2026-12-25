@@ -217,6 +217,7 @@ func agentFor(t frontend.MediaType) (agent, scanner string) {
 
 func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
 	pr := FromContext(r.Context())
+	defer s.homeAhead(pr) // the next question is for Home
 	u := pr.User
 	now := s.now().Unix()
 	includePrefs := r.URL.Query().Get("includePreferences") == "1"

@@ -28,6 +28,7 @@ func TestViewerPlaybackErrorsKeepDiagnosticsPrivate(t *testing.T) {
 		{err: &core.IndexerBudgetError{Names: []string{"PrivateSource"}, Cause: core.ErrBudgetExhausted}, status: 429},
 		{err: &core.IndexersPausedError{Names: []string{"PrivateSource"}}, status: 503},
 		{err: &core.DebridThrottleError{Provider: "PrivateSource"}, status: 429},
+		{err: assumedWait(), status: 503},
 		{err: &core.PinnedReleaseError{Release: "PrivateSource", Reason: "private diagnostics"}, status: 422, version: true},
 		{err: &core.PickedVersionError{Uncached: true}, status: 409, version: true},
 		{err: core.ErrReleaseIdentity, status: 422, message: core.CopyTitleMismatchMessage},
@@ -59,6 +60,13 @@ func TestViewerPlaybackErrorsKeepDiagnosticsPrivate(t *testing.T) {
 	if !WritePlaybackSourceProblem(w, err, "en") || strings.TrimSpace(w.Body.String()) != PlaybackUnavailableMessage("en") {
 		t.Fatalf("unexpected playback error: %q", w.Body.String())
 	}
+}
+
+// assumedWait is a source that refused without a time: no message may name one.
+func assumedWait() error {
+	var earliest core.EarliestSourceCooldown
+	earliest.Add(&core.DebridThrottleError{Provider: "PrivateSource", Until: time.Now().Add(time.Hour), Assumed: true})
+	return earliest.Failure()
 }
 
 func TestPlaybackPausedLimitMessageLocales(t *testing.T) {

@@ -63,7 +63,8 @@ func TestLiveSearchMigratesFromBothVersion34Schemas(t *testing.T) {
 				VALUES ('src', 'ÉTÉ', 'ÉTÉ TV', '["НОВОСТИ"]')`); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.Migrate(ctx, db); err != nil {
+			// The guide's next form drops the triggers this looks at.
+			if err := store.Migrate(store.WithMigrationCeiling(ctx, map[string]int{programmesRetired: 0}), db); err != nil {
 				t.Fatal(err)
 			}
 			check(normalized, true)

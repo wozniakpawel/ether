@@ -22,6 +22,12 @@ const (
 	shelfWriteTimeout = time.Second
 )
 
+// shelfKeysInOneRow is the member_count of a shelf whose keys are only in keys_json. A
+// row for each of them in plex_shelf_members, and two indexes, took twelve times the
+// space: three quarters of what the database of a server in use grew by. The rows of
+// older shelves are read until they expire.
+const shelfKeysInOneRow = -1
+
 type shelfWrite struct {
 	generation, scope, path string
 	keys                    []frontend.RatingKey
@@ -322,7 +328,7 @@ FROM plex_shelf_generations g WHERE g.expires_at>=? AND g.generation IN (`+strin
 		result, err := tx.ExecContext(ctx, `INSERT INTO plex_shelf_generations
  (generation,scope,path,keys_json,expires_at,member_count,hub_id,hub_section,hub_parent,hub_published_at,hub_presentation)
  VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(generation) DO NOTHING`,
-			record.generation, record.scope, record.path, string(data), record.expires, len(record.keys),
+			record.generation, record.scope, record.path, string(data), record.expires, shelfKeysInOneRow,
 			record.hubID, record.hubSection, record.hubParent, record.hubPublishedAt, record.hubPresentation)
 		if err != nil {
 			return err
@@ -350,14 +356,6 @@ FROM plex_shelf_generations g WHERE g.expires_at>=? AND g.generation IN (`+strin
 				}
 			}
 			if err := tx.QueryRowContext(ctx, `SELECT expires_at FROM plex_shelf_generations WHERE generation=?`, record.generation).Scan(&record.expires); err != nil {
-				return err
-			}
-		} else if len(record.keys) > 0 {
-			input := "SELECT ?,key,value FROM json_each(?)"
-			if frontend.PostgresDatabase(s.runtimeDB()) {
-				input = "SELECT ?,ordinal-1,CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON)) WITH ORDINALITY j(value,ordinal)"
-			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO plex_shelf_members(generation,ordinal,rating_key) `+input, record.generation, string(data)); err != nil {
 				return err
 			}
 		}

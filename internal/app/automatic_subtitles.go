@@ -285,6 +285,7 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 			skipped("play_changed")
 			return
 		}
+		p.Searching = start.OnStartSearch
 		if lease.Session.Info.Estimated || lease.Session.Info.StreamListIncomplete {
 			skipped("source_not_probed")
 			return

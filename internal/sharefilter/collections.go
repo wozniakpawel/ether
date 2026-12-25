@@ -79,8 +79,10 @@ func collectionMatchSQL(d store.Dialect, name string, labels []string) (string, 
 	return store.FoldInSQL(d, "TRIM("+name+")", folded)
 }
 
-// CollectionLabelPredicateSQL preserves matching against TMDB collection names
-// and adds owner collection membership when keySQL is available.
+// CollectionLabelPredicateSQL matches labels against TMDB collection names, owner
+// tags and, when keySQL is available, owner collections. An allowed label admits
+// only a title that carries it: one without a collection name, or whose labels
+// nobody on this server uses, stays out. A denied label leaves such a title in.
 func CollectionLabelPredicateSQL(d store.Dialect, name, keySQL string, labels []string, deny bool, tagKeys ...string) (string, []any) {
 	return collectionLabelPredicateSQL(d, name, keySQL, labels, deny, OwnerCollectionMatchSQL, OwnerTagMatchSQL, tagKeys...)
 }
@@ -117,10 +119,7 @@ func PostgresBrowseLabelSQL(labels []string, deny, ownerCollections bool) Postgr
 	for _, label := range labels {
 		p.CTEArgs = append(p.CTEArgs, strings.ToLower(strings.TrimSpace(label)))
 	}
-	tags := func(keys, _ []string) (string, []any) {
-		if len(keys) == 0 {
-			return "EXISTS (SELECT 1 FROM " + tagged + ")", nil
-		}
+	tags := func(_, _ []string) (string, []any) {
 		return "(" + titleTag + ".key IS NOT NULL OR " + showTag + ".key IS NOT NULL)", nil
 	}
 	memberKey := ""
@@ -157,22 +156,12 @@ func CollectionLabelProbeSQL(d store.Dialect, name, keySQL string, labels []stri
 
 func collectionLabelPredicateSQL(d store.Dialect, name, keySQL string, labels []string, deny bool, owner func(store.Dialect, string, []string) (string, []any), tags func([]string, []string) (string, []any), tagKeys ...string) (string, []any) {
 	match, args := collectionMatchSQL(d, name, labels)
-	fallback := "TRIM(" + name + ")=''"
-	var tagMatch string
-	var tagArgs []any
-	if len(tagKeys) > 0 {
-		tagMatch, tagArgs = tags(tagKeys, labels)
-		if !deny {
-			inUse, bind := tags(nil, labels)
-			fallback = "(" + fallback + " AND NOT " + inUse + ")"
-			args = append(args, bind...)
-		}
-	}
+	predicate := "(" + match + ")"
 	if deny {
-		match = "NOT (" + match + ")"
+		predicate = "(NOT " + predicate + " OR TRIM(" + name + ")='')"
 	}
-	predicate := "(" + match + " OR " + fallback + ")"
-	if tagMatch != "" {
+	if len(tagKeys) > 0 {
+		tagMatch, tagArgs := tags(tagKeys, labels)
 		predicate = joinLabelPredicate(predicate, tagMatch, deny)
 		args = append(args, tagArgs...)
 	}
@@ -191,25 +180,11 @@ func joinLabelPredicate(predicate, match string, deny bool) string {
 	return "(" + predicate + " OR " + match + ")"
 }
 
-// OwnerTagMatchSQL probes the owner-tag index. With no key expressions it
-// reports whether any of the labels is in use as a tag: one seek per label
-// into catalog_owner_tags_value (tag,key), ordered by that index, so no
-// planner reads the tags in table order looking for a label nobody uses.
+// OwnerTagMatchSQL probes the owner-tag index.
 func OwnerTagMatchSQL(keys []string, labels []string) (string, []any) {
-	return ownerTagMatchSQL(keys, labels, "")
-}
-
-func ownerTagMatchSQL(keys []string, labels []string, valueHint string) (string, []any) {
 	var args []any
 	for _, label := range labels {
 		args = append(args, strings.ToLower(strings.TrimSpace(label)))
-	}
-	if len(keys) == 0 {
-		probes := make([]string, len(labels))
-		for i := range labels {
-			probes[i] = "EXISTS (SELECT 1 FROM catalog_owner_tags ot" + valueHint + " WHERE ot.tag=? ORDER BY ot.tag,ot.key LIMIT 1 OFFSET 0)"
-		}
-		return "(" + strings.Join(probes, " OR ") + ")", args
 	}
 	where := "ot.tag IN (?" + strings.Repeat(",?", len(labels)-1) + ") AND ot.key IN (" + strings.Join(keys, ",") + ")"
 	return "EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE " + where + " LIMIT 1 OFFSET 0)", args
@@ -219,9 +194,6 @@ func ownerTagMatchSQL(keys []string, labels []string, valueHint string) (string,
 // over title and show keys can instead visit every row carrying a popular
 // label before finding that neither key matches.
 func ownerTagProbeSQL(keys []string, labels []string) (string, []any) {
-	if len(keys) == 0 {
-		return ownerTagMatchSQL(nil, labels, tagValueHint)
-	}
 	var args []any
 	var values, probes []string
 	for _, label := range labels {
@@ -240,10 +212,8 @@ const (
 	memberKeyIndex      = "collections_members_title"
 	memberKeyMatchIndex = "collections_members_title_match"
 	tagKeyIndex         = "sqlite_autoindex_catalog_owner_tags_1"
-	tagValueIndex       = "catalog_owner_tags_value"
 	memberKeyHint       = " INDEXED BY " + memberKeyIndex
 	tagKeyHint          = " INDEXED BY " + tagKeyIndex
-	tagValueHint        = " INDEXED BY " + tagValueIndex
 )
 
 // RetryLabelProbe retries only when SQLite cannot find a named probe index.
@@ -265,7 +235,7 @@ func RetryLabelProbe[T any](query string, run func(string) (T, error)) (T, error
 		switch index {
 		case memberKeyIndex:
 			next = strings.ReplaceAll(query, memberKeyHint+"\n", " INDEXED BY "+memberKeyMatchIndex+"\n")
-		case memberKeyMatchIndex, tagKeyIndex, tagValueIndex:
+		case memberKeyMatchIndex, tagKeyIndex:
 			next = strings.ReplaceAll(query, " INDEXED BY "+index, "")
 		}
 		if next == "" || next == query {

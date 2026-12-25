@@ -111,6 +111,64 @@ type channelCheck struct {
 	identity func() channelIdentity
 	measure  func(context.Context) (ChannelCapability, error) // replaces the pipeline in tests
 	path     string                                           // of the stored result, set before the check starts
+	plays    startingPlays
+}
+
+// startingPlays keeps the check away from every film that is about to start,
+// also one that is not converted: opening it needs the processor, too.
+type startingPlays struct {
+	mu     sync.Mutex
+	opens  int                // plays being opened
+	opened time.Time          // when the last of them was
+	cancel context.CancelFunc // ends the turn of a check
+}
+
+// pictureAfter is how long after its film was opened a player shows a picture.
+const pictureAfter = 15 * time.Second
+
+// PlayStarts says that somebody pressed Play. A running check of the channel
+// speed ends at once, and none begins until the picture runs. Call opened when
+// the film is open or could not be opened.
+func (m *Manager) PlayStarts() (opened func()) {
+	p := &m.channelCheck.plays
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.opens++
+	if p.cancel != nil {
+		p.cancel()
+	}
+	return sync.OnceFunc(func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.opens--
+		p.opened = time.Now()
+	})
+}
+
+// turn gives a check its context, or none while a film starts.
+func (p *startingPlays) turn(ctx context.Context) (run context.Context, finish func() (undisturbed bool)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.opens > 0 || !p.opened.IsZero() && time.Since(p.opened) < pictureAfter {
+		return nil, nil
+	}
+	run, cancel := context.WithCancel(ctx)
+	p.cancel = cancel
+	return run, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.cancel = nil
+		undisturbed := run.Err() == nil
+		cancel()
+		return undisturbed
+	}
+}
+
+// channelCheckRun is the mark of a check on disk while it runs.
+type channelCheckRun struct {
+	Check string
+	Times int // started in a row without an end
+	At    time.Time
 }
 
 // markChannelCheck names the check on disk before it starts any process, and
@@ -122,8 +180,12 @@ func (m *Manager) markChannelCheck(ctx context.Context) (finished func(), err er
 	if path == "" {
 		return func() {}, nil
 	}
+	run := channelCheckRun{Check: check, Times: 1, At: time.Now()}
+	if last, ok := readChannelCheckRun(path, check); ok {
+		run.Times += last.Times
+	}
 	path += channelCheckMark
-	if err := WriteCapabilityCache(path, channelCheckFormat, check, true); err != nil {
+	if err := WriteCapabilityCache(path, channelCheckFormat, check, run); err != nil {
 		return nil, fmt.Errorf("mark the check as running: %w", err)
 	}
 	remove := sync.OnceFunc(func() {
@@ -138,11 +200,23 @@ func (m *Manager) markChannelCheck(ctx context.Context) (finished func(), err er
 
 const channelCheckMark = ".running"
 
-// channelCheckUnfinished reports that the server went down during this check, for
-// this Ether release and hardware.
-func channelCheckUnfinished(path string, id channelIdentity) bool {
-	check, _, err := ReadCapabilityCache[bool](path+channelCheckMark, channelCheckFormat)
-	return err == nil && id.check != "" && check == id.check
+// readChannelCheckRun returns the mark that a check left behind, for this Ether
+// release and hardware.
+func readChannelCheckRun(path, check string) (channelCheckRun, bool) {
+	key, run, err := ReadCapabilityCache[channelCheckRun](path+channelCheckMark, channelCheckFormat)
+	return run, err == nil && check != "" && key == check && run.Check == check
+}
+
+// channelCheckHeld is how long to wait before a check is tried again that the
+// server did not survive. An update or a power cut may have ended it, so the
+// first try comes soon. A check that ends the server each time comes rarely.
+func channelCheckHeld(path string, id channelIdentity) time.Duration {
+	run, ok := readChannelCheckRun(path, id.check)
+	if !ok {
+		return 0
+	}
+	gap := []time.Duration{10 * time.Minute, 24 * time.Hour, 7 * 24 * time.Hour}[min(max(run.Times, 1), 3)-1]
+	return min(max(0, gap-time.Since(run.At)), gap)
 }
 
 func (m *Manager) measureOnce(ctx context.Context) (ChannelCapability, error) {
@@ -162,7 +236,7 @@ func (m *Manager) measureOnce(ctx context.Context) (ChannelCapability, error) {
 // failed, and when it changed.
 type channelIdentity struct {
 	hardware string // verified hardware, driver, FFmpeg build and settings
-	check    string // the same with the Ether release and probe version
+	check    string // the same with the Ether release, probe version and the card found
 	epoch    uint64 // counts the owner's Re-tests
 }
 
@@ -175,7 +249,12 @@ func (m *Manager) channelIdentity() channelIdentity {
 	if m.channelCheck.identity != nil {
 		return m.channelCheck.identity()
 	}
-	return channelIdentity{hardware: m.HardwareCompatibilityKey(), check: m.HardwareCapabilityKey(), epoch: m.HardwareRetestEpoch()}
+	id := channelIdentity{hardware: m.HardwareCompatibilityKey(), check: m.HardwareCapabilityKey(), epoch: m.HardwareRetestEpoch()}
+	if id.check != "" {
+		// A card that failed one detection has the same keys when it is found.
+		id.check += "/" + m.currentHardware().hw.Name
+	}
+	return id
 }
 
 // ChannelCapability returns the stored check for the hardware in use now. It
@@ -206,8 +285,10 @@ func (m *Manager) StartChannelCheck(ctx context.Context, path string) {
 
 const (
 	channelIdentityPoll = 2 * time.Second
-	// channelRecheckAfter spaces repeated checks after an implausible result.
+	// channelRecheckAfter spaces repeated checks without a full answer, more
+	// each time up to channelRecheckMost.
 	channelRecheckAfter = 10 * time.Minute
+	channelRecheckMost  = 6 * time.Hour
 )
 
 func (m *Manager) channelCheckLoop(ctx context.Context, path string) {
@@ -238,11 +319,13 @@ func (m *Manager) channelCheckLoop(ctx context.Context, path string) {
 			settled = id
 			if m.settleChannelCheck(ctx, path, id, retest) {
 				retest = false
-				if verdict := m.channelVerdict(); verdict == ChannelInDoubt && repeats < 5 && !channelCheckUnfinished(path, id) {
+				if held := channelCheckHeld(path, id); held > 0 {
+					again = time.Now().Add(held)
+				} else if c, _ := m.ChannelCapability(); m.channelVerdict() == ChannelInDoubt || !c.UHDChecked() {
 					// Something disturbed the check. Try later rather than keep an
-					// answer that cannot be right.
+					// answer that cannot be right, or none about 4K.
+					again = time.Now().Add(min(channelRecheckAfter<<min(repeats, 6), channelRecheckMost))
 					repeats++
-					again = time.Now().Add(time.Duration(repeats) * channelRecheckAfter)
 				}
 			} else {
 				settled = channelIdentity{} // changed or busy; look again
@@ -265,15 +348,15 @@ func (m *Manager) settleChannelCheck(ctx context.Context, path string, id channe
 	if usable && m.channelIdentity().hardware == id.hardware {
 		m.channelCheck.result.Store(&verifiedCapability{id.hardware, stored})
 		tier, _ := stored.Tier("h264", 1080)
-		if stored.Checked == id.check && stored.UHD == uhdCheckVersion && (tier.Backend != AccelNVENC || stored.Sessions > 0) {
+		if stored.Checked == id.check && !outgrown(stored) && stored.UHD == uhdCheckVersion && (tier.Backend != AccelNVENC || stored.Sessions > 0) {
 			return true
 		}
 	}
 	if id.check == "" {
 		return false // the hardware itself is still being checked
 	}
-	if !retest && channelCheckUnfinished(path, id) {
-		m.log.Warn("the last channel check did not finish because Ether went down, so it is not repeated with this release; channels keep the picture they had, and Re-test runs it again")
+	if held := channelCheckHeld(path, id); held > 0 && !retest {
+		m.log.Warn("the last channel check did not finish because Ether went down; channels keep the picture they had, and Re-test runs the check at once", "again_in", held.Round(time.Second))
 		return true
 	}
 	keep := func(result ChannelCapability, uhd int) {
@@ -285,19 +368,26 @@ func (m *Manager) settleChannelCheck(ctx context.Context, path string, id channe
 	}
 	result, err := m.measureChannels(ctx, func() bool { return m.channelIdentity() == id }, func(c ChannelCapability) {
 		// An earlier full answer for this hardware is worth more than half a new one.
-		if old := m.channelCheck.result.Load(); old == nil || old.hardware != id.hardware || !old.UHDChecked() {
-			keep(c, 0)
+		old := m.channelCheck.result.Load()
+		if old != nil && old.hardware == id.hardware && old.UHDChecked() {
+			if !outgrown(old.ChannelCapability) {
+				return
+			}
+			if uhd, ok := old.Tier("hevc", 2160); ok {
+				c.Tiers = append(c.Tiers, uhd) // it holds with more cores, too
+			}
 		}
+		keep(c, 0)
 	})
 	if ctx.Err() != nil || errors.Is(err, errChannelHardwareChanged) {
 		return false
 	}
 	if errors.Is(err, errUHDUndecided) {
-		m.log.Info("4K channels stay unchecked until the next start; the server was busy each time", "err", err)
+		m.log.Info("4K channels stay unchecked for now; the server was busy each time, and the check is repeated later", "err", err)
 		return true
 	}
 	if err != nil {
-		m.log.Info("channel check could not finish; channels keep their ordinary picture", "err", err)
+		m.log.Info("channel check could not finish and is repeated later; channels keep their ordinary picture", "err", err)
 		return true
 	}
 	keep(result, uhdCheckVersion)
@@ -307,13 +397,18 @@ func (m *Manager) settleChannelCheck(ctx context.Context, path string, id channe
 	return true
 }
 
+// outgrown reports a result from when the server had fewer cores, at most four
+// fifths of today's. It stays in use, since more cores only help, until a new
+// check has replaced it.
+func outgrown(c ChannelCapability) bool { return c.Cores <= hoststat.CPUAllowance().Cores*0.8 }
+
 var errChannelHardwareChanged = errors.New("the graphics hardware or its settings changed")
 
 // errUHDUndecided ends a check whose smaller pictures were kept.
 var errUHDUndecided = errors.New("no fair 4K measurement")
 
 const (
-	uhdTries = 6 // on a busy server, before 4K waits for the next start
+	uhdTries = 6 // on a busy server, before 4K waits for a later check
 	// channelCheckWait looks again soon, so a finished upgrade or play is noticed.
 	channelCheckWait = 30 * time.Second
 )
@@ -334,10 +429,15 @@ func (m *Manager) channelCheckBlocker() string {
 		return "video is being converted"
 	case !m.hardwareChecksIdle():
 		return "someone is playing"
-	case m.opts.channelCheckReady != nil && !m.opts.channelCheckReady():
+	case !m.channelCheckAllowed():
 		return "the database is being upgraded"
 	}
 	return ""
+}
+
+// channelCheckAllowed reports that nothing but viewers could be in the way.
+func (m *Manager) channelCheckAllowed() bool {
+	return m.opts.channelCheckReady == nil || m.opts.channelCheckReady()
 }
 
 // busyForCheck reports that other programs hold much of the processor. That can
@@ -347,26 +447,39 @@ func (m *Manager) busyForCheck() bool {
 }
 
 // measureChannels returns a result that counts. If only 4K was disturbed, it hands
-// the smaller pictures to partial, for use now, and measures again.
+// the smaller pictures to partial, for use now, and measures again. After a
+// minute without a quiet moment it measures beside the viewers, carefully. A pass
+// counts then, too. A poor result does not, and the next try comes later.
 func (m *Manager) measureChannels(ctx context.Context, unchanged func() bool, partial func(ChannelCapability)) (ChannelCapability, error) {
+	beside, besideTries := time.Now().Add(quietPatience), 0
 	for attempt, undecided := 0, 0; ; {
 		if !unchanged() {
 			return ChannelCapability{}, errChannelHardwareChanged
 		}
-		run, finish := vaapiCalibration.waitIdleFor(ctx, false)
+		run, finish := vaapiCalibration.waitIdleFor(yieldToStarts(waitQuietUntil(ctx, beside)), false)
 		if run == nil {
 			return ChannelCapability{}, ctx.Err()
 		}
 		var result ChannelCapability
 		err := errors.New("the server is busy")
 		blocked := m.channelCheckBlocker()
+		turn, endTurn := m.channelCheck.plays.turn(run)
+		if turn == nil {
+			// It asks again soon; only a check that ran moves the next one on.
+			blocked, endTurn = "a film starts", func() bool { return true }
+		} else if blocked != "" && besideViewers(run) && m.channelCheckAllowed() {
+			blocked = ""
+			beside = time.Now().Add(min(channelRecheckAfter<<min(besideTries, 6), channelRecheckMost))
+			besideTries++
+			m.log.Info("checking the channel speed beside viewers; the server did not become quiet")
+		}
 		if blocked != "" {
 			m.log.Debug("channel check waits", "reason", blocked, "attempt", attempt+1)
 		} else {
 			attempt++
 			m.channelCheck.runs.Add(1)
 			busy := m.busyForCheck()
-			result, err = m.measureOnce(run)
+			result, err = m.measureOnce(turn)
 			// The check itself loads the server, so only what began beside it counts.
 			busy = busy || m.channelCheckBlocker() != ""
 			if err == nil && busy {
@@ -381,7 +494,11 @@ func (m *Manager) measureChannels(ctx context.Context, unchanged func() bool, pa
 				}
 			}
 		}
-		undisturbed := finish()
+		undisturbed := endTurn()
+		undisturbed = finish() && undisturbed
+		if !undisturbed && besideViewers(run) {
+			beside, besideTries = time.Now().Add(quietPatience), max(0, besideTries-1) // a film started
+		}
 		if !unchanged() {
 			return ChannelCapability{}, errChannelHardwareChanged
 		}
@@ -418,7 +535,7 @@ func (m *Manager) measureChannelsOnce(ctx context.Context) (ChannelCapability, e
 	defer os.RemoveAll(dir)
 	// Like an ordinary film: 24 fps, moving detail, light grain, about 10 Mbps.
 	clip := filepath.Join(dir, "clip.mkv")
-	generate := Command{Path: m.hardware().ffmpeg, Background: true, channelWork: true, Args: []string{"-v", "error", "-nostdin", "-y",
+	generate := Command{Path: m.hardware().ffmpeg, Background: true, channelWork: true, measuring: true, Args: []string{"-v", "error", "-nostdin", "-y",
 		"-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=24000/1001,scroll=h=0.002:v=0.001,noise=alls=3:allf=t+u",
 		"-f", "lavfi", "-i", "sine=f=440:r=48000", "-t", "3", "-c:v", "libx264", "-preset", "veryfast", "-b:v", "10M", "-maxrate", "15M", "-bufsize", "20M", "-g", "48",
 		"-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", clip}}
@@ -489,7 +606,7 @@ func (m *Manager) measureUHD(ctx context.Context, dir string, measured ChannelCa
 	clip := filepath.Join(dir, "uhd.mkv")
 	run, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
-	if err := m.runner.Run(run, Command{Path: m.hardware().ffmpeg, Background: true, channelWork: true, Args: []string{"-v", "error", "-nostdin", "-y",
+	if err := m.runner.Run(run, Command{Path: m.hardware().ffmpeg, Background: true, channelWork: true, measuring: true, Args: []string{"-v", "error", "-nostdin", "-y",
 		"-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=24000/1001,scroll=h=0.002:v=0.001,noise=alls=3:allf=t+u",
 		"-f", "lavfi", "-i", "sine=f=440:r=48000", "-t", "3", "-c:v", "libx265", "-preset", "ultrafast", "-b:v", "30M", "-g", "48", "-pix_fmt", "yuv420p10le",
 		"-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
@@ -509,9 +626,19 @@ func (m *Manager) measureUHD(ctx context.Context, dir string, measured ChannelCa
 	return best, nil
 }
 
+// measuringKey marks the work of measuring this server (Command.measuring).
+type measuringKey struct{}
+
 // measureChannelTier runs one channel as fast as it goes for about a second.
 func (m *Manager) measureChannelTier(ctx context.Context, clip, codec string, height int) (ChannelTier, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	if besideViewers(ctx) {
+		select { // leave the viewers' films time to catch up
+		case <-ctx.Done():
+			return ChannelTier{}, ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.WithValue(ctx, measuringKey{}, true), 30*time.Second)
 	defer cancel()
 	pixels := "yuv420p"
 	if _, hardware := videoEncoder(codec, m.HWAccel(), features{}); hardware {

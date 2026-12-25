@@ -149,10 +149,7 @@ func (s *Service) readShelfIndex(ctx context.Context, library core.LibraryID, pr
 	if read.plan.Format != shelfRowFormat {
 		return read, nil
 	}
-	bands, err := s.shelfLabelBands(ctx, program.labels)
-	if err != nil {
-		return nil, err
-	}
+	bands := program.labels.bands()
 	rows, err := q.QueryContext(ctx, "SELECT cell_id,level,band FROM plugin_shelf_cell WHERE library_id=? AND policy_id=? ORDER BY cell_id",
 		library, policy.Int64)
 	if err != nil {

@@ -194,6 +194,7 @@ export default function AskEtherPanel({
       ...humanized,
       livetv_channel_apply: t("Apply channel"),
       look_draft: t("Draft a style"),
+      tool_result_read: t("Read more of a result"),
       ...toolLabelsFromDescriptors(descriptors.filter((d) => d.kind === "tool")),
     };
   }, [descriptors, locale]);

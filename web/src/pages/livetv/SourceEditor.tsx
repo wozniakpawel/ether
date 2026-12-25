@@ -822,12 +822,12 @@ export function SourceEditor({
             {
               key: "guideChannels",
               label: t("Guide channels"),
-              value: formatNumber(source.guideChannelCount ?? 0),
+              value: source.guideChannelCount ? formatNumber(source.guideChannelCount) : "—",
             },
             {
               key: "listings",
               label: t("Listings"),
-              value: formatNumber(source.programmeCount ?? 0),
+              value: source.programmeCount ? formatNumber(source.programmeCount) : "—",
             },
             {
               key: "until",

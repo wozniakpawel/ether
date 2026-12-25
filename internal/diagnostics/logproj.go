@@ -201,6 +201,13 @@ type exportLog struct {
 	RangeLength   string `json:"rangeLength,omitempty"`
 	FirstWriteMS  string `json:"firstWriteMs,omitempty"`
 
+	// A download server that refused: where it stands, whether it named the
+	// pause (Dur) itself, and which parts of Ether asked it in the last minute.
+	Region   string `json:"region,omitempty"`
+	Named    string `json:"named,omitempty"`
+	Reader   string `json:"reader,omitempty"`
+	Requests string `json:"requestsLastMinute,omitempty"`
+
 	LiveStartup map[string]string `json:"liveStartup,omitempty"`
 }
 
@@ -364,6 +371,8 @@ func liveStartupMeasurements(rec LogRecord) map[string]string {
 	return measurements
 }
 
+const torBoxRefusal = "TorBox download host refused a read"
+
 func serverLogSignal(message string) bool {
 	switch message {
 	case "sqlite writer waited", "store: slow query", "store: slow tx begin", "stream release validation":
@@ -385,6 +394,10 @@ func projectServerLog(rec LogRecord) exportLog {
 		fallthrough
 	case "store: slow query", "store: slow tx begin":
 		row.Msg = rec.Message
+	case torBoxRefusal:
+		row.Msg, durationKey = rec.Message, "pause"
+		row.Region, row.Named = codeWords(attrFold(rec.Attrs, "region")), codeWords(attrFold(rec.Attrs, "named"))
+		row.Reader, row.Requests = codeWords(attrFold(rec.Attrs, "reader")), codeWords(attrFold(rec.Attrs, "requests_last_minute"))
 	case "stream release validation":
 		row.Msg = rec.Message
 		switch phase := attrFold(rec.Attrs, "phase"); phase {
@@ -490,6 +503,20 @@ func plainSegment(seg string) bool {
 
 func digitsOnly(s string) string {
 	if s == "" || len(s) > 12 || strings.Trim(s, "0123456789") != "" {
+		return ""
+	}
+	return s
+}
+
+// codeWords keeps names and counts that Ether's own code wrote, and nothing
+// that could be an address or a link.
+func codeWords(s string) string {
+	for _, r := range s {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && !strings.ContainsRune("_., ", r) {
+			return ""
+		}
+	}
+	if len(s) > 300 {
 		return ""
 	}
 	return s

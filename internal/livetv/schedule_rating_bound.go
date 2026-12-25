@@ -25,12 +25,23 @@ type scheduleRatingBounds struct {
 	epoch    int64
 	revision uint64
 	rating   map[string]string
+	// partial marks a rating taken from a sample: the channel airs something
+	// rated this high, and perhaps higher.
+	partial map[string]bool
 }
+
+// boundSample is how many titles of a channel are read before all of them. Most
+// channels air something above an age limit, and a sample already shows that.
+const boundSample = 50
 
 // coldScheduleBounds returns the rating bound of every enabled virtual
 // channel in cs whose schedule is not in ready. It reads saved channel records
 // and local catalogue rows only; it never starts or waits for a schedule build.
-func (s *Service) coldScheduleBounds(ctx context.Context, cs []Channel, ready map[string]bool) (map[string]string, error) {
+// The bound takes the rating of every title the channels can air, tens of
+// thousands on a large server, so it is only read for a viewer with an age
+// limit (exceeds is nil without one). For others the channels are listed with
+// an empty bound. A bound that exceeds the limit may come from a sample.
+func (s *Service) coldScheduleBounds(ctx context.Context, cs []Channel, ready map[string]bool, exceeds func(string) bool) (map[string]string, error) {
 	if ready == nil {
 		return nil, nil
 	}
@@ -47,11 +58,16 @@ func (s *Service) coldScheduleBounds(ctx context.Context, cs []Channel, ready ma
 		if c.Kind != "virtual" || !c.Enabled || ready[c.ID] {
 			continue
 		}
+		if exceeds == nil {
+			out[c.ID] = ""
+			continue
+		}
 		if current {
 			s.virtualGuide.mu.RLock()
 			bound, ok := cached.rating[c.ID]
+			partial := cached.partial[c.ID]
 			s.virtualGuide.mu.RUnlock()
-			if ok {
+			if ok && (!partial || exceeds(bound)) {
 				out[c.ID] = bound
 				continue
 			}
@@ -61,24 +77,39 @@ func (s *Service) coldScheduleBounds(ctx context.Context, cs []Channel, ready ma
 	if len(missing) == 0 {
 		return out, nil
 	}
-	titles, catalogue, err := s.scheduleBoundTitles(ctx, missing)
-	if err != nil {
-		return nil, err
-	}
 	computed := make(map[string]string, len(missing))
-	for _, c := range missing {
-		bound := scheduleRatingBound(c, titles, catalogue)
-		out[c.ID] = bound
-		computed[c.ID] = bound
+	partial := map[string]bool{}
+	for _, sample := range []int{boundSample, 0} {
+		titles, sampled, catalogue, err := s.scheduleBoundTitles(ctx, missing, sample)
+		if err != nil {
+			return nil, err
+		}
+		var undecided []Channel
+		for _, c := range missing {
+			bound := scheduleRatingBound(c, titles, sampled, catalogue)
+			if sampled[c.ID] != nil && bound != "" {
+				if !exceeds(bound) {
+					undecided = append(undecided, c)
+					continue
+				}
+				partial[c.ID] = true
+			}
+			out[c.ID] = bound
+			computed[c.ID] = bound
+		}
+		if missing = undecided; len(missing) == 0 {
+			break
+		}
 	}
 	s.virtualGuide.mu.Lock()
 	b := s.virtualGuide.ratingBounds
 	if b == nil || b.epoch != epoch || b.revision != revision {
-		b = &scheduleRatingBounds{epoch: epoch, revision: revision, rating: map[string]string{}}
+		b = &scheduleRatingBounds{epoch: epoch, revision: revision, rating: map[string]string{}, partial: map[string]bool{}}
 		s.virtualGuide.ratingBounds = b
 	}
 	for id, bound := range computed {
 		b.rating[id] = bound
+		b.partial[id] = partial[id]
 	}
 	s.virtualGuide.mu.Unlock()
 	return out, nil
@@ -88,30 +119,45 @@ func (s *Service) coldScheduleBounds(ctx context.Context, cs []Channel, ready ma
 // read for every title the channels can air. catalogue is false when no
 // catalogue is configured, so warm checks read no title facts either. A
 // catalogue without local policy rows yields no facts, which leaves every
-// catalogue title's bound unknown.
-func (s *Service) scheduleBoundTitles(ctx context.Context, cs []Channel) (map[core.RatingKey]core.Title, bool, error) {
+// catalogue title's bound unknown. Of a channel with more than sample titles
+// (0 reads all) it loads that many, spread over its programming, and returns
+// which ones by the channel's ID.
+func (s *Service) scheduleBoundTitles(ctx context.Context, cs []Channel, sample int) (map[core.RatingKey]core.Title, map[string]map[core.RatingKey]bool, bool, error) {
 	if s.o.Catalog == nil {
-		return nil, false, nil
+		return nil, nil, false, nil
 	}
 	batch, ok := s.o.Catalog.(policyRowCatalog)
 	if !ok {
-		return nil, true, nil
+		return nil, nil, true, nil
 	}
-	seen := map[core.RatingKey]bool{}
+	sampled := map[string]map[core.RatingKey]bool{}
 	var keys []core.RatingKey
 	for _, c := range cs {
+		seen := map[core.RatingKey]bool{}
+		var own []core.RatingKey
 		visitScheduleItems(c, func(it Item) {
 			if it.Key != 0 && !seen[it.Key] {
 				seen[it.Key] = true
-				keys = append(keys, it.Key)
+				own = append(own, it.Key)
 			}
 		})
+		if sample == 0 || len(own) <= sample {
+			keys = append(keys, own...)
+			continue
+		}
+		picked := make(map[core.RatingKey]bool, sample)
+		for i := range sample {
+			key := own[i*len(own)/sample]
+			picked[key] = true
+			keys = append(keys, key)
+		}
+		sampled[c.ID] = picked
 	}
 	if len(keys) == 0 {
-		return nil, true, nil
+		return nil, nil, true, nil
 	}
 	titles, err := batch.CachedPolicyRows(ctx, keys)
-	return titles, true, err
+	return titles, sampled, true, err
 }
 
 // visitScheduleItems calls fn for every saved item the channel's schedule can
@@ -147,8 +193,9 @@ func visitScheduleItems(c Channel, fn func(Item)) {
 
 // scheduleRatingBound applies the warm programme rating check to every item
 // the channel can air and returns the highest result, or "" when any of them
-// has no usable rating or the channel's programming is not fully saved.
-func scheduleRatingBound(c Channel, titles map[core.RatingKey]core.Title, catalogue bool) string {
+// has no usable rating or the channel's programming is not fully saved. Of a
+// sampled channel it checks the sampled titles.
+func scheduleRatingBound(c Channel, titles map[core.RatingKey]core.Title, sampled map[string]map[core.RatingKey]bool, catalogue bool) string {
 	if c.Personal != nil {
 		// A personal channel is built per viewer from their own picks.
 		return ""
@@ -166,6 +213,9 @@ func scheduleRatingBound(c Channel, titles map[core.RatingKey]core.Title, catalo
 	seenItem := false
 	visitScheduleItems(c, func(it Item) {
 		seenItem = true
+		if picked := sampled[c.ID]; picked != nil && it.Key != 0 && !picked[it.Key] {
+			return
+		}
 		p := &Programme{Item: it}
 		if strings.HasPrefix(it.Slate, "plugin:") && contentrating.EnforceLevelOf(it.Rating) == contentrating.Unrated {
 			known = false

@@ -200,7 +200,7 @@ func (s *Service) DVRCreateSeriesForAiring(ctx context.Context, u *core.User, pr
 		return dvr.Rule{}, dvr.Job{}, "", err
 	}
 	for _, job := range jobs {
-		if job.Programme.ID == programmeID {
+		if job.Programme.ID == p.ID {
 			switch {
 			case job.Status != dvr.JobSkipped && job.Status != dvr.JobCancelled:
 				return rule, job, "", nil

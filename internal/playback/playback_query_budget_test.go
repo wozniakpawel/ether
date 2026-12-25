@@ -78,7 +78,7 @@ func TestEpisodePreparationQueryBudget(t *testing.T) {
 			}
 			h := newHarness(t, []*fakeRelease{primary, picked}, ids, func(h *harness, _ *Options) {
 				h.db = db
-				h.testTranscode = copySelectionTranscoder{realDecideTranscoder{fakeTranscoder: h.tr}, 2}
+				h.testTranscode = copySelectionTranscoder{realDecideTranscoder: realDecideTranscoder{fakeTranscoder: h.tr}, occupiedVideoSlots: 2}
 			})
 			blocks := resolver.New(nil, nil, db, h.cfg, resolver.Options{})
 			t.Cleanup(func() { blocks.Close() })

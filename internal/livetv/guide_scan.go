@@ -175,7 +175,7 @@ func (s *Service) scanProviderGuide(ctx context.Context, channels []Channel, key
 	}
 	decode := func(pos int, startMS int64, raw []byte) (guideScanRow, error) {
 		row := guideScanRow{order: pos, startMS: startMS}
-		if err := json.Unmarshal(raw, &row.Programme); err != nil {
+		if err := decodeAiring(raw, &row.Programme); err != nil {
 			return row, err
 		}
 		row.ChannelID = channels[pos].ID
@@ -191,23 +191,22 @@ func (s *Service) scanProviderGuide(ctx context.Context, channels []Channel, key
 		set = `SELECT ordinality-1, value->>0, value->>1 FROM json_array_elements(CAST(? AS json)) WITH ORDINALITY`
 		aggregate = `json_agg(json_build_array(start_ms,CAST(data AS json)) ORDER BY start_ms)`
 	}
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return err
+	}
 	firstQuery := `WITH selected(pos,source,guide) AS (` + set + `)
 		SELECT pos, (SELECT ` + aggregate + ` FROM (
-			SELECT start_ms,data FROM livetv_programmes
-			WHERE source_id=` + guideStorageFor("s.source") + ` AND channel_id=s.guide
-				AND start_ms>=? AND start_ms<? AND end_ms>?
-				AND start_ms > CAST(? AS BIGINT) - COALESCE((
-					SELECT end_ms-start_ms FROM livetv_programmes
-					WHERE source_id=` + guideStorageFor("s.source") + ` AND channel_id=s.guide
-					ORDER BY end_ms-start_ms DESC LIMIT 1),0)
-			ORDER BY start_ms LIMIT ?
+			SELECT p.start_ms,` + form.data() + ` AS data FROM ` + form.rows("s.source", "s.guide") + `
+				AND p.start_ms>=?2 AND p.start_ms<?3 AND ` + form.endsAfter("?4") + `
+			ORDER BY p.start_ms LIMIT ?5
 		) AS channel_page) FROM selected s WHERE s.guide<>''`
 	loadFirst := func(chunk [][2]string, offset int) error {
 		payload, err := json.Marshal(chunk)
 		if err != nil {
 			return err
 		}
-		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.o.DB), firstQuery, string(payload), startFloor, startCeiling, from.UnixMilli(), from.UnixMilli(), guideScanFirstPage)
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.o.DB), firstQuery, string(payload), startFloor, startCeiling, from.UnixMilli(), guideScanFirstPage)
 		if err != nil {
 			return err
 		}
@@ -249,9 +248,9 @@ func (s *Service) scanProviderGuide(ctx context.Context, channels []Channel, key
 		}
 	}
 	loadNext := func(pos int, after int64) error {
-		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.o.DB), `SELECT start_ms,data FROM livetv_programmes
-			WHERE source_id=`+guideStorageParam()+` AND channel_id=? AND start_ms>? AND start_ms<? AND end_ms>?
-			ORDER BY start_ms LIMIT ?`, keys[pos][0], keys[pos][1], after, startCeiling, from.UnixMilli(), guideScanNextPage)
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.o.DB), `SELECT p.start_ms,`+form.data()+` FROM `+form.rows("?1", "?2")+`
+			AND p.start_ms>?3 AND p.start_ms<?4 AND p.end_ms>?5
+			ORDER BY p.start_ms LIMIT ?6`, keys[pos][0], keys[pos][1], after, startCeiling, from.UnixMilli(), guideScanNextPage)
 		if err != nil {
 			return err
 		}

@@ -346,6 +346,7 @@ from support bundles.
 | `ETHER_OPENSUBTITLES_API_KEY`, `ETHER_OPENSUBTITLES_USERNAME`, `ETHER_OPENSUBTITLES_PASSWORD` | OpenSubtitles API key and account credentials. |
 | `ETHER_SUBDL_API_KEY`, `ETHER_SUBSOURCE_API_KEY` | API keys for the matching subtitle providers. |
 | `ETHER_LLM_API_KEY`, `ETHER_LLM_SPEECH_API_KEY` | API keys for the configured language model and speech-to-text endpoint. |
+| `ETHER_AI_ANSWER_TOKENS` | Most tokens the language model may write for one answer, thinking included: `0` for no limit, or at least `256`. Overrides and locks the console field. |
 | `ETHER_INTRODB_API_KEY`, `ETHER_SKIPDB_API_KEY` | Optional API keys for the matching skip-time providers. |
 | `ETHER_PROWLARR_URL`, `ETHER_PROWLARR_API_KEY` | Prowlarr HTTP(S) base URL and API key for discovery and sync. |
 | `ETHER_PORT`, `ETHER_CONSOLE_PORT` | Main server port and dedicated owner-console port. Each takes a port from 1 to 65535. |
@@ -964,8 +965,7 @@ connection details as for a cluster (host, port, database, user, password and
 encryption) and choose **Test connection**. The test checks the version
 (PostgreSQL 14 or later), that the schema is empty, and that the user can
 create tables and use `pg_trgm`. **Move to PostgreSQL** then runs the same
-move as below, minus the backup: setup has not written anything a backup would
-protect yet, and the SQLite file stays in the data folder. Ether copies the
+move as below, and the SQLite file stays in the data folder. Ether copies the
 owner account and the choices made so far, restarts on PostgreSQL within
 seconds, and the wizard continues where it was. If the switch fails, Ether
 stays on SQLite and the step says what to fix. A server started with
@@ -974,12 +974,22 @@ nothing to choose. After setup, use **Maintenance › Database** instead.
 
 **Moving later.** In **Maintenance › Database**, check the current database
 and choose **Move to PostgreSQL** to move a SQLite installation. Provide an empty database on
-PostgreSQL 14 or later and test the connection. Once playback is idle, Ether
-makes a backup, stops background work, copies and checks the data, and
-restarts on PostgreSQL. It keeps the original SQLite file and the backup. If
+PostgreSQL 14 or later and test the connection. Ether copies and checks the
+data while it keeps working, and switches to PostgreSQL at the end; apps wait
+a few seconds for that. After an update of Ether, the move is available once
+the update has finished. If
 the move fails before Ether is ready, Ether resumes on SQLite and shows where
 the move stopped. Use a fresh empty destination if the failed attempt already
 prepared its schema.
+
+**The way back.** The move leaves your SQLite database in the data folder
+(`ether.db`), complete up to the switch, and Ether doesn't touch it again. To
+return to it, stop Ether, set `"database": {"driver": "sqlite"}` in
+`config.json` and start Ether. If you have set `ETHER_DATABASE_URL` meanwhile,
+remove it, because it wins over the file. What was saved on PostgreSQL since
+the switch is not in the old database. Once you are sure that you stay on PostgreSQL, you can delete
+`ether.db` and, if they are there, `ether.db-wal` and `ether.db-shm`, to free
+the space.
 
 Deployments can use `ETHER_DATABASE_URL` to open PostgreSQL directly and
 `ETHER_DATABASE_MODE=standalone` to run without cluster membership. Set

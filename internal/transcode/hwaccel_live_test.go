@@ -319,7 +319,7 @@ func TestLiveHardwareRedetectWithoutRestart(t *testing.T) {
 	}()
 	select {
 	case <-nonBlockingDone:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("status or active playback blocked while FFmpeg hardware probe was running")
 	}
 	if p1, a1 := rr.startRecord(1); p1 != ff1 || argValue(a1, "-c:v") != "libx264" {

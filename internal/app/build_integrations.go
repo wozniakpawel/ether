@@ -99,6 +99,7 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 			OnDemand: true, Disabled: !cfg.Transcode.SeekPreviews,
 			WaitForPlayback: a.waitForPreviewCapacity,
 			PreviewInput:    a.previewInput,
+			StoredPreview:   a.storedPreview,
 			IndexedPreviewInput: func(ctx context.Context, input string, at time.Duration) (string, func(), error) {
 				return a.playback.IndexedPreviewInput(ctx, input, at)
 			},

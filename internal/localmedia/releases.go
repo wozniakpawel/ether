@@ -886,7 +886,7 @@ func (s *Service) openRootRegularFile(ctx context.Context, fileID int64, guid st
 	}
 	of, err := s.fileOpener(ctx, root)(full)
 	if err != nil {
-		return nil, core.ErrNotAvailable
+		return nil, openError{err}
 	}
 	fi, err := of.Stat()
 	if err != nil || !fi.Mode().IsRegular() || fi.Size() <= 0 {

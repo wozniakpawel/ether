@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"sort"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -119,6 +120,33 @@ func mergeTailHits(lib []core.Title, tail []core.Title, tailScore map[core.Ratin
 		out = out[:limit]
 	}
 	return out
+}
+
+// markOutsideTitles marks the films and shows among a search's titles that the
+// library does not hold. The index in memory holds every title that a search or
+// a list has shown once and scored those like the library's own.
+func (c *Catalog) markOutsideTitles(ctx context.Context, items []core.Title, stored map[core.RatingKey]bool) error {
+	keys := make([]core.RatingKey, 0, len(items))
+	for _, t := range items {
+		if t.Type == core.TypeMovie || t.Type == core.TypeShow {
+			keys = append(keys, t.Key)
+		}
+	}
+	local, err := c.storedSearchLibraryKeys(ctx, keys)
+	if err != nil {
+		return err
+	}
+	for i := range items {
+		t := &items[i]
+		if t.Type != core.TypeMovie && t.Type != core.TypeShow || t.Key.IsPluginKey() || local[t.Key] {
+			continue
+		}
+		t.SearchOutside = true
+		if stored[t.Key] || c.inLibrary(t.Key) {
+			t.SearchScore = outsideScore(t.SearchScore)
+		}
+	}
+	return nil
 }
 
 // tailAnswers reports whether a tail hit is good enough to answer the

@@ -326,6 +326,8 @@ type instance struct {
 	previewRequests      map[previewRequestKey]previewRequest
 	themes               map[string]themeGrant
 	sessions             map[string]*playSession
+	stallsMu             sync.Mutex // taken with a session's own lock held
+	stalls               map[stallKey][3]time.Time
 	replayMu             sync.Mutex
 	replaySwept          atomic.Int64
 	replays              map[string]*replay
@@ -530,6 +532,11 @@ func failWithPolicy(w http.ResponseWriter, policy any, viewer *frontend.Viewer, 
 			class = "capacity"
 		}
 		problem := object{"class": class, "code": code, "message": msg, "retry": object{"allowed": false}}
+		if errors.Is(err, frontend.ErrPlaybackSourceTimeout) {
+			// Only time ran out; nothing is known against the copies.
+			problem["retry"] = object{"allowed": true, "afterSeconds": 1, "maxAttempts": 2}
+			w.Header().Set("Retry-After", "1")
+		}
 		if code == frontend.PlaybackCapacityCode {
 			status = http.StatusServiceUnavailable
 			problem["code"] = "playback_capacity"
@@ -672,7 +679,9 @@ func failWithPolicy(w http.ResponseWriter, policy any, viewer *frontend.Viewer, 
 		} else {
 			problemMessage(w, 503, "capacity", frontend.PlaybackCapacityCode, frontend.PlaybackUnavailableMessage(acceptLanguage))
 		}
-	case errors.Is(err, frontend.ErrNoSources), errors.Is(err, frontend.ErrSourceUnavailable), errors.Is(err, frontend.ErrSourceGone):
+	case errors.Is(err, frontend.ErrNoSources):
+		problemMessage(w, 502, "source", "playback_unavailable", frontend.NoCopyFoundMessage(acceptLanguage))
+	case errors.Is(err, frontend.ErrSourceUnavailable), errors.Is(err, frontend.ErrSourceGone):
 		problemMessage(w, 502, "source", "playback_unavailable", frontend.PlaybackUnavailableMessage(acceptLanguage))
 	case errors.Is(err, frontend.ErrBadPlaylist):
 		problem(w, 400, "request", "invalid_request")

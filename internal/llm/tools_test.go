@@ -348,3 +348,32 @@ func TestToolsRefusalMatching(t *testing.T) {
 		}
 	}
 }
+
+// Newer Claude models answer 400 to a forced tool choice although they take
+// tools. That is no reason to call the model unusable.
+func TestStreamToolsWithoutForcedChoice(t *testing.T) {
+	var choices []any
+	client := NewClient(ClientOptions{Config: config.LLM{Enabled: true, Provider: "anthropic", APIKey: "k", Model: "claude-new"},
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				return nil, err
+			}
+			choices = append(choices, body["tool_choice"])
+			status, reply := http.StatusOK, "data: {\"type\":\"message_stop\"}\n\n"
+			if body["tool_choice"] != nil {
+				status, reply = http.StatusBadRequest, `{"error":{"message":"tool_choice: type \"tool\" and \"any\" are not supported for this model."}}`
+			}
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(reply))}, nil
+		})}})
+	req := toolReq()
+	req.ToolChoice = "required"
+	ch, err := client.StreamTools(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	collect(t, ch)
+	if len(choices) != 2 || choices[0] == nil || choices[1] != nil {
+		t.Fatalf("tool choices sent: %v", choices)
+	}
+}

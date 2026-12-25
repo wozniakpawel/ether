@@ -82,7 +82,7 @@ func (m *Manager) FetchPickedSubtitle(ctx context.Context, plugin, title, subtit
 		return nil, ErrPermissionDenied
 	}
 	allowed := func(u *url.URL) bool {
-		if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || m.CheckIndexerNetwork(u.Hostname()) != nil {
+		if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || m.CheckIndexerURL(u) != nil {
 			return false
 		}
 		if r.Manifest.IsStremioOnly() {

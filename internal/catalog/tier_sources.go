@@ -314,7 +314,7 @@ var tierUntouchedTables = []string{
 	// DVR rules, jobs and recordings name channels and guide programmes,
 	// not catalogue titles.
 	"livetv_dvr_",
-	"livetv_programmes", "livetv_guide_", "livetv_group_", "livetv_owner_groups", "livetv_search_", "livetv_numbers", "livetv_sources", "livetv_policies",
+	"livetv_programmes", "livetv_airing_", "livetv_airings", "livetv_guide_", "livetv_group_", "livetv_owner_groups", "livetv_search_", "livetv_numbers", "livetv_sources", "livetv_policies",
 	"livetv_channel_epoch", "livetv_plex_guide_gate", "livetv_source_history", "livetv_login_", "artwork_image_",
 	// Channel asset digests and derived schedule checkpoints do not keep catalogue titles.
 	"livetv_channel_assets", "livetv_strip_checkpoints",
@@ -397,6 +397,7 @@ var tierUntouchedTables = []string{
 	"placement_claims", "placement_displaced", "placement_displaced_claims", "placement_history_", "placement_policy", "placement_pools",
 	"placement_removed_targets", "placement_targets", "placement_ledger", "playback_payload_",
 	"livetv_readiness", "livetv_refresh_leases", "livetv_source_refresh", "livetv_showcase",
+	"livetv_title_lengths",   // Lengths of titles that livetv_channels and livetv_personal name.
 	"livetv_catchup_watch",   // Catch-up watch state names airings (channel and start), never a title.
 	"livetv_catchup_ratings", // Maps Live TV guide content-rating labels to enforcement levels; holds no title keys.
 	// Settings, logs and plugins' own plumbing.

@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -366,7 +368,7 @@ func (d *DownloadRemuxer) RemuxDownload(ctx context.Context, req core.DownloadRe
 		return path, size, err
 	}
 	path, size, err := d.convertDownload(ctx, req, progress)
-	if err != nil && ctx.Err() == nil && !errors.Is(err, core.ErrDownloadBudget) && !errors.Is(err, ErrVideoTranscodingDisabled) && ok && qualityConversion && !downloadBurnsImage(req) {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, core.ErrDownloadBudget) && !errors.Is(err, ErrVideoTranscodingDisabled) && !errors.As(err, new(*core.DownloadSourceError)) && ok && qualityConversion && !downloadBurnsImage(req) {
 		d.m.log.Warn("download quality conversion failed; trying source quality", "err", err)
 		return d.runDownload(ctx, d.m.hardware(), req, progress, core.EstimateDownloadBytes(req.Info, core.DownloadSourceSize, 0), "remux", hardwareLoad{}, nil,
 			func(part string, _ bool) []string {
@@ -535,27 +537,35 @@ func (d *DownloadRemuxer) runDownload(ctx context.Context, hw *hardwareState, re
 		cmd.Stdout = &progressWriter{dur: req.Info.Duration, fn: progress}
 	}
 	d.m.log.Info("download "+kind+" starting", "input", req.InputURL, "estimateBytes", est)
-	for attempt := 0; ; attempt++ {
-		err := d.runDownloadWatched(ctx, cmd, part, grow)
-		if errors.Is(err, errVAAPIUHDDecodeBusy) {
-			cmd.Args = argsFn(part, true)
-			err = d.runDownloadWatched(ctx, cmd, part, grow)
+	err := d.runDownloadWatched(ctx, cmd, part, grow)
+	if errors.Is(err, errVAAPIUHDDecodeBusy) {
+		stderr.Reset() // judge the second run by its own words
+		cmd.Args = argsFn(part, true)
+		err = d.runDownloadWatched(ctx, cmd, part, grow)
+	}
+	if ctx.Err() != nil {
+		return "", 0, ctx.Err()
+	}
+	broke := sourceBroke(stderr.String())
+	if err != nil {
+		stalled := errors.Is(err, errDownloadStalled)
+		if convert != nil && looksLikeEncoderFailure(stderr.String(), *convert) {
+			broke = false // an encoder's own read and write errors have the same words
 		}
-		if err == nil {
-			break
+		err = fmt.Errorf("transcode: download %s: %w: %s", kind, err, strings.TrimSpace(stderr.String()))
+		if stalled || broke {
+			err = &core.DownloadSourceError{Err: err}
 		}
-		if errors.Is(err, errDownloadStalled) && attempt == 0 && ctx.Err() == nil {
-			d.m.log.Warn("stalled download; retrying from start", "kind", kind)
-			if removeErr := os.Remove(part); removeErr != nil && !os.IsNotExist(removeErr) {
-				return "", 0, removeErr
-			}
-			stderr.Reset()
-			continue
+		return "", 0, err
+	}
+	// ffmpeg also ends without an error when its source stops.
+	length, whole := d.wholeDownload(ctx, hw, part, req.Info.Duration)
+	if !whole && (broke || req.EndedAt == 0 || (length-req.EndedAt).Abs() > 2*time.Second) {
+		d.m.log.Warn("download ends before the film does", "kind", kind, "length", length, "film", req.Info.Duration, "readFailed", broke)
+		if broke {
+			length = 0
 		}
-		if ctx.Err() != nil {
-			return "", 0, ctx.Err()
-		}
-		return "", 0, fmt.Errorf("transcode: download %s: %w: %s", kind, err, strings.TrimSpace(stderr.String()))
+		return "", 0, &core.DownloadSourceError{EndedAt: length, Err: fmt.Errorf("transcode: download %s: %w", kind, errDownloadCut)}
 	}
 	st, err := os.Stat(part)
 	if err != nil {
@@ -576,6 +586,39 @@ func (d *DownloadRemuxer) runDownload(ctx context.Context, hw *hardwareState, re
 		progress(1)
 	}
 	return final, st.Size(), nil
+}
+
+// errDownloadCut is a file that ends before the film does.
+var errDownloadCut = errors.New("the source ended before the film did")
+
+// wholeDownload reports whether the picture of a finished file lasts as long as
+// the film, but for a hundredth. A length that nobody can tell proves nothing.
+func (d *DownloadRemuxer) wholeDownload(ctx context.Context, hw *hardwareState, path string, film time.Duration) (time.Duration, bool) {
+	if film <= 0 {
+		return 0, true
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	err := d.m.runner.Run(ctx, Command{Path: hw.ffprobe, Stdout: &out, Stderr: io.Discard, Args: []string{"-v", "error",
+		"-select_streams", "v:0", "-show_entries", "stream=duration", "-of", "default=noprint_wrappers=1:nokey=1", path}})
+	seconds, parseErr := strconv.ParseFloat(strings.TrimSpace(out.String()), 64)
+	if err != nil || parseErr != nil || seconds <= 0 {
+		d.m.log.Debug("length of a finished download is unknown", "err", errors.Join(err, parseErr))
+		return 0, true
+	}
+	length := time.Duration(seconds * float64(time.Second))
+	return length, length+max(3*time.Second, film/100) >= film
+}
+
+// sourceBroke reports that ffmpeg said it could not read its source to the end.
+func sourceBroke(stderr string) bool {
+	for _, sign := range []string{"ended prematurely", "ends prematurely", "partial file", "Input/output error", "HTTP error", "Server returned", "Connection "} {
+		if strings.Contains(stderr, sign) {
+			return true
+		}
+	}
+	return false
 }
 
 // ReleaseDownload implements core.DownloadRemuxer.

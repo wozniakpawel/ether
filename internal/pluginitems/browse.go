@@ -34,6 +34,7 @@ type BrowseQuery struct {
 	OrderedLibrary           bool
 	ProjectedVisibility      string
 	ProjectedVisibilityArgs  []any
+	projectedCount           string // ProjectedVisibility for a total, with the same arguments
 	ProjectedReleaseOldest   time.Time
 	ProjectedReleaseUpcoming time.Time
 	TitleFilter              *core.Filter
@@ -233,6 +234,7 @@ type browseQueryPlan struct {
 	matchSort        string
 	keyIndex         string
 	projectedCount   bool
+	countWhere       string
 	baseWhere        string
 	baseArgs         []any
 	viewerID         int64
@@ -433,7 +435,7 @@ func (p browseQueryPlan) countQuery(isPG, bounded bool) (string, []any) {
 	}
 	if p.collectionID > 0 {
 		where, args := collectionPredicate(p.collectionID, p.libraryID)
-		return prefix + " FROM " + collectionIndexSource(isPG, "") + " WHERE " + where + " AND " + p.baseWhere + suffix,
+		return prefix + " FROM " + collectionIndexSource(isPG, "") + " WHERE " + where + " AND " + p.countWhere + suffix,
 			withLimit(append(args, p.baseArgs...))
 	}
 	if p.driver == nil {
@@ -441,7 +443,7 @@ func (p browseQueryPlan) countQuery(isPG, bounded bool) (string, []any) {
 		if !isPG && p.projectedCount {
 			source += " INDEXED BY plugin_items_projected_count"
 		}
-		return prefix + " FROM " + source + " WHERE " + p.baseWhere + suffix, withLimit(p.baseArgs)
+		return prefix + " FROM " + source + " WHERE " + p.countWhere + suffix, withLimit(p.baseArgs)
 	}
 	args := make([]any, 0, len(p.driver.cteArgs)+len(p.baseArgs))
 	args = append(args, p.driver.cteArgs...)
@@ -459,7 +461,7 @@ FROM _drv _d
 CROSS JOIN LATERAL (
 	SELECT 1
 	FROM plugin_items i
-	WHERE i.item_ref = _d.item_ref AND ` + p.baseWhere + `
+	WHERE i.item_ref = _d.item_ref AND ` + p.countWhere + `
 	LIMIT 1
 ) _m` + suffix, withLimit(args)
 	}
@@ -469,7 +471,7 @@ CROSS JOIN LATERAL (
 ` + prefix + `
 FROM _drv _d
 CROSS JOIN ` + p.sqliteItemSource() + `
-WHERE i.item_ref = _d.item_ref AND ` + p.baseWhere + suffix, withLimit(args)
+WHERE i.item_ref = _d.item_ref AND ` + p.countWhere + suffix, withLimit(args)
 }
 
 func (p browseQueryPlan) sqliteItemSource() string {
@@ -540,7 +542,7 @@ func (s *Service) buildBrowsePlan(
 	if q.ShelfPolicy != nil {
 		rank = *q.ShelfPolicy
 		rank.ViewerID = viewerID
-		rank.TitleGenresIndexed = s.titleGenresIndexed(ctx)
+		rank.TitleGenresIndexed, rank.GenresUnknown = s.titleGenresIndexed(ctx), s.genresUnknownIn(ctx, rank.Decl.Key)
 		rank.LibraryPolicy = q.Policy
 		rank.ScopePolicy, rank.CollectionID = q.ScopePolicy, q.CollectionID
 		rank.ProbeGenreByItem = true
@@ -939,6 +941,10 @@ func (s *Service) buildBrowsePlan(
 			keyIndex = sqliteLibraryBrowseIndex(col, singleLevel)
 		}
 	}
+	countWhere := bw.String()
+	if q.projectedCount != "" {
+		countWhere = strings.Replace(countWhere, q.ProjectedVisibility, q.projectedCount, 1)
+	}
 	return browseQueryPlan{
 		collectionID: q.CollectionID, libraryID: q.LibraryID, ratingCap: int(contentrating.EnforceLevelOf(q.MaxContentRating)), scoreFloor: int(max(q.TabPolicy.PluginScoreFloor(), q.ScopePolicy.PluginScoreFloor(), q.Policy.PluginScoreFloor())),
 		matchSort:        matchSort,
@@ -949,6 +955,7 @@ func (s *Service) buildBrowsePlan(
 		shelfAdmission:   admission,
 		shelfDigital:     shelfDigital,
 		baseWhere:        bw.String(),
+		countWhere:       countWhere,
 		baseArgs:         baseArgs,
 		viewerID:         viewerID,
 	}, nil
@@ -1005,7 +1012,7 @@ func (s *Service) Browse(ctx context.Context, q BrowseQuery) (BrowsePage, error)
 			return BrowsePage{}, errInvalidPageCursor
 		}
 	}
-	hasFacets := q.ShelfPolicy != nil || q.TitleFilter != nil || hasActiveFacets(q.Facets) || hasActiveFacets(q.AllFacets) || hasActiveFacets(q.ExcludeFacets) || hasActiveAnyGroups(q.AnyGroups) || len(q.Empty) > 0 || hasActiveExcludeQuery(q.ExcludeQuery) || !q.Policy.Passive() || !q.TabPolicy.Passive() || q.Hidden || q.PersonID > 0 || len(q.Levels) > 0 || q.AnyLevel || q.Watched != nil || q.MaxContentRating != "" || len(q.ExcludeKeys) > 0 || q.ReleaseFrom != nil
+	hasFacets := q.ShelfPolicy != nil || q.ProjectedVisibility != "" || q.TitleFilter != nil || hasActiveFacets(q.Facets) || hasActiveFacets(q.AllFacets) || hasActiveFacets(q.ExcludeFacets) || hasActiveAnyGroups(q.AnyGroups) || len(q.Empty) > 0 || hasActiveExcludeQuery(q.ExcludeQuery) || !q.Policy.Passive() || !q.TabPolicy.Passive() || q.Hidden || q.PersonID > 0 || len(q.Levels) > 0 || q.AnyLevel || q.Watched != nil || q.MaxContentRating != "" || len(q.ExcludeKeys) > 0 || q.ReleaseFrom != nil
 
 	// Probe O(1) item/field tallies before building the page query so single
 	// tallied facets answer totals without COUNT(*), empty buckets return

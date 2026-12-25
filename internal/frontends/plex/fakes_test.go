@@ -1079,6 +1079,18 @@ func (c *fakeCollections) CreateSmart(context.Context, core.Collection) (*core.C
 }
 func (c *fakeCollections) DeleteSmart(context.Context, core.RatingKey) error { return nil }
 
+func (c *fakeCatalog) StoredTitleKeys(_ context.Context, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	stored := map[core.RatingKey]bool{}
+	for _, key := range keys {
+		if _, ok := c.titles[key]; ok {
+			stored[key] = true
+		}
+	}
+	return stored, nil
+}
+
 type fakeRecommender struct {
 	home    []core.Hub
 	section map[core.MediaType][]core.Hub
@@ -1480,6 +1492,21 @@ func (t fixtureTrickplay) SetTrickplayFallback(id string, jpeg []byte) {
 	if p := t.provider(); p != nil {
 		p.SetTrickplayFallback(id, jpeg)
 	}
+}
+func (t fixtureTrickplay) TrickplayEnabled() bool {
+	d, ok := t.provider().(core.TrickplayDemand)
+	return ok && d.TrickplayEnabled()
+}
+func (t fixtureTrickplay) RequestTrickplay(ctx context.Context, src core.TrickplaySource) {
+	if d, ok := t.provider().(core.TrickplayDemand); ok {
+		d.RequestTrickplay(ctx, src)
+	}
+}
+func (t fixtureTrickplay) StoredTrickplayIndex(src core.TrickplaySource) string {
+	if p, ok := t.provider().(core.StoredTrickplay); ok {
+		return p.StoredTrickplayIndex(src)
+	}
+	return ""
 }
 func (t fixtureTrickplay) CancelTrickplay(id string) {
 	if p := t.provider(); p != nil {

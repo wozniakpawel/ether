@@ -88,6 +88,10 @@ func (s *Service) commitGuideReview(ctx context.Context, req GuideMatchRequest) 
 			return res, e
 		}
 	} else {
+		form, e := s.guideForm(ctx)
+		if e != nil {
+			return res, e
+		}
 		seen := map[string]bool{}
 		for _, v := range req.Selections {
 			if seen[v.ChannelID] {
@@ -98,7 +102,7 @@ func (s *Service) commitGuideReview(ctx context.Context, req GuideMatchRequest) 
 				return res, fmt.Errorf("choose a guide channel")
 			}
 			var exists int
-			e = tx.QueryRowContext(ctx, guideChannelsCTE+`SELECT COUNT(*) FROM gc WHERE source_id=? AND guide_id=?`, v.GuideSourceID, v.GuideID).Scan(&exists)
+			e = tx.QueryRowContext(ctx, guideChannelsCTE(form)+`SELECT COUNT(*) FROM gc WHERE source_id=? AND guide_id=?`, v.GuideSourceID, v.GuideID).Scan(&exists)
 			if e != nil {
 				return res, e
 			}

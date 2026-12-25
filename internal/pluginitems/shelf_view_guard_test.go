@@ -451,9 +451,8 @@ func (g *shelfGuard) moved(before map[string]int64) (moved int) {
 }
 
 // A viewer limited to the owner's labelled titles reads the cells of the
-// labels in force. The first labelled title switches the limit on and the
-// last one switches it off, without rewriting any other item: the reader
-// chooses other cells.
+// label. A film enters them when it gets the label and leaves them when it
+// loses it, without rewriting any other item.
 func TestShelfAdmissionLabelBandsMatchExactPredicate(t *testing.T) {
 	g := newShelfGuard(t)
 	const items = 400
@@ -493,14 +492,13 @@ func TestShelfAdmissionLabelBandsMatchExactPredicate(t *testing.T) {
 			t.Fatalf("%s: the labelled viewer sees %d films, want %d\n got: %v\nwant: %v", stage, len(got), len(want), got, want)
 		}
 		shown := g.requireSameAsExact(shapes, 3)
-		if len(shown[0]) == 0 || len(shown[per]) == 0 {
-			t.Fatalf("%s: a viewer sees nothing, so it compares nothing", stage)
+		if (len(shown[0]) == 0) != (len(want) == 0) || len(shown[per]) == 0 {
+			t.Fatalf("%s: the labelled viewer's first page has %d films, the other's %d", stage, len(shown[0]), len(shown[per]))
 		}
 	}
 
-	// No title has the label, so it limits nothing yet.
-	_, all := films(func(int) bool { return true })
-	requireShown("no labelled title", all)
+	// No title has the label, so the viewer sees none.
+	requireShown("no labelled title", nil)
 	unlabelled := g.cells()
 
 	// Only the films that get the label move to another cell.
@@ -527,12 +525,12 @@ func TestShelfAdmissionLabelBandsMatchExactPredicate(t *testing.T) {
 		t.Fatalf("changing the label of %d films moved %d entries to another cell", len(lost)+len(gained), moved)
 	}
 
-	// The last labelled title goes, and with it the limit: every film is back
-	// in the cell it started in.
+	// The last labelled title goes: the viewer sees none, and every film is
+	// back in the cell it started in.
 	g.label(rest, false)
 	g.requireBuilt()
 	g.requireCurrent()
-	requireShown("no labelled title again", all)
+	requireShown("no labelled title again", nil)
 	if moved := g.moved(unlabelled); moved != 0 {
 		t.Fatalf("%d films are in another cell than before any was labelled", moved)
 	}

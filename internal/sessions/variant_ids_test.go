@@ -91,8 +91,8 @@ func TestVariantRegistryRetentionAcrossEviction(t *testing.T) {
 	if _, ok := r.byID[ids[expired]]; ok {
 		t.Fatal("prune kept an expired, unreferenced mapping in the cache")
 	}
-	if got, ok := r.Lookup(ids[expired]); !ok || got != expired {
-		t.Fatal("prune lost a previously issued binding")
+	if got, ok := r.Lookup(ids[expired]); ok {
+		t.Fatalf("prune kept an expired binding: %v", got)
 	}
 }
 
@@ -182,10 +182,11 @@ func TestVariantBatchReadsOnlyRequestedBindings(t *testing.T) {
 	configured := VariantRef{Key: key, ReleaseID: slot}
 	missing := VariantRef{Key: other, ReleaseID: concrete.ReleaseID}
 	missingSlot := VariantRef{Key: missingKey, ReleaseID: slot}
-	refs := []VariantRef{missing, configured, issued, concrete, choice, issuedSlot, missingSlot, concrete}
-	const issuedID, issuedSlotID int64 = variantIDBase + 1, variantIDBase + 2
-	exec(`INSERT INTO variants_ids(media_id,rating_key,release_id) VALUES (?,?,?),(?,?,?)`,
-		issuedID, issued.Key, issued.ReleaseID, issuedSlotID, issuedSlot.Key, issuedSlot.ReleaseID)
+	unanchored := VariantRef{Key: core.MovieKey(606), ReleaseID: slot}
+	refs := []VariantRef{missing, configured, issued, concrete, choice, issuedSlot, missingSlot, unanchored, concrete}
+	const issuedID, issuedSlotID, unanchoredID int64 = variantIDBase + 1, variantIDBase + 2, variantIDBase + 3
+	exec(`INSERT INTO variants_ids(media_id,rating_key,release_id) VALUES (?,?,?),(?,?,?),(?,?,?)`,
+		issuedID, issued.Key, issued.ReleaseID, issuedSlotID, issuedSlot.Key, issuedSlot.ReleaseID, unanchoredID, unanchored.Key, unanchored.ReleaseID)
 	exec(`INSERT INTO plex_release_parts(id,rating_key,release_id) VALUES (41,?,?),(42,?,?),(43,?,?)`,
 		concrete.Key, concrete.ReleaseID, issued.Key, issued.ReleaseID, configured.Key, configured.ReleaseID)
 	exec(`INSERT INTO catalog_plex_part_anchors(id,rating_key) VALUES (71,?),(72,?)`, key, other)
@@ -208,7 +209,8 @@ func TestVariantBatchReadsOnlyRequestedBindings(t *testing.T) {
 	got, err := registry.ReadIDs(measured, refs)
 	want := map[VariantRef]int64{
 		issued:     issuedID,
-		issuedSlot: issuedSlotID,
+		issuedSlot: 72*core.ConfiguredVersionPartStride + 17,
+		unanchored: unanchoredID,
 		concrete:   partids.EncodeRelease(41, false),
 		choice:     partids.EncodeRelease(41, true),
 		configured: 71*core.ConfiguredVersionPartStride + 17,
@@ -225,7 +227,7 @@ func TestVariantBatchReadsOnlyRequestedBindings(t *testing.T) {
 	err = registry.readPairs(measured, refs, func(id int64, entry variantEntry) {
 		got[entry.ref] = id
 	})
-	want = map[VariantRef]int64{issued: issuedID, issuedSlot: issuedSlotID}
+	want = map[VariantRef]int64{issued: issuedID, issuedSlot: issuedSlotID, unanchored: unanchoredID}
 	if err != nil || !maps.Equal(got, want) {
 		t.Fatalf("readPairs = %v, %v; want %v", got, err, want)
 	}

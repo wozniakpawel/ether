@@ -153,7 +153,7 @@ func TestIPTVCloseBetweenSnapshotAndPublishDiscardsStaged(t *testing.T) {
 	}()
 	select {
 	case <-tc.entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("staged IPTV tune did not reach relay startup")
 	}
 
@@ -188,7 +188,7 @@ func TestIPTVCloseBetweenSnapshotAndPublishDiscardsStaged(t *testing.T) {
 		if !errors.Is(err, core.ErrNotFound) && !errors.Is(err, context.Canceled) {
 			t.Fatalf("tune closed mid-preparation err = %v", err)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("tune did not unwind after its session was closed")
 	}
 

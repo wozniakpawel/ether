@@ -51,6 +51,7 @@ type PlaybackFailureReporter interface {
 }
 
 type PlaybackAttemptRecorder = core.PlaybackAttemptRecorder
+type DirectAudioRecorder = core.DirectAudioRecorder
 type Playback = core.Playback
 type PlaybackPrepareWithin = core.PlaybackPrepareWithin
 type SurfaceScopedPlayback = core.SurfaceScopedPlayback
@@ -153,6 +154,7 @@ var (
 	ErrNotCached              = core.ErrNotCached
 	ErrPolicyUnconfirmed      = core.ErrPolicyUnconfirmed
 	ErrPrepareSlow            = core.ErrPrepareSlow
+	ErrPlaybackSourceTimeout  = core.ErrPlaybackSourceTimeout
 	ErrPreparing              = core.ErrPreparing
 	ErrImageGrantSigning      = errors.New("could not sign artwork")
 	ErrVersionUnavailable     = core.ErrVersionUnavailable
@@ -390,6 +392,13 @@ var ExactVersionRelease = core.ExactVersionRelease
 // configured version slot (as opposed to Auto or a legacy concrete release ID).
 func IsExplicitVersionSlotSelector(selector string) bool {
 	return core.IsExplicitVersionSlotSelector(selector)
+}
+
+// NamesResolutionRow reports whether selector is a configured row for a
+// resolution of the profile (core.VersionSlotSelector.NamesResolution).
+func NamesResolutionRow(selector string) bool {
+	slot, ok := core.ParseVersionSlotSelector(selector)
+	return ok && slot.NamesResolution()
 }
 
 // IsSameQualityAlternative reports whether selector denotes a configured

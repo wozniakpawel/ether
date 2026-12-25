@@ -12,7 +12,7 @@ import (
 // StoredCollectionSearchRanks keeps picked part keys and uses the same
 // collection postings and browse predicates as SearchCollectionPage.
 func (s *Service) StoredCollectionSearchRanks(ctx context.Context, query string, q BrowseQuery, policy TitleRankPolicy, resumable bool) (core.StoredPluginSearchRank, error) {
-	policy.TitleGenresIndexed = s.titleGenresIndexed(ctx)
+	policy.TitleGenresIndexed, policy.GenresUnknown = s.titleGenresIndexed(ctx), s.genresUnknownIn(ctx, policy.Decl.Key)
 	tokens := tokenizeSearchQuery(query)
 	if len(tokens) == 0 || q.CollectionID <= 0 {
 		return core.StoredPluginSearchRank{}, nil

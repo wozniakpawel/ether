@@ -48,6 +48,8 @@ type databaseHealth struct {
 	// Upgrade is set while an upgrade is finishing after the server started
 	// listening. The server answers every request meanwhile.
 	Upgrade *databaseUpgrade `json:"upgrade,omitempty"`
+	// Shrink is set while an old SQLite file is larger than what is in it.
+	Shrink *databaseShrink `json:"shrink,omitempty"`
 	// IndexRepair is set while Ether rebuilds indexes of its own that the
 	// database lacks (repairMissingIndexes).
 	IndexRepair *databaseIndexRepair `json:"indexRepair,omitempty"`
@@ -200,13 +202,16 @@ type databaseUpgrade struct {
 // "backfill" (rewriting stored rows in chunks), "migration" or "repair".
 // Migration is the step, "component/version".
 type databaseUpgradeStep struct {
-	Activity       string                     `json:"activity"`
-	Migration      string                     `json:"migration,omitempty"`
-	Index          string                     `json:"index,omitempty"`
-	Table          string                     `json:"table,omitempty"`
-	ElapsedSeconds int64                      `json:"elapsedSeconds,omitempty"`
-	WaitingWAL     bool                       `json:"waitingWAL,omitempty"`
-	Progress       *store.UpgradeStepProgress `json:"progress,omitempty"`
+	Activity       string `json:"activity"`
+	Migration      string `json:"migration,omitempty"`
+	Index          string `json:"index,omitempty"`
+	Table          string `json:"table,omitempty"`
+	ElapsedSeconds int64  `json:"elapsedSeconds,omitempty"`
+	WaitingWAL     bool   `json:"waitingWAL,omitempty"`
+	// WaitingViewersUntil is set while the index waits until nobody is watching:
+	// it is built then at the latest.
+	WaitingViewersUntil *time.Time                 `json:"waitingViewersUntil,omitempty"`
+	Progress            *store.UpgradeStepProgress `json:"progress,omitempty"`
 }
 
 // databaseCheck describes a deferred or running check, or the last check
@@ -255,14 +260,18 @@ func describeDatabaseUpgradeStep(step store.UpgradeStep) *databaseUpgradeStep {
 	if !step.Started.IsZero() {
 		elapsed = int64(time.Since(step.Started) / time.Second)
 	}
-	return &databaseUpgradeStep{Activity: step.Activity, Migration: step.Migration,
+	var until *time.Time
+	if !step.ViewersUntil.IsZero() {
+		until = &step.ViewersUntil
+	}
+	return &databaseUpgradeStep{WaitingViewersUntil: until, Activity: step.Activity, Migration: step.Migration,
 		Index: step.Index, Table: step.Table, ElapsedSeconds: elapsed,
 		WaitingWAL: step.WaitingWAL, Progress: step.Progress}
 }
 
 func (a *App) databaseHealth() databaseHealth {
 	if a.dbAvail == nil {
-		h := databaseHealth{Engine: "sqlite", State: "ok", Reachable: true, Integrity: a.integrity.Load(), Check: a.databaseCheckState(), SQLite: a.sqliteHealth(), Upgrade: a.databaseUpgrade(), IndexRepair: a.databaseIndexRepair()}
+		h := databaseHealth{Engine: "sqlite", State: "ok", Reachable: true, Integrity: a.integrity.Load(), Check: a.databaseCheckState(), Shrink: a.shrink.Load(), SQLite: a.sqliteHealth(), Upgrade: a.databaseUpgrade(), IndexRepair: a.databaseIndexRepair()}
 		if h.SQLite != nil {
 			h.State, h.Reachable = h.SQLite.State, h.SQLite.State == "ok"
 		}

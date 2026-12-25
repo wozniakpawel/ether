@@ -339,7 +339,7 @@ INSERT INTO plugin_items VALUES ('before', 'Épopée');`)
 	if err := w.begin(ctx, db, []SQLiteIndex{{
 		Name: "plugin_title_genres_folded",
 		DDL:  `CREATE INDEX plugin_title_genres_folded ON plugin_title_genres(genre_fold, item_ref) WHERE genre_fold IS NOT NULL`,
-	}}, nil); err != nil {
+	}}, nil, 0); err != nil {
 		t.Fatalf("begin swap: %v", err)
 	}
 	if err := w.continueSwap(ctx, db); err != nil {
@@ -380,7 +380,7 @@ func TestSmallIndexSwapAnalysesOutsideLiveDatabase(t *testing.T) {
 	if err := w.begin(ctx, db, []SQLiteIndex{{
 		Name: "swap_stats_score",
 		DDL:  `CREATE INDEX swap_stats_score ON swap_stats(score)`,
-	}}, nil); err != nil {
+	}}, nil, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.continueSwap(ctx, db); err != nil {
@@ -899,6 +899,66 @@ func TestIndexSwapStartsOverAfterKillMidCopy(t *testing.T) {
 	wantSchemaOfOffline(t, db, released)
 }
 
+// A copy that is needed goes on after a restart where it stopped. One without a
+// measurement, as beta 10 began them, or of another schema is given up, and the
+// indexes are then built in place.
+func TestIndexSwapGoesOnAfterARestartWhenItIsNeeded(t *testing.T) {
+	for _, tc := range []struct {
+		name, plan string // what the earlier start left in the plan
+		goesOn     bool
+	}{
+		{"needed", `json_set(plan,'$.hold',1e12)`, true},
+		{"not measured", `json_remove(plan,'$.hold','$.schema')`, false},
+		{"fast enough in place", `json_set(plan,'$.hold',1)`, false},
+		{"another schema", `json_set(plan,'$.hold',1e12,'$.schema','older')`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			path := swapSteadyRegistry(t)
+			killed, err := openOnline(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { killed.Close() })
+			SwapEveryTable(ctx, killed)
+			resumeOnline(t, killed)
+			var before int64
+			for {
+				if key, err := onlineTurn(killed, time.Now()); key == "" || err != nil {
+					t.Fatalf("the swap ended before the kill (%q, %v)", key, err)
+				}
+				if cursor, copied, ok := swapCursor(t, killed, "swapsteady"); ok && cursor > 0 && !copied {
+					before = int64(cursor)
+					break
+				}
+			}
+			if _, err := killed.ExecContext(ctx, `UPDATE swapsteady_swap_state SET plan=`+tc.plan); err != nil {
+				t.Fatal(err)
+			}
+
+			// Both handles share the gate of the file. The new start knows
+			// nothing of the first one but what the database says.
+			gateOfDB(ctx, killed).swaps.everyTable.Store(false)
+			db := mustOpenOnline(t, path)
+			resumeOnline(t, db)
+			if _, err := onlineTurn(db, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			cursor, _, ok := swapCursor(t, db, "swapsteady")
+			if ok != tc.goesOn || ok && int64(cursor) <= before {
+				t.Fatalf("after the restart: copy there %t at %d, was at %d", ok, cursor, before)
+			}
+			drainOnline(t, db, nil)
+			if status := OnlineUpgrade(ctx, db); status.Pending() {
+				t.Fatalf("the upgrade ended at %+v", status)
+			}
+			wantApplied(t, db, "swapsteady", 2, true)
+			wantNoSwapLeft(t, db, "swapsteady")
+			wantIntegrity(t, db)
+		})
+	}
+}
+
 // A table replaced while a swap copies it (the catalogue's tier swap moves
 // catalog_titles' triggers to its replacement and leaves the mirror ones
 // behind) is copied again from the replacement, not swapped back.
@@ -1093,15 +1153,61 @@ func TestSwapOnlyWhenABuildWouldHoldTheWriter(t *testing.T) {
 	if g.swapsForIndex("titles", rows) {
 		t.Fatal("a table nothing was built on yet is swapped")
 	}
-	g.noteIndexHold("titles", rows, time.Second)
-	if g.swapsForIndex("titles", rows) {
-		t.Fatal("a build that holds the writer for a second is swapped")
+	// 3.4 million titles took 25 s on a fast machine. A disk ten times slower still
+	// builds in place: the copy would take it days.
+	g.noteIndexHold("titles", rows, 75*time.Second)
+	if g.swapsForIndex("titles", 4*rows) {
+		t.Fatal("a build that would hold the writer for five minutes is swapped")
 	}
-	if !g.swapsForIndex("titles", 10*rows) {
-		t.Fatal("a build that would hold the writer for ten seconds is not swapped")
+	if !g.swapsForIndex("titles", 20*rows) {
+		t.Fatal("a build that would hold the writer for 25 minutes is not swapped")
 	}
-	if g.swapsForIndex("credits", 10*rows) {
+	if g.swapsForIndex("credits", 20*rows) {
 		t.Fatal("one table's build decides for another")
+	}
+}
+
+// A long build waits while somebody is watching, but not for ever, and a short
+// one does not.
+func TestLongIndexBuildsWaitForViewers(t *testing.T) {
+	g := &writeGate{}
+	start := time.Now()
+	if g.putOffForViewers("", "titles", "an_index", 4_000_000, start) {
+		t.Fatal("waits although nobody can tell who is watching")
+	}
+	watching := true
+	hook := func() bool { return watching }
+	g.watching.Store(&hook)
+	if g.putOffForViewers("", "titles", "an_index", 100_000, start) {
+		t.Error("a short build waits")
+	}
+	g.noteIndexHold("titles", 1_000_000, 2*time.Second)
+	for after, want := range map[time.Duration]bool{0: true, viewersWait - time.Minute: true, viewersWait: false, 2 * viewersWait: false} {
+		if after == 0 && !g.putOffForViewers("", "titles", "an_index", 4_000_000, start) {
+			t.Error("a long build does not wait for viewers")
+		}
+		g.swaps.putOff = start
+		if got := g.putOffForViewers("", "titles", "an_index", 4_000_000, start.Add(after)); got != want {
+			t.Errorf("after %s: waits %t", after, got)
+		}
+	}
+	watching = false
+	if g.putOffForViewers("", "titles", "an_index", 4_000_000, start) {
+		t.Error("waits although nobody is watching")
+	}
+}
+
+// Putting work off is no failure, and it comes back.
+func TestWorkPutOffIsNoFailure(t *testing.T) {
+	db := mustOpenOnline(t, swapSteadyRegistry(t))
+	w := onlineWorkOf(db)
+	key := "store_test put off"
+	queueOnlineUnit(db, key, func(context.Context, *sql.DB) (bool, error) { return true, nil }, false)
+	w.finish(key, false, fmt.Errorf("build: %w", errOnlinePutOff))
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if wait := time.Until(w.retryAt[key]); w.failed[key] != 0 || w.failure[key] != nil || wait <= 0 || wait > viewersPoll || !slices.Contains(w.order, key) {
+		t.Errorf("failed %d (%v), next try in %s", w.failed[key], w.failure[key], wait)
 	}
 }
 

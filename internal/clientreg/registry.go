@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -466,10 +467,42 @@ func (d definition) result() Result {
 	return out
 }
 
+// matchesKept is how many apps are remembered. Each version on each device is one.
+const matchesKept = 512
+
+var known struct {
+	sync.RWMutex
+	apps map[Identity][]bool
+}
+
+// matches reports which definitions match id. The same few apps ask again for
+// every title of every page, and matching one takes longer than the rest of
+// what a title needs.
+func matches(id Identity) []bool {
+	known.RLock()
+	hit, ok := known.apps[id]
+	known.RUnlock()
+	if ok {
+		return hit
+	}
+	hit = make([]bool, len(loaded.Definitions))
+	for i := range loaded.Definitions {
+		hit[i] = loaded.Definitions[i].Match.ok(id)
+	}
+	known.Lock()
+	defer known.Unlock()
+	if known.apps == nil || len(known.apps) >= matchesKept {
+		known.apps = make(map[Identity][]bool)
+	}
+	known.apps[id] = hit
+	return hit
+}
+
 func first(role string, id Identity) Result {
+	hit := matches(id)
 	for i := range loaded.Definitions {
 		d := &loaded.Definitions[i]
-		if d.Role != role || !d.Match.ok(id) {
+		if d.Role != role || !hit[i] {
 			continue
 		}
 		return d.result()
@@ -490,9 +523,10 @@ func Policy(id Identity, overrides []core.ClientCapabilityOverride) Result {
 // edits both layers.
 func Playback(id Identity, overrides []core.ClientCapabilityOverride) Result {
 	base := first("playback", id)
+	hit := matches(id)
 	for i := range loaded.Definitions {
 		d := &loaded.Definitions[i]
-		if d.Role != "patch" || !d.Match.ok(id) {
+		if d.Role != "patch" || !hit[i] {
 			continue
 		}
 		if d.Video != nil {
@@ -520,9 +554,10 @@ func Playback(id Identity, overrides []core.ClientCapabilityOverride) Result {
 
 // HasQuirk reports whether a named quirk matches id.
 func HasQuirk(id Identity, name string) bool {
+	hit := matches(id)
 	for i := range loaded.Definitions {
 		d := &loaded.Definitions[i]
-		if d.Role != "quirk" || !slices.Contains(d.Quirks, name) || !d.Match.ok(id) {
+		if d.Role != "quirk" || !hit[i] || !slices.Contains(d.Quirks, name) {
 			continue
 		}
 		return true
@@ -538,9 +573,10 @@ func SegmentedAudioRefused(id Identity, codec string) bool {
 	if codec == "" {
 		return false
 	}
+	hit := matches(id)
 	for i := range loaded.Definitions {
 		d := &loaded.Definitions[i]
-		if d.Role != "segmented-audio" || !d.Match.ok(id) {
+		if d.Role != "segmented-audio" || !hit[i] {
 			continue
 		}
 		if slices.ContainsFunc(d.Audio, func(c string) bool { return strings.EqualFold(c, codec) }) {
@@ -605,8 +641,9 @@ func matchingOverrides(ids []string, id Identity, overrides []core.ClientCapabil
 	}
 	// Keep saved override selectors when an app's playback defaults change.
 	// An alias supplies only a match against an existing override.
-	for _, alias := range loaded.Definitions {
-		if alias.Role == "override-alias" && alias.Match.ok(id) && !slices.Contains(ids, alias.ID) {
+	hit := matches(id)
+	for i, alias := range loaded.Definitions {
+		if alias.Role == "override-alias" && hit[i] && !slices.Contains(ids, alias.ID) {
 			ids = append(ids, alias.ID)
 		}
 	}

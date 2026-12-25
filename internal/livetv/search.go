@@ -38,6 +38,8 @@ var (
 	sqliteCompactNewNumberExpr = sqliteCompactExpr(`json_extract(new.data,'$.number')`)
 )
 
+const emptyGuideSearch = "livetv_empty_guide_search"
+
 const activateEmptyGuideSearch = `
 UPDATE livetv_search_state SET active=1,ready=1 WHERE id=1
  AND NOT EXISTS (SELECT 1 FROM livetv_channels)
@@ -69,7 +71,6 @@ func init() {
 	// An empty guide already has a complete index. Activate its import
 	// triggers before the first lineup arrives so sports reads never start
 	// a size-dependent backfill for newly imported guides.
-	const emptyGuideSearch = "livetv_empty_guide_search"
 	store.RegisterAfter(emptyGuideSearch, "livetv")
 	store.Register(emptyGuideSearch, 1, activateEmptyGuideSearch)
 	store.RegisterDialect(emptyGuideSearch, 1, store.Postgres, "")
@@ -426,6 +427,32 @@ func (s *Service) allowedProgrammeWithLookup(ctx context.Context, u *core.User, 
 	return s.allowedWithLookup(ctx, u, c, p, lookup, false)
 }
 
+// liveSearchWait is how long the coming programmes of a search are waited for.
+var liveSearchWait = time.Second
+
+// searchMatch is the full-text query for airings that have every word, or all of them
+// written as one.
+func searchMatch(plainWords []string, pg bool) string {
+	compact := strings.Join(plainWords, "")
+	words := make([]string, len(plainWords))
+	for i, w := range plainWords {
+		if pg {
+			words[i] = w + ":*"
+		} else {
+			words[i] = "\"" + w + "\"*"
+		}
+	}
+	and, or, one := " AND ", " OR ", "\""+compact+"\"*"
+	if pg {
+		and, or, one = " & ", " | ", compact+":*"
+	}
+	match := strings.Join(words, and)
+	if len(plainWords) > 1 && compact != "" {
+		match = "(" + match + ")" + or + one
+	}
+	return match
+}
+
 // SearchLiveTV searches identities once, regardless of group overlap. Only a
 // bounded candidate window is decoded and checked by the normal viewer policy.
 func (h liveTVHost) SearchLiveTV(ctx context.Context, viewer *core.Viewer, query string, limit int) (frontend.LiveSearchResults, error) {
@@ -460,35 +487,18 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 	h.s.searchMu.Lock()
 	out.Partial = !h.s.searchReady
 	h.s.searchMu.Unlock()
-	words := make([]string, len(plainWords))
-	for i, w := range plainWords {
-		if pg {
-			words[i] = w + ":*"
-		} else {
-			words[i] = "\"" + w + "\"*"
-		}
-	}
-	var match string
-	if pg {
-		match = strings.Join(words, " & ")
-		if len(plainWords) > 1 && compactQ != "" {
-			match = "(" + match + ") | " + compactQ + ":*"
-		}
-	} else {
-		match = strings.Join(words, " AND ")
-		if len(plainWords) > 1 && compactQ != "" {
-			match = "(" + match + ") OR \"" + compactQ + "\"*"
-		}
-	}
+	match := searchMatch(plainWords, pg)
 	// The unary + strips p's column affinity so SQLite probes
 	// livetv_search_channel_guide for each match. Without it every matched
 	// programme scans the whole channel table (25 s for "office" on a large
 	// lineup).
 	cq := `SELECT id FROM livetv_search_channels WHERE livetv_search_channels MATCH ? ORDER BY rank LIMIT 400`
-	pq := `SELECT c.id,p.data FROM livetv_search_programmes f CROSS JOIN livetv_programmes p
-		ON p.source_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start
-		LEFT JOIN livetv_guide_generations g ON g.storage_id=p.source_id
-		JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+COALESCE(g.source_id,p.source_id) AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.source_id=` + guideStorageFor("COALESCE(g.source_id,p.source_id)") + ` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
+	form, err := h.s.guideForm(ctx)
+	if err != nil {
+		return out, err
+	}
+	found, ties := form.searched(false)
+	pq := `SELECT c.id,` + form.data() + ` FROM ` + found + ` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,` + ties + ` LIMIT 400`
 	if pg {
 		cq = `SELECT id FROM livetv_channels WHERE to_tsvector('simple', livetv_channel_search_text(data::jsonb->>'name', data::jsonb->>'number', data::jsonb->>'guideId')) @@ to_tsquery('simple',?) ORDER BY id LIMIT 400`
 		// Resolve the active storage once per channel. Read the earliest matches
@@ -522,6 +532,29 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		SELECT id,data FROM first_start_times
 		ORDER BY start_ms,id,source_id,channel_id
 		LIMIT 400`
+		if form.lean {
+			// The hits come first, from the text index. Ordered in one step,
+			// PostgreSQL walks a common word's airings by time instead and works
+			// out the words of every one it passes, at half a millisecond each.
+			pq = `WITH hits AS MATERIALIZED (
+			SELECT p.id,p.channel,p.start_ms FROM livetv_airings p
+			WHERE to_tsvector('simple', livetv_airing_search_text(p.data)) @@ to_tsquery('simple',?)
+			AND p.end_ms>? AND p.start_ms<?
+		), channel_guides AS MATERIALIZED (
+			SELECT c.id, k.id AS channel, k.source_id, k.guide_id
+			FROM livetv_channels c
+			JOIN livetv_airing_channels k ON k.source_id=COALESCE(NULLIF(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')
+				AND k.guide_id=c.data::jsonb->>'guideId'
+		), first_start_times AS (
+			SELECT c.id,h.id AS airing,h.start_ms,c.source_id,c.guide_id
+			FROM hits h JOIN channel_guides c ON c.channel=h.channel
+			ORDER BY h.start_ms
+			FETCH FIRST 400 ROWS WITH TIES
+		)
+		SELECT f.id,` + form.data() + ` FROM first_start_times f JOIN livetv_airings p ON p.id=f.airing
+		ORDER BY f.start_ms,f.id,f.source_id,f.guide_id
+		LIMIT 400`
+		}
 	}
 	channelCandIDs := []string{}
 	seenCand := map[string]bool{}
@@ -580,7 +613,7 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 	now := h.s.o.Now()
 	ps := []Programme{}
 	progChannelIDs := []string{}
-	readProgrammes := func() error {
+	readProgrammes := func(ctx context.Context) error {
 		rows, err := h.s.o.DB.QueryContext(ctx, pq, match, now.UnixMilli(), now.Add(7*24*time.Hour).UnixMilli())
 		if err != nil {
 			return err
@@ -592,7 +625,7 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 				break
 			}
 			var p Programme
-			if err = json.Unmarshal(raw, &p); err != nil {
+			if err = decodeAiring(raw, &p); err != nil {
 				break
 			}
 			p.ChannelID = id
@@ -608,7 +641,15 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		return re
 	}
 	if !out.Partial {
-		if err := readProgrammes(); err != nil {
+		// What the words of an airing are costs PostgreSQL half a millisecond, and
+		// "the" is in nearly every description: that took 13 seconds. Apps that search
+		// with every letter send it on the way to a title. The films, shows and channels
+		// go out without the coming programmes then.
+		wait, cancel := context.WithTimeout(ctx, liveSearchWait)
+		err := readProgrammes(wait)
+		late := wait.Err() != nil && ctx.Err() == nil
+		cancel()
+		if err != nil && !late {
 			return out, err
 		}
 	}
@@ -888,7 +929,15 @@ func (s *Service) buildSearchIndex(ctx context.Context, backfill bool) error {
 		return err
 	}
 	if backfill && store.DialectOf(s.o.DB) != store.Postgres {
-		for _, work := range []importedSearchBackfill{channelSearchBackfill, programmeSearchBackfill} {
+		form, err := s.guideForm(ctx)
+		if err != nil {
+			return err
+		}
+		works := []importedSearchBackfill{channelSearchBackfill, programmeSearchBackfill}
+		if form.lean {
+			works = works[:1] // every airing is indexed as it is stored
+		}
+		for _, work := range works {
 			if err := s.backfillImportedSearch(ctx, work); err != nil {
 				return err
 			}
@@ -1037,7 +1086,7 @@ func (s *Service) searchAllowedChannelsWithPolicy(ctx context.Context, viewer *c
 			copy := a
 			p = &copy
 		}
-		if p == nil && c.Kind == "virtual" && viewer != nil && (viewer.MaxContentRating != "" || policy.MaxRating != "") {
+		if p == nil && c.Kind == "virtual" && viewer != nil && policy.needsProgramme(viewer) {
 			continue
 		}
 		if p != nil && p.policyTag == nil && p.Item.Key != 0 {

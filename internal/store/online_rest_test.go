@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -228,5 +229,57 @@ func TestRestingUpgradeCopiesTheDatabaseFromBeforeIt(t *testing.T) {
 	}
 	if rows := onlineCount(t, db, `SELECT COUNT(*) FROM hold_rows`); rows != 3 {
 		t.Errorf("the database holds %d rows, want the first and both clients'", rows)
+	}
+}
+
+// A small backfill that is to be first runs while the upgrade rests, and later
+// beside the indexes instead of after them.
+func TestBackfillThatIsToBeFirstWaitsForNoIndex(t *testing.T) {
+	for name, resting := range map[string]bool{"resting": true, "after the rest": false} {
+		t.Run(name, func(t *testing.T) {
+			var ran []string
+			db, _ := restingLibrary(t, &ran)
+			first := migrationVersion{"rest_fill", 1}
+			RegisterOnlineFirst(first.component, first.version)
+			t.Cleanup(func() { delete(onlineFirst, first) })
+			if resting {
+				RestOnlineUpgrade(t.Context(), db)
+			}
+			if !resumeOnlineSources(t.Context(), db, func(name string, err error) { t.Errorf("%s: %v", name, err) }) {
+				t.Fatal("the unfinished work was not queued")
+			}
+			for range 100 {
+				if done, err := Applied(t.Context(), db, "rest_fill", 1); err != nil {
+					t.Fatal(err)
+				} else if done {
+					break
+				}
+				if key, err := onlineTurn(db, time.Now()); err != nil {
+					t.Fatalf("%s: %v", key, err)
+				}
+			}
+			wantApplied(t, db, "rest_fill", 1, true)
+			wantApplied(t, db, "rest_other", 1, false)
+		})
+	}
+}
+
+func TestFirstInOrder(t *testing.T) {
+	onlineTestRegistry(t)
+	for _, m := range []string{"order_big", "order_base", "order_other", "order_small"} {
+		Register(m, 1, "SELECT 1;")
+	}
+	RegisterAfterVersion("order_small", 1, "order_base", 1)
+	first := migrationVersion{"order_small", 1}
+	RegisterOnlineFirst(first.component, first.version)
+	t.Cleanup(func() { delete(onlineFirst, first) })
+	var got []string
+	for _, m := range firstInOrder(pendingFor(t.Context())) {
+		if strings.HasPrefix(m.component, "order_") {
+			got = append(got, m.component)
+		}
+	}
+	if want := []string{"order_base", "order_small", "order_big", "order_other"}; !slices.Equal(got, want) {
+		t.Fatalf("order %v, want %v", got, want)
 	}
 }

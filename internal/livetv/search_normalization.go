@@ -140,11 +140,11 @@ func init() {
 	const postgresArchiveIndex = `CREATE INDEX IF NOT EXISTS livetv_archive_channels ON livetv_channels(id) WHERE ` + postgresArchiveChannel
 	store.Register("livetv", 35, sqliteArchiveIndex)
 	store.RegisterDialect("livetv", 35, store.Postgres, postgresArchiveIndex)
-	store.RegisterSQLiteApply("livetv", 35, reconcileSearchSchema(
+	store.RegisterSQLiteApply("livetv", 35, reconcileSearchSchema(store.SQLite,
 		`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='livetv_search_programmes_insert' AND instr(sql,'livetv_search_fold')>0)`,
 		sqliteNormalization, sqliteArchiveIndex,
 	))
-	store.RegisterPostgresApply("livetv", 35, reconcileSearchSchema(
+	store.RegisterPostgresApply("livetv", 35, reconcileSearchSchema(store.Postgres,
 		`SELECT to_regprocedure('livetv_programme_search_text(text)') IS NOT NULL`,
 		postgresNormalization, postgresArchiveIndex,
 	))
@@ -182,14 +182,14 @@ func pgProgrammeSearchTextFunction(create string) string {
  $$`)
 }
 
-func reconcileSearchSchema(probe, normalize, archiveIndex string) func(context.Context, *sql.Tx) error {
+func reconcileSearchSchema(d store.Dialect, probe, normalize, archiveIndex string) func(context.Context, *sql.Tx) error {
 	return func(ctx context.Context, tx *sql.Tx) error {
 		var normalized bool
 		if err := tx.QueryRowContext(ctx, probe).Scan(&normalized); err != nil {
 			return err
 		}
 		if !normalized {
-			if _, err := tx.ExecContext(ctx, normalize); err != nil {
+			if _, err := tx.ExecContext(ctx, store.WithoutRetired(d, normalize)); err != nil {
 				return err
 			}
 		}

@@ -2,16 +2,19 @@ package personalize
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // refillHomeCollections reads viewer-specific windows from the published
 // pools only when a placed row enables Hide watched. Keep the ordinary
 // window alongside it because a collection can be placed both ways.
-func (e *Engine) refillHomeCollections(ctx context.Context, user *core.User, hc core.HubContext, section core.MediaType, pl *pagePlan, model *userModel, owner []*candRow) bool {
+func (e *Engine) refillHomeCollections(ctx context.Context, user *core.User, hc core.HubContext, section core.MediaType, pl *pagePlan, model *userModel, owner []*candRow, wait bool) bool {
 	reader, ok := e.opts.Collections.(interface {
 		LayoutUnwatchedHomeRow(context.Context, *core.User, string, core.TitleWatchLookup) (*core.CollectionRow, bool, error)
 	})
@@ -53,18 +56,46 @@ func (e *Engine) refillHomeCollections(ctx context.Context, user *core.User, hc 
 	if model != nil {
 		taste = model.taste
 	}
-	refilled := false
+	var seen []string
 	for _, c := range owner {
 		id := strings.TrimPrefix(c.kind, KindCollectionPrefix)
-		if !slices.ContainsFunc(windows[id], func(title core.Title) bool { return watched[title.Key] }) {
-			continue
+		if !slices.Contains(seen, id) && slices.ContainsFunc(windows[id], func(title core.Title) bool { return watched[title.Key] }) {
+			seen = append(seen, id)
 		}
-		read := ctx
-		if scope := scopes[id]; scope.Select != nil {
-			read = core.WithCollectionRowScopes(read, scope)
+	}
+	type refill struct {
+		row    *core.CollectionRow
+		served bool
+	}
+	var mu sync.Mutex
+	refills := make(map[string]refill, len(seen))
+	_, previewing := previewKey(ctx)
+	_, unread := readPageRows(ctx, !wait && !previewing, seen, func(ctx context.Context, id string) (*core.CollectionRow, error) {
+		scope := scopes[id]
+		if scope.Select != nil {
+			ctx = core.WithCollectionRowScopes(ctx, scope)
 		}
-		row, served, err := reader.LayoutUnwatchedHomeRow(read, user, id, e.opts.CollectionTitlesWatched)
-		if err != nil || !served {
+		ctx = core.WithoutLibraryVisibilityScope(ctx)
+		// Another library of the same page may have read it.
+		got, err := reqmemo.Do(ctx, fmt.Sprintf("personalize:unwatched-row:%p:%d:%s:%s", e, user.ID, id, scope.CacheKey), func() (refill, error) {
+			row, served, err := reader.LayoutUnwatchedHomeRow(ctx, user, id, e.opts.CollectionTitlesWatched)
+			return refill{row, served}, err
+		})
+		if err == nil {
+			mu.Lock()
+			refills[id] = got
+			mu.Unlock()
+		}
+		return got.row, err
+	})
+	if unread {
+		reportRecommendationPending(ctx)
+	}
+	refilled := false
+	for _, c := range owner {
+		got := refills[strings.TrimPrefix(c.kind, KindCollectionPrefix)]
+		row := got.row
+		if !got.served {
 			continue
 		}
 		if row != nil {

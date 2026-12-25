@@ -25,6 +25,8 @@ const (
 	// fetches up to seasonLoads seasons at a time, each in a slot of
 	// hydrateLimit, so two leave some free for other titles.
 	seasonLoadLimit = 2
+	// seasonLoadQueue bounds the opened series that load or wait for a place.
+	seasonLoadQueue = 64
 	hydrateBudget   = 45 * time.Second
 )
 
@@ -140,11 +142,14 @@ func (c *Catalog) waitForTVPublication(ctx context.Context, refreshKey string, f
 }
 
 // awaitHydrationValue is hydrateValue for a reader that waits for the
-// lookup's own answer: it holds until fetch finishes, whatever the machine's
-// load, and ends early only when ctx does. fetch bounds its provider request
-// itself, so an unreachable provider still ends the wait.
+// lookup's own answer. fetch bounds its provider request itself, but it can
+// stand long before and after that, while a catalogue sync has all places or
+// the database is being rebuilt. So the search waits searchProviderWait at most
+// and answers with what it has. The lookup goes on for the next search.
 func (c *Catalog) awaitHydrationValue(ctx context.Context, refreshKey string, fetch func(context.Context) (any, error)) (any, error) {
-	h := c.startHydration(ctx, refreshKey, true, true, nil, fetch)
+	patience := time.NewTimer(searchPatience(ctx))
+	defer patience.Stop()
+	h := c.startHydration(ctx, refreshKey, true, true, patience.C, fetch)
 	if h == nil {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -154,9 +159,23 @@ func (c *Catalog) awaitHydrationValue(ctx context.Context, refreshKey string, fe
 	select {
 	case <-h.done:
 		return h.val, h.err
+	case <-patience.C:
+		return nil, errHydrating
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+// searchPatience is how much longer this search may wait for the provider. All
+// its waits share one end.
+func searchPatience(ctx context.Context) time.Duration {
+	end := time.Now().Add(searchProviderWait)
+	if memo := core.SearchMemoFrom(ctx); memo != nil {
+		if first, ok := memo.LoadOrStore("provider-wait-end", end).(time.Time); ok {
+			end = first
+		}
+	}
+	return max(0, time.Until(end))
 }
 
 // A waiter deadline is pending only while the requested job still owns work.
@@ -386,27 +405,37 @@ func (c *Catalog) waitColdSeasonLoad(ctx context.Context, showID int64, joinDisc
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	places := newSeasonPlaces(ctx)
+	defer places.stop()
+	var job *hydration
 	c.hydrateMu.Lock()
-	job := c.coldSeasonLoads[showID]
-	if job == nil {
-		job = c.seasonLoading[showID]
-		joinedDiscovery = job != nil
-		if joinedDiscovery && !joinDiscovery {
-			c.hydrateMu.Unlock()
-			return false, core.ErrNotAvailable
-		}
+	for {
+		job = c.coldSeasonLoads[showID]
 		if job == nil {
-			if result := c.seasonLoaded[showID]; result.err != nil && c.now().Sub(result.at) < refreshMissTTL {
+			job = c.seasonLoading[showID]
+			joinedDiscovery = job != nil
+			if joinedDiscovery && !joinDiscovery {
 				c.hydrateMu.Unlock()
-				return false, result.err
+				return false, core.ErrNotAvailable
 			}
+			if job == nil {
+				if result := c.seasonLoaded[showID]; result.err != nil && c.now().Sub(result.at) < refreshMissTTL {
+					c.hydrateMu.Unlock()
+					return false, result.err
+				}
+			}
+		}
+		if job != nil || len(c.coldSeasonLoads) < seasonLoadLimit {
+			break
+		}
+		// Other series load first. Wait here for a place, or the page would
+		// be refused only because somebody else opened something.
+		if err := places.waitLocked(ctx, c); err != nil {
+			c.hydrateMu.Unlock()
+			return false, err
 		}
 	}
 	if job == nil {
-		if len(c.coldSeasonLoads) >= seasonLoadLimit {
-			c.hydrateMu.Unlock()
-			return false, core.ErrNotAvailable
-		}
 		if !c.beginBackground() {
 			c.hydrateMu.Unlock()
 			return false, context.Canceled
@@ -425,6 +454,7 @@ func (c *Catalog) waitColdSeasonLoad(ctx context.Context, showID int64, joinDisc
 			c.hydrateMu.Lock()
 			delete(c.coldSeasonLoads, showID)
 			close(job.done)
+			c.signalHydrationChangeLocked()
 			c.hydrateMu.Unlock()
 		}()
 	}
@@ -446,6 +476,47 @@ func (c *Catalog) waitColdSeasonLoad(ctx context.Context, showID int64, joinDisc
 		}
 	})
 	return joinedDiscovery, err
+}
+
+// seasonPlaces is one reader's wait for a place to load a series in. All its
+// waits together last as long as the reader may wait for a publication.
+type seasonPlaces struct {
+	limit <-chan time.Time
+	stop  func() bool
+}
+
+func newSeasonPlaces(ctx context.Context) seasonPlaces {
+	wait := core.ColdPublicationWait(ctx)
+	if wait <= 0 || noReadWait(ctx) {
+		return seasonPlaces{stop: func() bool { return true }}
+	}
+	timer := time.NewTimer(wait)
+	return seasonPlaces{limit: timer.C, stop: timer.Stop}
+}
+
+// waitLocked waits until a load has ended. c.hydrateMu is held before and
+// after, not in between. ErrDetailPending says that the reader's time is over
+// and that the page should be asked for again.
+func (p seasonPlaces) waitLocked(ctx context.Context, c *Catalog) error {
+	if p.limit == nil {
+		return core.ErrNotAvailable
+	}
+	if c.hydrationChanged == nil {
+		c.hydrationChanged = make(chan struct{})
+	}
+	changed := c.hydrationChanged
+	c.hydrateMu.Unlock()
+	defer c.hydrateMu.Lock()
+	return core.DuringPublicationWait(ctx, func() error {
+		select {
+		case <-changed:
+			return nil
+		case <-p.limit:
+			return core.ErrDetailPending
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
 }
 
 func waitSeasonLoad(ctx context.Context, job *hydration) error {
@@ -526,7 +597,8 @@ func noReadWait(ctx context.Context) bool {
 
 // Orchestrators use their own small, on-demand allowance: holding a hydration
 // slot while waiting for child hydrations can exhaust every slot and deadlock
-// discovery. No queue accumulates behind these two jobs; later reads can retry.
+// discovery. Only series somebody opened queue behind these two jobs; other
+// reads can retry.
 func (c *Catalog) loadSeasonsLater(ctx context.Context, showID int64, seasons []core.Title) (bool, error) {
 	if !c.TMDBConfigured() {
 		return false, core.ErrNotAvailable
@@ -540,9 +612,16 @@ func (c *Catalog) loadSeasonsLater(ctx context.Context, showID int64, seasons []
 		c.hydrateMu.Unlock()
 		return false, result.err
 	}
-	if len(c.seasonLoading) >= seasonLoadLimit || ctx.Err() != nil || !c.beginBackground() {
+	// An opened series waits in line for its place. Any other read of the
+	// episodes can ask again later.
+	full := c.seasonPlaces >= seasonLoadLimit
+	opened := core.ColdDetail(ctx, core.ShowKey(showID))
+	if full && !(opened && len(c.seasonLoading) < seasonLoadQueue) || ctx.Err() != nil || !c.beginBackground() {
 		c.hydrateMu.Unlock()
 		return false, core.ErrNotAvailable
+	}
+	if !full {
+		c.seasonPlaces++
 	}
 	if c.seasonLoading == nil {
 		c.seasonLoading = make(map[int64]*hydration)
@@ -554,6 +633,14 @@ func (c *Catalog) loadSeasonsLater(ctx context.Context, showID int64, seasons []
 	go func() {
 		defer c.background.Done()
 		defer cancel()
+		if full && !c.awaitSeasonPlace(bg) {
+			c.hydrateMu.Lock()
+			job.err = bg.Err()
+			delete(c.seasonLoading, showID)
+			close(job.done)
+			c.hydrateMu.Unlock()
+			return
+		}
 		worker := core.WithColdDetail(core.WithCompleteEpisodeList(bg, core.ShowKey(showID)), core.ShowKey(showID))
 		worker = context.WithValue(worker, deferAiredCountsKey{}, true)
 		worker = context.WithValue(worker, waitBudgetKey{}, struct{}{})
@@ -610,7 +697,33 @@ func (c *Catalog) loadSeasonsLater(ctx context.Context, showID int64, seasons []
 		}
 		delete(c.seasonLoading, showID)
 		close(job.done)
+		c.seasonPlaces--
+		c.signalHydrationChangeLocked()
 		c.hydrateMu.Unlock()
 	}()
 	return true, nil
+}
+
+// awaitSeasonPlace takes a place for loading a series' seasons once one is
+// free. It reports false if the server stops first.
+func (c *Catalog) awaitSeasonPlace(ctx context.Context) bool {
+	c.hydrateMu.Lock()
+	defer c.hydrateMu.Unlock()
+	for c.seasonPlaces >= seasonLoadLimit {
+		if c.hydrationChanged == nil {
+			c.hydrationChanged = make(chan struct{})
+		}
+		changed := c.hydrationChanged
+		c.hydrateMu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+		}
+		c.hydrateMu.Lock()
+		if ctx.Err() != nil {
+			return false
+		}
+	}
+	c.seasonPlaces++
+	return true
 }

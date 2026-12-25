@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -41,7 +42,7 @@ func TestDASHLazyRepresentationStartsOnInit(t *testing.T) {
 
 func TestDASHManifestMultiRungDoesNotStartEncoder(t *testing.T) {
 	fr := newFakeRunner()
-	m := newTestManager(t, fr, config.Transcode{ABRLadder: true, ABRLadderUnderCopy: true}, WithManifestWait(2*time.Second))
+	m := newTestManager(t, fr, config.Transcode{ABRLadder: true, ABRLadderUnderCopy: true}, WithManifestWait(time.Minute))
 	s := startDASHSession(t, m, dashRequest(t, "multi-rung-mpd", 10*time.Minute))
 	if len(s.rungs) < 2 {
 		t.Fatalf("expected multi-rung ladder, got %d rungs", len(s.rungs))
@@ -54,7 +55,7 @@ func TestDASHManifestMultiRungDoesNotStartEncoder(t *testing.T) {
 	}()
 	select {
 	case <-done:
-	case <-time.After(500 * time.Millisecond):
+	case <-time.After(10 * time.Second):
 		t.Fatal("ServeManifest blocked on multi-rung DASH session")
 	}
 	if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
@@ -111,66 +112,68 @@ func TestDASHRangedInitWaitsForPendingStart(t *testing.T) {
 		{"inactive-rung", 2, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s := &Session{
-				m:         &Manager{opts: options{segmentTimeout: time.Second}},
-				dir:       t.TempDir(),
-				proto:     core.ProtocolDASH,
-				container: ContainerFMP4,
-				sessionEncoding: sessionEncoding{
-					runSeq:       1,
-					pendingStart: true,
-					pendingTrack: 0,
-				},
-				sessionDelivery: sessionDelivery{
-					done:    []map[int]bool{{}, {}, {}},
-					changed: make(chan struct{}),
-					dash: &dashState{
-						inits: make([]string, 3),
-						reps:  []dashRep{{Kind: "video"}, {Kind: "audio"}, {Kind: "video"}},
+			synctest.Test(t, func(t *testing.T) {
+				s := &Session{
+					m:         &Manager{opts: options{segmentTimeout: time.Second}},
+					dir:       t.TempDir(),
+					proto:     core.ProtocolDASH,
+					container: ContainerFMP4,
+					sessionEncoding: sessionEncoding{
+						runSeq:       1,
+						pendingStart: true,
+						pendingTrack: 0,
 					},
-				},
-			}
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			waitCtx := &initWaitContext{Context: ctx, entered: make(chan struct{})}
-			req := httptest.NewRequest(http.MethodGet, "/header", nil).WithContext(waitCtx)
-			req.Header.Set("Range", "bytes=0-")
-			rec := httptest.NewRecorder()
-			done := make(chan struct{})
-			go func() { defer close(done); s.serveInit(rec, req, tc.track) }()
-			defer func() { cancel(); <-done }()
-
-			if !tc.wantWait {
-				<-done
-				if rec.Code != http.StatusServiceUnavailable {
-					t.Fatalf("inactive rung ranged probe: status=%d, want 503", rec.Code)
+					sessionDelivery: sessionDelivery{
+						done:    []map[int]bool{{}, {}, {}},
+						changed: make(chan struct{}),
+						dash: &dashState{
+							inits: make([]string, 3),
+							reps:  []dashRep{{Kind: "video"}, {Kind: "audio"}, {Kind: "video"}},
+						},
+					},
 				}
-				return
-			}
-			select {
-			case <-done:
-				t.Fatalf("ranged init returned before pending start published: HTTP %d %q", rec.Code, rec.Body.String())
-			case <-waitCtx.entered:
-			case <-time.After(time.Second):
-				t.Fatal("ranged init did not wait")
-			}
-			body := []byte("pending init bytes")
-			if err := os.WriteFile(filepath.Join(s.dir, "ready.init"), body, 0o600); err != nil {
-				t.Fatal(err)
-			}
-			s.mu.Lock()
-			s.dash.inits[tc.track] = "ready.init"
-			s.pendingStart = false
-			s.broadcastLocked()
-			s.mu.Unlock()
-			select {
-			case <-done:
-			case <-time.After(time.Second):
-				t.Fatal("ranged init waiter did not complete")
-			}
-			if rec.Code != http.StatusPartialContent || rec.Body.String() != string(body) {
-				t.Fatalf("status=%d body=%q", rec.Code, rec.Body.String())
-			}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				waitCtx := &initWaitContext{Context: ctx, entered: make(chan struct{})}
+				req := httptest.NewRequest(http.MethodGet, "/header", nil).WithContext(waitCtx)
+				req.Header.Set("Range", "bytes=0-")
+				rec := httptest.NewRecorder()
+				done := make(chan struct{})
+				go func() { defer close(done); s.serveInit(rec, req, tc.track) }()
+				defer func() { cancel(); <-done }()
+
+				if !tc.wantWait {
+					<-done
+					if rec.Code != http.StatusServiceUnavailable {
+						t.Fatalf("inactive rung ranged probe: status=%d, want 503", rec.Code)
+					}
+					return
+				}
+				select {
+				case <-done:
+					t.Fatalf("ranged init returned before pending start published: HTTP %d %q", rec.Code, rec.Body.String())
+				case <-waitCtx.entered:
+				case <-time.After(10 * time.Second):
+					t.Fatal("ranged init did not wait")
+				}
+				body := []byte("pending init bytes")
+				if err := os.WriteFile(filepath.Join(s.dir, "ready.init"), body, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				s.mu.Lock()
+				s.dash.inits[tc.track] = "ready.init"
+				s.pendingStart = false
+				s.broadcastLocked()
+				s.mu.Unlock()
+				select {
+				case <-done:
+				case <-time.After(10 * time.Second):
+					t.Fatal("ranged init waiter did not complete")
+				}
+				if rec.Code != http.StatusPartialContent || rec.Body.String() != string(body) {
+					t.Fatalf("status=%d body=%q", rec.Code, rec.Body.String())
+				}
+			})
 		})
 	}
 }

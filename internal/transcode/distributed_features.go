@@ -12,7 +12,7 @@ import (
 // bounded total deadline/output and no retries keep a broken optional feature
 // query from changing the existing standalone startup availability contract.
 func probeDistributedFeatures(ctx context.Context, r Runner, ffmpeg string, f *features) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, hardwareTestLimit(ctx, 15*time.Second))
 	defer cancel()
 	queries := []struct {
 		flag  string
@@ -24,7 +24,7 @@ func probeDistributedFeatures(ctx context.Context, r Runner, ffmpeg string, f *f
 		{"-protocols", parseInputProtocols, &f.inputProtocols},
 	}
 	for _, q := range queries {
-		queryCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+		queryCtx, stop := context.WithTimeout(ctx, hardwareTestLimit(ctx, 3*time.Second))
 		out := &boundedFeatureOutput{}
 		err := r.Run(queryCtx, Command{Path: ffmpeg, Args: []string{"-hide_banner", q.flag}, Stdout: out, Stderr: out})
 		stop()

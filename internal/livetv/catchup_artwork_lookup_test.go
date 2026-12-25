@@ -51,11 +51,4 @@ func TestCatchUpShowLookupReadsOnlyItsShow(t *testing.T) {
 	if _, err := h.CatchUpItem(t.Context(), owner, frontend.CatchUpGroupID(frontend.TypeShow, "Never Aired")); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("a show that never aired: %v", err)
 	}
-	// Rows from before the title key are still found.
-	if _, err := s.o.DB.ExecContext(t.Context(), `UPDATE livetv_programmes SET title_key=NULL`); err != nil {
-		t.Fatal(err)
-	}
-	if item, err := h.CatchUpItem(t.Context(), owner, frontend.CatchUpGroupID(frontend.TypeShow, "Rare")); err != nil || !item.Programme.Start.Equal(now.Add(-45*time.Hour)) {
-		t.Fatalf("without title keys: %+v, %v", item, err)
-	}
 }

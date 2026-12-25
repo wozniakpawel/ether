@@ -777,6 +777,15 @@ func validClearlogo(data []byte) bool {
 	return err == nil && cfg.Width > 0 && cfg.Height > 0 && int64(cfg.Width)*int64(cfg.Height) <= 20_000_000
 }
 
+// clearlogoPath names the picture of a title's logo. TMDB keeps some logos as
+// SVG, which a poster can't be made from, and serves each one as PNG too.
+func clearlogoPath(t *core.Title) string {
+	if svg, ok := strings.CutSuffix(t.LogoPath, ".svg"); ok && strings.HasPrefix(svg, "/") {
+		return svg + ".png"
+	}
+	return t.LogoPath
+}
+
 func (s *Service) loadClearlogo(ctx context.Context, t *core.Title) []byte {
 	if t != nil && t.ManualArtwork&core.ManualLogo != 0 {
 		if data, _, err := s.ownerArtwork(ctx, t, "logo"); err == nil && validClearlogo(data) {
@@ -786,7 +795,7 @@ func (s *Service) loadClearlogo(ctx context.Context, t *core.Title) []byte {
 	if t == nil || t.LogoPath == "" || t.Type == core.TypeEpisode {
 		return nil
 	}
-	raw, _, err := s.metadataImage(ctx, t, t.LogoPath, 500)
+	raw, _, err := s.metadataImage(ctx, t, clearlogoPath(t), 500)
 	if err != nil || !validClearlogo(raw) {
 		return nil
 	}
@@ -828,7 +837,7 @@ func (s *Service) VersionWithReleaseLabel(ctx context.Context, u *core.User, t *
 	p, b := s.Paths(ctx, u, t, lang)
 	ownerStamp := s.OwnerArtworkVersion(ctx, t, studioArtworkKind(t, false))
 	if t.Type == core.TypeEpisode && !cfg.BadgesOnEpisodes() {
-		raw, _ := json.Marshal([]string{s.stillPath(ctx, t), b, t.LogoPath, ownerStamp})
+		raw, _ := json.Marshal([]string{s.stillPath(ctx, t), b, clearlogoPath(t), ownerStamp})
 		hash := sha256.Sum256(raw)
 		return hex.EncodeToString(hash[:8]), ""
 	}
@@ -848,7 +857,7 @@ func (s *Service) VersionWithReleaseLabel(ctx context.Context, u *core.User, t *
 	plan := s.presentation(versionCtx, u, t, cfg, lang)
 	labels := plan.Labels
 	// Viewer identity and unrelated catalogue updates do not change pixels.
-	parts := []any{s.posterVersion(), p, b, t.LogoPath, labels, pixelStyle(cfg, len(labels) > 0), legacyPosterRendererVersion, studioPosterRendererVersion}
+	parts := []any{s.posterVersion(), p, b, clearlogoPath(t), labels, pixelStyle(cfg, len(labels) > 0), legacyPosterRendererVersion, studioPosterRendererVersion}
 	if cfg.UsesStudioCompositor() {
 		parts = append(parts, studioPixelStyle(cfg), plan.Elements)
 		if cfg.StatusFrame.active() {
@@ -1424,7 +1433,7 @@ func (s *Service) Logo(ctx context.Context, t *core.Title) ([]byte, string, erro
 	if s.o.Images == nil {
 		return nil, "", errors.New("artwork unavailable")
 	}
-	return s.metadataImage(ctx, t, t.LogoPath, 500)
+	return s.metadataImage(ctx, t, clearlogoPath(t), 500)
 }
 
 func (s *Service) visible(ctx context.Context, u *core.User, t *core.Title) bool {

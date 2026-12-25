@@ -22,22 +22,23 @@ func TestChannelReadinessInvariants(t *testing.T) {
 	if !ok || sub.Offset(now) != 6*time.Minute {
 		t.Fatalf("short replacement offset: %+v", sub)
 	}
-	checks := 0
-	s := testService(t, Options{Now: func() time.Time { return now }, Availability: availFunc(func(k core.RatingKey) (bool, bool) { checks++; return true, k == item.Key })})
+	stored := map[core.RatingKey]bool{slot.Item.Key: false} // reading these asks nobody
+	s := testService(t, Options{Now: func() time.Time { return now }, Availability: availFunc(func(k core.RatingKey) (bool, bool) { ready, known := stored[k]; return known, ready }),
+		CheckAvailability: func(context.Context, core.RatingKey) (bool, bool) {
+			t.Error("a provider is asked while nobody watches")
+			return true, true
+		}})
 	c := Channel{ID: "c", Items: []Item{slot.Item, item}}
 	future := slot
 	future.Start = now.Add(time.Minute)
 	future.End = future.Start.Add(30 * time.Minute)
 	s.checkReady(context.Background(), slot.Item.Key)
 	s.replaceUnready(c, []Programme{future})
-	if checks != 1 {
-		t.Fatal("unwatched guide queried a provider")
+	if got := s.readyProgrammes(c, []Programme{future}); got[0].Item.Key != future.Item.Key {
+		t.Fatal("a title nobody knows about stands in")
 	}
-	s.checkReady(context.Background(), item.Key)
+	stored[item.Key] = true
 	s.replaceUnready(c, []Programme{future})
-	if checks != 2 {
-		t.Fatal("known guide replacement queried a provider")
-	}
 	guide := s.readyProgrammes(c, []Programme{future})
 	if guide[0].Item.Key != item.Key || guide[0].Start != future.Start || guide[0].End != future.End {
 		t.Fatalf("guide substitution: %+v", guide)

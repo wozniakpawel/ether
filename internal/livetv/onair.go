@@ -185,6 +185,37 @@ func guideSchedule(c Channel, from, until time.Time) []Programme {
 }
 
 func projectGuide(playback []Programme, c Channel, from, until time.Time, insert bool) []Programme {
+	return wholePlaces(guideEntries(playback, c, from, until, insert), c)
+}
+
+// wholePlaces gives a title that is shorter than listed its whole place in the
+// guide, up to the next start, an hour at most. Commercials and the card in the rest
+// of it are no entries of their own.
+func wholePlaces(ps []Programme, c Channel) []Programme {
+	if c.lengths == nil || c.fixedTimes() {
+		return ps
+	}
+	titles := c.titles()
+	out := make([]Programme, 0, len(ps))
+	for _, p := range ps {
+		if n := len(out) - 1; n >= 0 && p.Item.Key == 0 && !strings.HasPrefix(p.Item.Slate, "plugin:") &&
+			out[n].Item.Key != 0 && out[n].BlockID == p.BlockID && out[n].End.Equal(p.Start) {
+			ends := out[n].titleEnd
+			if ends.IsZero() {
+				ends = out[n].End
+			}
+			if listed, ok := titles[out[n].Item.Key]; ok && out[n].Item.DurationMS < listed.DurationMS && p.End.Sub(ends) <= time.Hour {
+				out[n].titleEnd = ends
+				out[n].End = p.End
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func guideEntries(playback []Programme, c Channel, from, until time.Time, insert bool) []Programme {
 	if c.clipDuration == nil || (c.Look == nil && !insert) {
 		return playback
 	}
@@ -378,6 +409,9 @@ func Logline(summary string) string {
 	return summary
 }
 func (s *Service) graphicsChannel(c Channel) Channel {
+	if c.lengths == nil && c.Kind == "virtual" {
+		c.lengths = s.knownChannelLengths(c.ID)
+	}
 
 	if s.o.Graphics != nil {
 		c.clipDuration = s.o.Graphics.Duration

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -242,7 +243,7 @@ func (s *Service) encodeSlate(ctx context.Context, c Channel, p slateProfile) (*
 	}
 	args = append(args, "-f", "hls", "-hls_time", secs, "-hls_list_size", "0", "-hls_segment_type", segType,
 		"-hls_fmp4_init_filename", "init.mp4", "-hls_segment_filename", filepath.Join(dir, name), filepath.Join(dir, "slate.m3u8"))
-	cmd := exec.CommandContext(ctx, ffmpeg, args...)
+	cmd := encguard.Guard(exec.CommandContext(ctx, ffmpeg, args...))
 	cmd.Dir = dir
 	stdin, err := cmd.StdinPipe()
 	if err != nil {

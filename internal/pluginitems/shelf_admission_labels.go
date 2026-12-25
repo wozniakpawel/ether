@@ -1,7 +1,6 @@
 package pluginitems
 
 import (
-	"context"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -27,8 +26,8 @@ func (p shelfLabelProgram) configured() bool {
 	return len(p.Movie)+len(p.Show) != 0
 }
 
-// Store both sides of the global label switch. The first or last tagged
-// title changes which bands readers seek, without rewriting any other item.
+// projection puts an item in the band of its kind (movies 4 and 5, all else 0 and
+// 1), the upper one if it carries one of the labels.
 func (p shelfLabelProgram) projection(d store.Dialect, key string) (string, []any) {
 	if !p.configured() {
 		return "0", nil
@@ -61,36 +60,20 @@ func (p shelfLabelProgram) projection(d store.Dialect, key string) (string, []an
 		showMatch + " THEN 1 ELSE 0 END END", append(movieArgs, showArgs...)
 }
 
-func (s *Service) shelfLabelBands(ctx context.Context, p shelfLabelProgram) ([]int, error) {
-	if !p.configured() {
-		return []int{0}, nil
-	}
-	active := func(labels []string) (string, []any) {
-		if len(labels) == 0 {
-			return "FALSE", nil
-		}
-		return sharefilter.OwnerTagMatchSQL(nil, labels)
-	}
-	movie, movieArgs := active(p.Movie)
-	show, showArgs := active(p.Show)
-	var movieActive, showActive bool
-	if err := s.catalogueReader(ctx).QueryRowContext(ctx, "SELECT "+movie+","+show, append(movieArgs, showArgs...)...).Scan(&movieActive, &showActive); err != nil {
-		return nil, err
-	}
-	bands := make([]int, 0, 4)
-	if !showActive {
-		bands = append(bands, 0)
-	}
+// bands are those that a viewer with these labels may see: only labelled items of a
+// kind that has labels, all of one that has none.
+func (p shelfLabelProgram) bands() []int {
+	band := 0
 	if len(p.Show) > 0 {
-		bands = append(bands, 1)
+		band = 1
 	}
-	if len(p.MovieLevels) > 0 {
-		if !movieActive {
-			bands = append(bands, 4)
-		}
+	bands := []int{band}
+	if p.configured() && len(p.MovieLevels) > 0 {
+		band = 4
 		if len(p.Movie) > 0 {
-			bands = append(bands, 5)
+			band = 5
 		}
+		bands = append(bands, band)
 	}
-	return bands, nil
+	return bands
 }

@@ -165,11 +165,17 @@ func (s *Service) handleTurn(w http.ResponseWriter, r *http.Request) {
 	out.close()
 }
 
+// unattendedTurnLimit ends a turn that may have nobody left to press Stop. It
+// is long enough for a slow model at home.
+const unattendedTurnLimit = 30 * time.Minute
+
 func runDetachedTurn(ctx context.Context, run func(context.Context)) <-chan struct{} {
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		run(context.WithoutCancel(ctx))
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unattendedTurnLimit)
+		defer cancel()
+		run(ctx)
 	}()
 	return finished
 }

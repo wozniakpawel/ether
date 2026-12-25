@@ -177,7 +177,7 @@ func (c *Cache) queueExperience(dir string, body []byte) {
 			c.logger.Warn("save cache playback metadata", "err", err)
 			return
 		}
-		if err := writeFileAtomic(filepath.Join(dir, "experience.json"), body, false); err != nil {
+		if err := writeFileAtomic(filepath.Join(dir, "experience.json"), body); err != nil {
 			c.logger.Warn("save cache playback metadata", "err", err)
 		}
 		return
@@ -202,7 +202,7 @@ func (c *Cache) drainExperience() {
 	for {
 		c.expMu.Lock()
 		batch := c.expPending
-		c.expPending = nil
+		c.expPending, c.expActive = nil, batch
 		if len(batch) == 0 {
 			c.expWriting = false
 			c.expCond.Broadcast()
@@ -215,7 +215,7 @@ func (c *Cache) drainExperience() {
 				c.logger.Warn("save cache playback metadata", "err", err)
 				continue
 			}
-			if err := writeFileAtomic(filepath.Join(dir, "experience.json"), body, false); err != nil {
+			if err := writeFileAtomic(filepath.Join(dir, "experience.json"), body); err != nil {
 				c.logger.Warn("save cache playback metadata", "err", err)
 			}
 		}
@@ -230,17 +230,6 @@ func (c *Cache) closeExperience() {
 	}
 	c.expMu.Lock()
 	c.expClosed = true
-	for c.expWriting {
-		c.expCond.Wait()
-	}
-	c.expMu.Unlock()
-}
-
-func (c *Cache) flushExperience() {
-	if c.expCond == nil {
-		return
-	}
-	c.expMu.Lock()
 	for c.expWriting {
 		c.expCond.Wait()
 	}

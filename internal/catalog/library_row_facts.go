@@ -85,7 +85,7 @@ func (c *Catalog) DeferLibraryRowFacts(ctx context.Context) (context.Context, fu
 			}
 		}
 		for _, unix := range cutoffs {
-			added, err := readAirAddedTimes(ctx, c.metadataReader(ctx), c.airAddedProjection(), showKeys[unix], time.Unix(unix, 0), gen)
+			added, err := c.airAddedTimes(ctx, showKeys[unix], time.Unix(unix, 0), gen)
 			if err != nil {
 				return err
 			}

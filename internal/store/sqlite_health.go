@@ -90,6 +90,50 @@ func OpenSQLitePlanReader(path string, connections int) (*sql.DB, error) {
 // held until all are prepared, so the pool opens distinct connections. No
 // catalogue rows are read.
 func PrimeSQLiteReaders(ctx context.Context, db *sql.DB, count int) error {
+	return withSQLiteReaders(ctx, db, count, func(conn *sql.Conn) error {
+		stmt, err := conn.PrepareContext(ctx, "SELECT name FROM main.sqlite_schema LIMIT 1")
+		if err != nil {
+			return err
+		}
+		return stmt.Close()
+	})
+}
+
+// sqliteKeepEvery is well inside sqliteConnIdleTime.
+const sqliteKeepEvery = 2 * time.Minute
+
+// KeepSQLiteReaders keeps count connections of a reader pool open while nobody asks,
+// until ctx ends. A new connection has to read the schema and the planner statistics
+// before its first statement: 25 ms, but two seconds once the file has left the memory
+// of the system, at the very moment somebody comes back. The schema costs 8 MB a
+// connection. The pages it had read are given back.
+func KeepSQLiteReaders(ctx context.Context, db *sql.DB, count int) {
+	tick := time.NewTicker(sqliteKeepEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return
+		}
+		_ = freshenSQLiteReaders(ctx, db, count)
+	}
+}
+
+func freshenSQLiteReaders(ctx context.Context, db *sql.DB, count int) error {
+	return withSQLiteReaders(ctx, db, count, func(conn *sql.Conn) error {
+		// A statement that runs notices a schema that has changed since.
+		var one int
+		err := conn.QueryRowContext(ctx, "SELECT 1 FROM main.sqlite_schema LIMIT 1").Scan(&one)
+		if err == nil {
+			_, err = conn.ExecContext(ctx, "PRAGMA shrink_memory")
+		}
+		return err
+	})
+}
+
+// withSQLiteReaders runs do on count connections at once.
+func withSQLiteReaders(ctx context.Context, db *sql.DB, count int, do func(*sql.Conn) error) error {
 	readers := make([]*sql.Conn, count)
 	errs := make([]error, count)
 	var wg sync.WaitGroup
@@ -101,12 +145,7 @@ func PrimeSQLiteReaders(ctx context.Context, db *sql.DB, count int) error {
 				return
 			}
 			readers[i] = conn
-			stmt, err := conn.PrepareContext(ctx, "SELECT name FROM main.sqlite_schema LIMIT 1")
-			if err != nil {
-				errs[i] = err
-				return
-			}
-			errs[i] = stmt.Close()
+			errs[i] = do(conn)
 		})
 	}
 	wg.Wait()

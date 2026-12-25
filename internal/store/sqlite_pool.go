@@ -168,14 +168,17 @@ type sqliteConns struct {
 	gate        *writeGate
 	capacity    int
 	suspendMmap atomic.Bool
-
-	mu sync.Mutex
+	mu          sync.Mutex
 	// idle is the connections nobody holds, most recently used last. The
 	// last one is taken first, so a quiet pool keeps few connections warm.
 	idle []*sqliteConn
 	// live counts connections that are open or being opened.
 	live    int
 	waiting list.List // of *connWaiter, next to be served first
+	// opening ends the openings under way that no context of a caller ends
+	// (openBeside). opened is closed when close waits for them and the last has ended.
+	opening map[*connWaiter]context.CancelFunc
+	opened  chan struct{}
 	closed  bool
 
 	waited atomic.Int64 // nanoseconds, like sql.DBStats.WaitDuration
@@ -183,7 +186,19 @@ type sqliteConns struct {
 
 // connWaiter receives a connection, or nil for leave to open one. The
 // channel is closed when the pool is.
-type connWaiter struct{ ready chan *sqliteConn }
+type connWaiter struct {
+	ready   chan *sqliteConn
+	opening bool  // one is being opened for it, so it needs no leave
+	out     bool  // it left the line. Guarded by sqliteConns.mu, as is err
+	err     error // why that one could not be opened
+}
+
+// takeWaiter takes entry out of the line.
+func (p *sqliteConns) takeWaiter(entry *list.Element) *connWaiter {
+	w := p.waiting.Remove(entry).(*connWaiter)
+	w.out = true
+	return w
+}
 
 // errSQLiteClosed reads as database/sql's own error for a closed database.
 var errSQLiteClosed = errors.New("sql: database is closed")
@@ -223,6 +238,9 @@ func (p *sqliteConns) take(ctx context.Context, writer bool) (*sqliteConn, error
 	}
 	if p.live < p.capacity {
 		p.live++
+		if p.live > 1 {
+			return p.openBeside(ctx, writer)
+		}
 		p.mu.Unlock()
 		return p.openOne(ctx)
 	}
@@ -262,8 +280,100 @@ func (p *sqliteConns) take(ctx context.Context, writer bool) (*sqliteConn, error
 				p.drop()
 			}
 		default:
-			p.waiting.Remove(entry)
+			p.takeWaiter(entry)
 			p.mu.Unlock()
+		}
+		return nil, ctx.Err()
+	}
+}
+
+const (
+	// sqliteOpenLimit ends the opening of a connection that nobody waits for any more.
+	sqliteOpenLimit = time.Minute
+	// sqliteOpenEndLimit is how long close waits for openings that were told to end.
+	sqliteOpenEndLimit = 5 * time.Second
+)
+
+// openingEnded is called when the connection opened for w is handed on or closed.
+func (p *sqliteConns) openingEnded(w *connWaiter) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.opening, w)
+	if p.opened != nil && len(p.opening) == 0 {
+		close(p.opened)
+		p.opened = nil
+	}
+}
+
+// openBeside opens a connection, and returns that one or another that comes back before
+// it is open. A new one reads the schema first, some hundred pages one after the other:
+// seconds on a cold disk that others use, while a question takes milliseconds. The new
+// one then serves whoever is next. It is called with p.mu held and the new one counted.
+func (p *sqliteConns) openBeside(ctx context.Context, writer bool) (*sqliteConn, error) {
+	w := &connWaiter{ready: make(chan *sqliteConn, 1), opening: true}
+	var entry *list.Element
+	if writer {
+		entry = p.waiting.PushFront(w)
+	} else {
+		entry = p.waiting.PushBack(w)
+	}
+	openCtx, cancel := context.WithTimeout(context.Background(), sqliteOpenLimit)
+	if p.opening == nil {
+		p.opening = map[*connWaiter]context.CancelFunc{}
+	}
+	p.opening[w] = cancel
+	p.mu.Unlock()
+	censusPoolOpen(ctx)
+	if finish := trackQueryWait(ctx, poolAcquire); finish != nil {
+		defer finish()
+	}
+	go func() {
+		defer p.openingEnded(w)
+		conn, err := p.open(openCtx)
+		cancel()
+		if err != nil {
+			p.mu.Lock()
+			if !w.out {
+				p.takeWaiter(entry)
+				w.err = err
+				close(w.ready)
+			}
+			p.dropLocked()
+			p.mu.Unlock()
+			p.gate.kickReclaim()
+			return
+		}
+		p.mu.Lock()
+		if !w.out {
+			p.takeWaiter(entry).ready <- conn
+			p.mu.Unlock()
+			return
+		}
+		p.mu.Unlock()
+		// While it opened it read the schema: a WAL that this held may be truncated now.
+		_ = p.put(conn, true)
+	}()
+	select {
+	case conn, ok := <-w.ready:
+		if !ok {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if w.err != nil {
+				return nil, w.err
+			}
+			return nil, errSQLiteClosed
+		}
+		return p.ready(ctx, conn)
+	case <-ctx.Done():
+		p.mu.Lock()
+		if !w.out {
+			p.takeWaiter(entry)
+			p.mu.Unlock()
+			return nil, ctx.Err()
+		}
+		p.mu.Unlock()
+		if conn := <-w.ready; conn != nil {
+			_ = p.put(conn, true)
 		}
 		return nil, ctx.Err()
 	}
@@ -319,9 +429,12 @@ func (p *sqliteConns) dropLocked() {
 	if p.closed || p.live >= p.capacity {
 		return
 	}
-	if front := p.waiting.Front(); front != nil {
-		p.live++
-		p.waiting.Remove(front).(*connWaiter).ready <- nil
+	for front := p.waiting.Front(); front != nil; front = front.Next() {
+		if !front.Value.(*connWaiter).opening {
+			p.live++
+			p.takeWaiter(front).ready <- nil
+			return
+		}
 	}
 }
 
@@ -352,7 +465,7 @@ func (p *sqliteConns) takeBack(conn *sqliteConn, keep bool) error {
 		return conn.close()
 	}
 	if front := p.waiting.Front(); front != nil {
-		p.waiting.Remove(front).(*connWaiter).ready <- conn
+		p.takeWaiter(front).ready <- conn
 		p.mu.Unlock()
 		return nil
 	}
@@ -365,7 +478,9 @@ func (p *sqliteConns) takeBack(conn *sqliteConn, keep bool) error {
 	// The longest idle connections are first. Close those nobody has
 	// needed for sqliteConnIdleTime, as database/sql's idle cleaner did.
 	var quiet []*sqliteConn
-	for len(p.idle) > 1 && now.Sub(p.idle[0].idleSince) >= sqliteConnIdleTime {
+	// A few stay: a page asks several questions at once, and each new
+	// connection reads the schema before its first (KeepSQLiteReaders).
+	for len(p.idle) > sqliteKeptConns && now.Sub(p.idle[0].idleSince) >= sqliteConnIdleTime {
 		quiet = append(quiet, p.idle[0])
 		p.idle[0] = nil
 		p.idle = p.idle[1:]
@@ -410,8 +525,9 @@ func (p *sqliteConns) isClosed() bool {
 	return p.closed
 }
 
-// close ends the pool. Idle connections are closed before it returns; one
-// that is still in use is closed when its checkout is.
+// close ends the pool. Idle connections and those being opened are closed before
+// it returns, because the caller may replace or delete the file next; one that is
+// still in use is closed when its checkout is.
 func (p *sqliteConns) close() error {
 	defer p.gate.kickReclaim()
 	p.mu.Lock()
@@ -420,16 +536,32 @@ func (p *sqliteConns) close() error {
 		return nil
 	}
 	p.closed = true
+	var opened chan struct{}
+	if len(p.opening) > 0 {
+		opened = make(chan struct{})
+		p.opened = opened
+	}
+	for _, stop := range p.opening {
+		stop()
+	}
 	idle := p.idle
 	p.idle = nil
 	p.live -= len(idle)
 	for front := p.waiting.Front(); front != nil; front = p.waiting.Front() {
-		close(p.waiting.Remove(front).(*connWaiter).ready)
+		close(p.takeWaiter(front).ready)
 	}
 	p.mu.Unlock()
 	var err error
 	for _, conn := range idle {
 		err = errors.Join(err, conn.closeNative())
+	}
+	if opened != nil {
+		limit := time.NewTimer(sqliteOpenEndLimit)
+		defer limit.Stop()
+		select {
+		case <-opened:
+		case <-limit.C:
+		}
 	}
 	return err
 }

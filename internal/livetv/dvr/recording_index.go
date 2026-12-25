@@ -2,6 +2,7 @@ package dvr
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"time"
 
@@ -121,6 +122,92 @@ CREATE TRIGGER livetv_dvr_recording_correct AFTER UPDATE ON livetv_dvr_recording
 WHEN (`+finishedUpdate+` AND (`+hintsChanged+` OR (OLD.data::jsonb->'programme') IS DISTINCT FROM (NEW.data::jsonb->'programme')))
 EXECUTE FUNCTION livetv_dvr_recording_correct();`+
 		requeue("(data::jsonb->'programme'->>'episode')::bigint", "(data::jsonb->'programme'->>'season')::bigint", "data::jsonb->'programme'->>'mediaType'"))
+
+	// The libraries hold the guide's genres since version 12. A recording made
+	// before has them in its own record, so it goes through the queue once more.
+	store.Register(component, 12, store.BackfillPending(recordingRequeue))
+	store.RegisterBackfill(recordingRequeue, component, 12, requeueRecordings(false), requeueRecordings(true))
+	// Until it is through, viewers with a blocked genre see no recording.
+	store.RegisterOnlineFirst(recordingRequeue, 1)
+	// A backup may come from before that, or from the middle of it.
+	store.RegisterRestore(recordingRequeue, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		return func(ctx context.Context, tx *sql.Tx) error {
+			if !store.RestoreImportedTable(ctx, "livetv_dvr_recordings") {
+				return nil
+			}
+			chunk := requeueRecordings(store.RestoreDialect(ctx) == store.Postgres)
+			for cursor, done := "", false; !done; {
+				var err error
+				if cursor, done, err = chunk(ctx, tx, cursor); err != nil {
+					return err
+				}
+			}
+			return nil
+		}, nil
+	})
+}
+
+const recordingRequeue = "livetv_dvr_recording_genres"
+
+func (s *Store) requeued(ctx context.Context) (done bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE component=? AND version=1)`, recordingRequeue).Scan(&done)
+	return done, err
+}
+
+// GenresUnknown says which recordings are in the libraries without the genres
+// their own record has: every one while the update queues them, and then those
+// that still wait. More than most of them count as every one.
+func (s *Store) GenresUnknown(ctx context.Context, most int) (ids []string, all bool, err error) {
+	queued, err := s.requeued(ctx)
+	if err != nil || !queued {
+		return nil, true, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM livetv_dvr_projection ORDER BY id LIMIT ?`, most+1)
+	if err != nil {
+		return nil, true, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, true, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil || len(ids) > most {
+		return nil, true, err
+	}
+	return ids, false, nil
+}
+
+// ProjectionLeft counts the queued changes, and says whether the update still
+// queues recordings.
+func (s *Store) ProjectionLeft(ctx context.Context) (left int, queueing bool, err error) {
+	queued, err := s.requeued(ctx)
+	if err != nil {
+		return 0, true, err
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM livetv_dvr_projection`).Scan(&left)
+	return left, !queued, err
+}
+
+// requeueRecordings queues the next finished recordings, by ID, for the libraries.
+func requeueRecordings(postgres bool) store.BackfillChunk {
+	return func(ctx context.Context, tx *sql.Tx, after string) (string, bool, error) {
+		var last sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT MAX(id) FROM (SELECT id FROM livetv_dvr_recordings WHERE id>? ORDER BY id LIMIT ?) page`,
+			after, store.ChunkRows(ctx, 500)).Scan(&last); err != nil || !last.Valid {
+			return after, true, err
+		}
+		lock := ""
+		if postgres {
+			lock = " FOR SHARE" // a recording deleted meanwhile must not come back
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO livetv_dvr_projection(id,data,deleted)
+SELECT id,data,0 FROM livetv_dvr_recordings WHERE id>? AND id<=? AND status IN ('completed','partial')`+lock+`
+ON CONFLICT(id) DO NOTHING`, after, last.String)
+		return last.String, false, err
+	}
 }
 
 // ProjectionBatchSize is the maximum number of queued library changes read at once.
@@ -128,13 +215,16 @@ const ProjectionBatchSize = 64
 
 // Projection records a change to apply to the playback libraries.
 type Projection struct {
+	ID        string
+	Err       error // the queued record cannot be read
 	Recording Recording
 	Revision  int64
 	Deleted   bool
 }
 
-func (s *Store) PendingProjection(ctx context.Context) ([]Projection, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT revision,data,deleted FROM livetv_dvr_projection ORDER BY id LIMIT ?`, ProjectionBatchSize)
+// PendingProjection returns the queued changes after a recording's ID.
+func (s *Store) PendingProjection(ctx context.Context, after string) ([]Projection, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,revision,data,deleted FROM livetv_dvr_projection WHERE id>? ORDER BY id LIMIT ?`, after, ProjectionBatchSize)
 	if err != nil {
 		return nil, err
 	}
@@ -144,12 +234,10 @@ func (s *Store) PendingProjection(ctx context.Context) ([]Projection, error) {
 		var p Projection
 		var raw string
 		var deleted int
-		if err := rows.Scan(&p.Revision, &raw, &deleted); err != nil {
+		if err := rows.Scan(&p.ID, &p.Revision, &raw, &deleted); err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(raw), &p.Recording); err != nil {
-			return nil, err
-		}
+		p.Err = json.Unmarshal([]byte(raw), &p.Recording)
 		p.Deleted = deleted != 0
 		out = append(out, p)
 	}
@@ -157,7 +245,7 @@ func (s *Store) PendingProjection(ctx context.Context) ([]Projection, error) {
 }
 
 func (s *Store) AckProjection(ctx context.Context, p Projection) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM livetv_dvr_projection WHERE id=? AND revision=? AND deleted=?`, p.Recording.ID, p.Revision, boolInt(p.Deleted))
+	_, err := s.db.ExecContext(ctx, `DELETE FROM livetv_dvr_projection WHERE id=? AND revision=? AND deleted=?`, p.ID, p.Revision, boolInt(p.Deleted))
 	return err
 }
 

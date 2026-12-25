@@ -18,6 +18,7 @@ const (
 	watchProgress   watchActionKind = "progress"
 	watchScrobble   watchActionKind = "scrobble"
 	watchUnscrobble watchActionKind = "unscrobble"
+	watchTouch      watchActionKind = "touch" // the show and season above a mark in Plex
 )
 
 // progressWrite is one watch action. before links to the earlier actions
@@ -35,6 +36,7 @@ type progressWrite struct {
 	skipResume       bool
 	discAuthored     bool
 	publishLocalMark bool
+	plexTree         bool // a mark from Plex, whose history lists films only
 	offline          *frontend.OfflineProgress
 	offlineResult    *frontend.TimelinePersistenceResult
 }
@@ -147,6 +149,17 @@ func terminalOrigin(w progressWrite) Origin {
 }
 
 func mergePendingWatch(old, w progressWrite, resumeAfter time.Duration) (progressWrite, bool) {
+	if w.kind == watchTouch {
+		// It adds the time of the last view to whatever was marked before.
+		if !w.at.After(old.at) {
+			w.at = old.at.Add(time.Nanosecond)
+		}
+		w.before = &old
+		if old.kind == watchTouch {
+			w.before = old.before
+		}
+		return w, true
+	}
 	if !w.manual() && w.state != "progress" && w.duration <= 0 {
 		w.duration = old.duration
 	}
@@ -264,8 +277,13 @@ func reduceWatchAction(cur *row, w progressWrite, now time.Time, resumeAfter tim
 			reading.UpdatedAt = now
 			cur.ws.Reading = &reading
 		}
+	case watchTouch:
+		cur.ws.LastViewedAt = now
 	case watchUnscrobble:
 		applyWatchTransition(cur, unwatch, 0, 0)
+		if w.plexTree {
+			cur.ws.LastViewedAt = time.Time{}
+		}
 		cur.ws.Reading = nil
 		cur.recordReadingAction(now)
 	default:
@@ -475,6 +493,15 @@ func (s *State) applyWatchChainLocked(ctx context.Context, k progressKey, w prog
 		case watchScrobble, watchUnscrobble:
 			actx = context.WithValue(actx, historyScrobbleKey{}, action.kind == watchScrobble)
 			change = s.markChange(actx, k.user, action)
+		case watchTouch:
+			change = func(cur *row, now time.Time) (bool, bool, []Event) {
+				if watchWriteStale(actx, now, cur.watchAt) {
+					cur.skipSave = true
+					return false, false, nil
+				}
+				reduceWatchAction(cur, action, now, 0)
+				return false, false, nil
+			}
 		default:
 			actx = context.WithValue(actx, historyScrobbleKey{}, false)
 			action.skipResume = action.skipResume || s.shouldSkipResume(actx, k.key)

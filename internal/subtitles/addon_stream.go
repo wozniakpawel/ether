@@ -176,7 +176,7 @@ func readAddonSubtitle(client *http.Client, req *http.Request) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, core.ErrNotAvailable
+		return nil, refusedResponse(core.ErrNotAvailable, resp, time.Now())
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSubtitleBytes+1))
 	if err != nil || len(data) > maxSubtitleBytes {

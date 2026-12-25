@@ -63,6 +63,7 @@ type hardwareCacheResult struct {
 	FFmpeg, FFprobe, DoviTool string
 	Version, Family, Reason   string
 	Unavailable, Invalidated  bool
+	Unsettled                 bool // use it, and detect again at the next start
 	Devices                   []cachedHardwareDevice
 }
 
@@ -198,7 +199,7 @@ func (m *Manager) restoreHardware(path *hardwareState, cfg config.Transcode, f f
 	st := states[0]
 	st.reason, st.configuredEncoderFamily = record.Reason, record.Family
 	st.videoEncoderUnavailable = record.Unavailable && !cfg.VideoEncodeBlocked()
-	st.alternatives = states[1:]
+	st.alternatives, st.unsettled = states[1:], record.Unsettled
 	return st, hardwareInputKeys{full: key, compatible: record.Compatibility}
 }
 
@@ -207,7 +208,7 @@ func (m *Manager) writeHardwareCache(st *hardwareState, keys hardwareInputKeys) 
 		return false
 	}
 	record := hardwareCacheResult{FFmpeg: st.ffmpeg, FFprobe: st.ffprobe, DoviTool: st.doviTool, Version: st.version,
-		Reason: st.reason, Family: st.configuredEncoderFamily, Unavailable: st.videoEncoderUnavailable, Compatibility: keys.compatible}
+		Reason: st.reason, Family: st.configuredEncoderFamily, Unavailable: st.videoEncoderUnavailable, Unsettled: st.unsettled, Compatibility: keys.compatible}
 	for _, device := range st.devices() {
 		hw := device.hw
 		entry := cachedHardwareDevice{Hardware: hw, VAAPIDeinterlace: hw.VAAPIDeinterlace, VAAPIMain10Scale: hw.VAAPIMain10Scale,
@@ -311,7 +312,9 @@ func hardwareLibraryIdentity(ffmpeg string) ([]string, error) {
 					continue
 				}
 				if err != nil {
-					return nil, err
+					// One file that cannot be read is a fact like any other.
+					entries = append(entries, err.Error())
+					continue
 				}
 				target, _ := filepath.EvalSymlinks(path)
 				entries = append(entries, fmt.Sprintf("%s:%s:%d:%d", path, target, st.Size(), st.ModTime().UnixNano()))

@@ -273,6 +273,9 @@ func (pass *resolvePass) settleEmptySlate() passAnswer {
 			return answered(nil, pass.failed(pass.ctx.Err()))
 		}
 		err := emptyCandidateError(pass.profile.Name, pass.results, pass.trace.Candidates)
+		if limit := channelLimitError(&pass.trace); limit != nil {
+			err = fmt.Errorf("%w: %w", core.ErrNotAvailable, limit)
+		}
 		pass.trace.Err = err.Error()
 		return answered(nil, pass.failed(err))
 	}

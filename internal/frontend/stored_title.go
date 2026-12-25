@@ -47,6 +47,12 @@ type StoredTitlePreloader interface {
 	PreloadStored(context.Context, []RatingKey)
 }
 
+// StoredTitleKeys tells which titles are stored, under their own key or that of
+// the title they were merged into. It reads nothing else of them.
+type StoredTitleKeys interface {
+	StoredTitleKeys(context.Context, []RatingKey) (map[RatingKey]bool, error)
+}
+
 // CachedTitleReader reads one mirrored title without triggering a provider refresh.
 type CachedTitleReader interface {
 	CachedGet(context.Context, RatingKey) (*Title, error)

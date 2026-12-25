@@ -114,6 +114,19 @@ func (s *Service) readPolicyFacts(ctx context.Context, p Policy, titles []core.T
 			return facts
 		}
 	}
+	if s.pluginAncestors != nil && len(p.BlockedGenres) > 0 {
+		plugin := slices.DeleteFunc(slices.Clone(keys), func(key core.RatingKey) bool { return !key.IsPluginKey() })
+		if len(plugin) > 0 {
+			below, err := s.pluginAncestors(ctx, plugin, p.BlockedGenres)
+			if err != nil {
+				facts.failed = true
+				return facts
+			}
+			for key := range below {
+				facts.blocked[key] = true
+			}
+		}
+	}
 	for _, key := range keys {
 		memo.blocked[key] = facts.blocked[key]
 	}

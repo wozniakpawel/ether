@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -127,6 +128,26 @@ func TestPreloadedChannelUsesNormalOpenAndKeepsColdSource(t *testing.T) {
 	if err != nil || preparedAgain.ID != cold.ID || preparedAgain.SourceReleaseID() != ordinary.ID {
 		t.Fatalf("ordinary recovery reused an early source: %v, %v", preparedAgain, err)
 	}
+}
+
+// A file larger than its listing is refused with the limit it needs, and opens
+// with that one.
+func TestChannelLearnsTheRealSizeOfACopy(t *testing.T) {
+	file := mkv("larger", 4_000_000_000, 90*time.Minute)
+	h := newHarness(t, []*fakeRelease{file}, []string{file.ID})
+	caps := defaultCaps("channel-input")
+	caps.BroadcastBitrateKbps, caps.BroadcastLastResort = 3000, true
+	_, err := h.m.PrepareChannel(t.Context(), owner, movieKey, caps, "broadcast-size-test")
+	var limit *core.ChannelSourceLimitError
+	if !errors.Is(err, core.ErrNotAvailable) || !errors.As(err, &limit) {
+		t.Fatalf("a file over the limit: %v", err)
+	}
+	caps.BroadcastBitrateKbps = limit.NeedsKbps
+	ps, err := h.m.PrepareChannel(t.Context(), owner, movieKey, caps, "broadcast-size-test")
+	if err != nil {
+		t.Fatalf("with the limit it needs, %d: %v", limit.NeedsKbps, err)
+	}
+	h.m.Stop(ps.ID)
 }
 
 type readyUHDTestResolver struct {

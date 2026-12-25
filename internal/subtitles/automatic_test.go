@@ -172,7 +172,7 @@ func TestAutomaticDownloadCacheAndManualVeto(t *testing.T) {
 	}
 }
 
-func TestAutomaticUnknownOutcomeNeverRetriesAndManualStillWorks(t *testing.T) {
+func TestAutomaticQuotaRestsAndManualStillWorks(t *testing.T) {
 	ctx := context.Background()
 	f := newOSFake(t)
 	f.quota = true
@@ -193,7 +193,7 @@ func TestAutomaticUnknownOutcomeNeverRetriesAndManualStillWorks(t *testing.T) {
 		t.Fatal("quota retried", f.downloads.Load())
 	}
 	status, err := budget.Status(ctx, p.Viewer, p.Title.Key, "de")
-	if err != nil || !status.Spent {
+	if err != nil || status.Spent || status.Status != "quota" || time.Until(status.RetryAt) < 5*time.Hour {
 		t.Fatal(status, err)
 	}
 	// Manual search stays available even while the automatic provider pause is active.

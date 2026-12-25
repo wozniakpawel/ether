@@ -205,7 +205,8 @@ func (s *Service) measureVideo(ctx context.Context, input core.VideoLoudnessInpu
 	server := &http.Server{
 		BaseContext: func(net.Listener) context.Context { return ctx },
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			reader := videoAnalysisReader{core.WithReadOrigin(req.Context(), "loudness", "measure watched title "+input.Key.String()), src}
+			reader := &videoAnalysisReader{ctx: core.WithUnattendedMedia(core.WithReadOrigin(req.Context(), "loudness", "measure watched title "+input.Key.String())),
+				src: src, size: input.Size}
 			http.ServeContent(w, req, src.Name(), time.Time{}, io.NewSectionReader(reader, 0, input.Size))
 		}),
 	}
@@ -219,22 +220,74 @@ func (s *Service) measureVideo(ctx context.Context, input core.VideoLoudnessInpu
 		_ = server.Shutdown(context.Background())
 		<-done
 	}()
-	r, err := analyzeInput(ctx, s.o.FFmpeg(), "http://"+listener.Addr().String()+"/media", "0:"+strconv.Itoa(input.Stream), nil, 15*time.Minute)
+	r, err := analyzeInput(ctx, s.o.FFmpeg(), "http://"+listener.Addr().String()+"/media", "0:"+strconv.Itoa(input.Stream), nil, videoTimeLimit)
 	if err == nil && !core.ReachedWatchedThreshold(time.Duration(r.DurationMs)*time.Millisecond, input.Duration) {
 		return Result{}, io.ErrUnexpectedEOF
 	}
 	return r, err
 }
 
+// Debrid download hosts count requests, not bytes. One read here is one
+// request, so it covers as much as playback's own reading ahead.
+const videoReadSize = 8 << 20
+
+// videoTimeLimit is enough for a large film at the spacing debrid keeps
+// between background reads.
+const videoTimeLimit = time.Hour
+
+// videoAnalysisReader reads a file front to back in large pieces. It serves
+// one request of the analysis.
 type videoAnalysisReader struct {
-	ctx context.Context
-	src core.MediaSource
+	ctx  context.Context
+	src  core.MediaSource
+	size int64
+
+	piece []byte
+	from  int64
 }
 
-func (r videoAnalysisReader) ReadAt(p []byte, off int64) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
+func (r *videoAnalysisReader) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 || off >= r.size {
+		return 0, io.EOF
 	}
+	if off < r.from || off >= r.from+int64(len(r.piece)) {
+		if err := r.fill(off); err != nil {
+			return 0, err
+		}
+	}
+	n := copy(p, r.piece[off-r.from:])
+	if n < len(p) {
+		if off+int64(n) >= r.size {
+			return n, io.EOF
+		}
+		more, err := r.ReadAt(p[n:], off+int64(n))
+		return n + more, err
+	}
+	return n, nil
+}
+
+func (r *videoAnalysisReader) fill(off int64) error {
+	if err := r.ctx.Err(); err != nil {
+		return err
+	}
+	// The analysis reads a file's header and index in small steps first.
+	size := int64(videoReadSize)
+	if r.piece == nil {
+		size = videoReadSize / 16
+	}
+	buf := make([]byte, min(size, r.size-off))
+	n, err := r.read(buf, off)
+	if n == 0 && err == nil {
+		err = io.ErrNoProgress
+	}
+	if err != nil && (n == 0 || !errors.Is(err, io.EOF)) {
+		return err
+	}
+	r.piece, r.from = buf[:n], off
+	return nil
+}
+
+func (r *videoAnalysisReader) read(p []byte, off int64) (int, error) {
 	if src, ok := r.src.(core.PrefetchReaderAt); ok {
 		return src.ReadAtPrefetchContext(r.ctx, p, off)
 	}

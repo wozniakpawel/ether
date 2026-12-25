@@ -40,7 +40,7 @@ func SearchContainerName(value string) string {
 func (s *Service) StoredContainerSearchRanks(ctx context.Context, q SearchQuery, policy TitleRankPolicy,
 	titles core.StoredPluginSearchRank, levels []string, resumable bool,
 ) (core.StoredPluginSearchRank, error) {
-	policy.TitleGenresIndexed = s.titleGenresIndexed(ctx)
+	policy.TitleGenresIndexed, policy.GenresUnknown = s.titleGenresIndexed(ctx), s.genresUnknownIn(ctx, policy.Decl.Key)
 	wanted := SearchContainerName(q.Query)
 	if len(levels) == 0 || titles.SQL == "" || wanted == "" {
 		return core.StoredPluginSearchRank{}, nil

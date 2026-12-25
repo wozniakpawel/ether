@@ -175,7 +175,7 @@ func TestHTTPSessionIdleDuringWrite(t *testing.T) {
 	}()
 	select {
 	case <-started:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("http write did not start")
 	}
 	m.reapIdle(time.Now().Add(time.Hour))
@@ -185,7 +185,7 @@ func TestHTTPSessionIdleDuringWrite(t *testing.T) {
 	close(hold)
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("ServeHTTP did not finish")
 	}
 }

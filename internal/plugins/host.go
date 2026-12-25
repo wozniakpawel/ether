@@ -310,9 +310,15 @@ func (h *host) SecretDelete(ctx context.Context, name string) error {
 
 var errIndexerNetwork = fmt.Errorf("%w: configured indexers must use the indexer host API (sources.resolve with kind nzb_request)", ErrPermissionDenied)
 
-// CheckIndexerNetwork rejects a plugin network request to a configured indexer.
-func (m *Manager) CheckIndexerNetwork(hostName string) error {
-	if m.deps.IsIndexerHost != nil && m.deps.IsIndexerHost(hostName) {
+// CheckIndexerURL rejects a plugin network request to a configured indexer.
+func (m *Manager) CheckIndexerURL(u *url.URL) error {
+	return m.checkIndexerNetwork(u.Hostname(), safefetch.URLPort(u))
+}
+
+// checkIndexerNetwork is CheckIndexerURL for an address; without a port the whole
+// host is refused.
+func (m *Manager) checkIndexerNetwork(hostName, port string) error {
+	if m.deps.IsIndexerHost != nil && m.deps.IsIndexerHost(hostName, port) {
 		return errIndexerNetwork
 	}
 	return nil
@@ -321,7 +327,7 @@ func (m *Manager) CheckIndexerNetwork(hostName string) error {
 // AllowNetworkHost reports whether pluginID is enabled, still holds its
 // network grant, and declared hostName in permissions.network.
 func (m *Manager) AllowNetworkHost(ctx context.Context, pluginID, hostName string) bool {
-	if m.CheckIndexerNetwork(hostName) != nil {
+	if m.checkIndexerNetwork(hostName, "") != nil {
 		return false
 	}
 	h := &host{m: m, plugin: pluginID}
@@ -380,7 +386,7 @@ func (m *Manager) ArtworkNetworkPolicy(ctx context.Context, pluginID, artworkURL
 	}
 	signed := HasQuerySecret(artworkURL)
 	return string(scope), func(ctx context.Context, u *url.URL) (context.Context, error) {
-		if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || m.CheckIndexerNetwork(u.Hostname()) != nil {
+		if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") || m.CheckIndexerURL(u) != nil {
 			return ctx, ErrPermissionDenied
 		}
 		ctx = safefetch.WithoutMediaURLPolicy(ctx)
@@ -453,7 +459,7 @@ func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string,
 		}
 	}
 	blocked := &liveStreamNetworkError{Host: urlHostPortDisplay(&declaredURL)}
-	if g.revoked("network") || m.CheckIndexerNetwork(hostname) != nil {
+	if g.revoked("network") || m.CheckIndexerURL(&declaredURL) != nil {
 		return ctx, false, blocked
 	}
 	ctx = safefetch.WithoutMediaURLPolicy(ctx)
@@ -644,7 +650,7 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") {
 		return nil, fmt.Errorf("%w: bad url", ErrPermissionDenied)
 	}
-	if err := h.m.CheckIndexerNetwork(u.Hostname()); err != nil {
+	if err := h.m.CheckIndexerURL(u); err != nil {
 		return nil, err
 	}
 	if g.revoked("network") {
@@ -781,7 +787,7 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 			!safefetch.SameOrigin(initial.URL.String(), next.URL.String()) {
 			return fmt.Errorf("%w: the file address changed to another share", safefetch.ErrBlocked)
 		}
-		if err := h.m.CheckIndexerNetwork(next.URL.Hostname()); err != nil {
+		if err := h.m.CheckIndexerURL(next.URL); err != nil {
 			return err
 		}
 		redirectHeaders.Apply(next)

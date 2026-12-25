@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -44,7 +46,7 @@ func airAddedArgs(now time.Time) []any {
 // Missing, unknown and future dates are omitted. A later aired episode
 // replaces a series or season premiere; an unaired episode does not.
 func (c *Catalog) CachedAddedTimes(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]time.Time, error) {
-	return readAirAddedTimes(ctx, c.metadataReader(ctx), c.airAddedProjection(), keys, c.now(), c.WriteGeneration())
+	return c.airAddedTimes(ctx, keys, c.now(), c.WriteGeneration())
 }
 
 type airAddedMemo struct {
@@ -183,7 +185,7 @@ func applyAirAddedTimes(ctx context.Context, db *sql.DB, items []core.Title, now
 
 func (c *Catalog) applyAirAddedTimes(ctx context.Context, items []core.Title, now time.Time, generation ...uint64) error {
 	return projectAirAddedTimes(items, now, func(keys []core.RatingKey) (map[core.RatingKey]time.Time, error) {
-		return readAirAddedTimes(ctx, c.metadataReader(ctx), c.airAddedProjection(), keys, now, generation...)
+		return c.airAddedTimes(ctx, keys, now, generation...)
 	})
 }
 
@@ -211,4 +213,41 @@ func projectAirAddedTimes(items []core.Title, now time.Time, read func([]core.Ra
 		}
 	}
 	return nil
+}
+
+// airAddedTimes reads the dates of keys. That of a show with an aired episode is
+// known from what pages share about its episodes.
+func (c *Catalog) airAddedTimes(ctx context.Context, keys []core.RatingKey, now time.Time, generation ...uint64) (map[core.RatingKey]time.Time, error) {
+	aired, rest, err := c.showAddedTimes(ctx, keys, now)
+	if err != nil {
+		return nil, err
+	}
+	times, err := readAirAddedTimes(ctx, c.metadataReader(ctx), c.airAddedProjection(), rest, now, generation...)
+	if err != nil {
+		return nil, err
+	}
+	maps.Copy(aired, times)
+	return aired, nil
+}
+
+// showAddedTimes is the part of airAddedTimes that reads no dates, and the keys
+// it does not know.
+func (c *Catalog) showAddedTimes(ctx context.Context, keys []core.RatingKey, now time.Time) (aired map[core.RatingKey]time.Time, rest []core.RatingKey, err error) {
+	var shows []core.RatingKey
+	for _, key := range keys {
+		if key.Kind() == core.KindShow {
+			shows = append(shows, key)
+		}
+	}
+	facts, err := c.showEpisodeFacts(ctx, now, shows)
+	if err != nil {
+		return nil, nil, err
+	}
+	aired = make(map[core.RatingKey]time.Time, len(shows))
+	for show, e := range facts {
+		if e.latest != 0 {
+			aired[show] = time.Unix(e.latest, 0).UTC()
+		}
+	}
+	return aired, slices.DeleteFunc(slices.Clone(keys), func(key core.RatingKey) bool { _, ok := aired[key]; return ok }), nil
 }

@@ -51,10 +51,7 @@ type homeUpgradeRoute struct {
 	header     http.Header
 }
 
-const (
-	jellyfinLegacyViews  = "jellyfin-legacy-views"
-	jellyfinBoundedViews = "jellyfin-bounded-views"
-)
+const jellyfinLegacyViews = "jellyfin-legacy-views"
 
 type homeUpgradeRead struct {
 	code       int
@@ -258,7 +255,6 @@ func newHomeUpgradeFixture(t *testing.T, scale int, opts homeUpgradeFixtureOptio
 		{"plex", "/hubs/sections/2?count=12&includeMeta=1&excludeFields=summary", a.Handler(), plex},
 		{"vela", "/vela/v0/bootstrap", a.Handler(), vela},
 		{jellyfinLegacyViews, "/Users/" + uid + "/Views", jf.Handler(), emby},
-		{jellyfinBoundedViews, "/Users/" + uid + "/Views", homeResponseHandler("jellyfin", jf.Handler(), false), emby},
 		{"jellyfin", "/Users/" + uid + "/Items/Latest?Limit=16", jf.Handler(), emby},
 		{"jellyfin", "/Shows/NextUp?UserId=" + uid + "&Limit=24", jf.Handler(), emby},
 	}
@@ -309,8 +305,7 @@ func (f *homeUpgradeFixture) read(t *testing.T, route homeUpgradeRoute) homeUpgr
 	started := time.Now()
 	route.h.ServeHTTP(w, r)
 	took := time.Since(started)
-	partial := w.Header().Get("X-Ether-Home-Partial") != "" ||
-		route.name == jellyfinBoundedViews && strings.Contains(w.Header().Get("Cache-Control"), "no-store")
+	partial := w.Header().Get("X-Ether-Home-Partial") != ""
 	out := homeUpgradeRead{code: w.Code, partial: partial, stmts: qs.Queries(), rows: qs.Rows(),
 		cacheHit: cacheHit.Load(), body: w.Body.Bytes(), statements: qs.Statements(), pageCosts: map[string]int64{}, took: took}
 	for q, c := range store.SQLiteWork(f.path) {

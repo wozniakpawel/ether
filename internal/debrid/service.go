@@ -80,7 +80,7 @@ type Options struct {
 	// DirectGuard guards direct HTTP stream requests (tests map fake public
 	// hosts onto local servers); nil uses a zero safefetch.Guard.
 	DirectGuard   *safefetch.Guard
-	IsIndexerHost func(string) bool
+	IsIndexerHost func(host, port string) bool
 	// OnChange is notified when provider configuration or breaker state changes.
 	OnChange func()
 	// Events receives non-blocking provider.* domain events when set.

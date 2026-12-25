@@ -20,6 +20,7 @@ type SourceTrackRequest struct {
 	SourceRevision, PlayID                     string
 	RequestedAt, SourceOpenedAt                time.Time
 	BackgroundUntil                            time.Time // optional wait for a detached detail observer
+	AtStart                                    bool      // a Play that asks for no answer yet; RequestedAt implies it
 	ManualSubtitle, SuppressAutomaticSelection bool
 }
 

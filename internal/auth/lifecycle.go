@@ -319,7 +319,7 @@ func (s *Service) changeViewer(ctx context.Context, cfg *config.Store, fromID, i
 	} else {
 		reloadErr = s.reload(postCtx)
 	}
-	s.gen.Add(1)
+	s.accessChanged()
 	notifyViewerParticipants(postCtx, participants, change)
 	s.invalMu.Lock()
 	viewerInval := s.viewerInval

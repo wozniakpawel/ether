@@ -215,7 +215,7 @@ func (l *Local) Authenticate(ctx context.Context, username, password string) (vi
 	err = l.db.QueryRowContext(ctx, `SELECT l.viewer_id,l.id,l.password_hash FROM identity_links l JOIN auth_users u ON u.id=l.viewer_id WHERE l.provider='local' AND l.subject=? AND u.active=1 AND u.origin NOT IN ('dlna_guest','sign_in')`, username).Scan(&viewerID, &identityID, &hash)
 	missing := errors.Is(err, sql.ErrNoRows)
 	if err != nil && !missing {
-		return 0, 0, err
+		return 0, 0, notJudged(err)
 	}
 	if missing {
 		hash = dummyPasswordHash

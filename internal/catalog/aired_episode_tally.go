@@ -43,6 +43,14 @@ func (c *Catalog) AiredEpisodeTallies(ctx context.Context, userID int64, shows [
 		if err != nil {
 			return nil, err
 		}
+		if settle >= asOf && len(named) == 0 {
+			if keys, err = c.sharedEpisodeTallies(ctx, userID, asOf, keys, chosen, out); err != nil {
+				return nil, err
+			}
+			if len(keys) == 0 {
+				return out, nil
+			}
+		}
 		query, args, err := c.airedEpisodeTallyQuery(ctx, keys, chosen, userID, asOf, settle, named)
 		if err != nil {
 			return nil, err
@@ -79,6 +87,40 @@ func (c *Catalog) AiredEpisodeTallies(ctx context.Context, userID int64, shows [
 		}
 	}
 	return out, nil
+}
+
+// sharedEpisodeTallies fills out for the shows in the catalogue's own order from
+// what all viewers share, and returns the others: another order has other
+// seasons, and its own dates.
+func (c *Catalog) sharedEpisodeTallies(ctx context.Context, userID, asOf int64, shows []core.RatingKey, chosen map[core.RatingKey]showOrder, out map[core.RatingKey]core.AiredEpisodeTally) (rest []core.RatingKey, err error) {
+	var own []core.RatingKey
+	for _, show := range shows {
+		if usesEpisodeLayout(chosen[show]) == 0 {
+			own = append(own, show)
+		} else {
+			rest = append(rest, show)
+		}
+	}
+	facts, err := c.showEpisodeFacts(ctx, time.Unix(asOf, 0), own)
+	if err != nil {
+		return nil, err
+	}
+	if facts == nil {
+		return shows, nil
+	}
+	played, err := c.playedEpisodes(ctx, userID, asOf, own, facts)
+	if err != nil {
+		return nil, err
+	}
+	for _, show := range own {
+		tally := out[show]
+		for season, aired := range facts[show].tally {
+			tally.Total += aired
+			tally.Seasons[season] = core.EpisodeTally{Aired: aired, Played: played[airedSeasonID{show, season}]}
+		}
+		out[show] = tally
+	}
+	return rest, nil
 }
 
 func (c *Catalog) airedEpisodeTallyQuery(ctx context.Context, shows []core.RatingKey, chosen map[core.RatingKey]showOrder, userID, asOf, settle int64, named []core.RatingKey) (string, []any, error) {

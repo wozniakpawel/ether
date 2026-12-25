@@ -252,5 +252,6 @@ type overlayDecoder struct {
 	wallStart time.Time
 	format    transcode.RawFormat
 	transcode.Decoder
-	overlays *programmeOverlays
+	overlays   *programmeOverlays
+	reducedUHD bool // a 4K copy on a smaller channel
 }

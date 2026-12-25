@@ -1232,6 +1232,7 @@ func (s *State) updateTx(ctx context.Context, userID int64, keys []core.RatingKe
 		return nil, err
 	}
 	defer tx.Rollback()
+	watchWriteBegan(ctx)
 	if s.requireViewer {
 		query := `SELECT id FROM auth_users WHERE id=?`
 		if store.DialectOf(s.db) == store.Postgres {
@@ -1470,7 +1471,7 @@ func (s *State) progressChange(ctx context.Context, userID int64, key core.Ratin
 // Scrobble marks an item watched: view count increments, offset clears.
 func (s *State) Scrobble(ctx context.Context, userID int64, key core.RatingKey) error {
 	if s.pending != nil {
-		return s.queueWatchMark(ctx, userID, key, true)
+		return s.queueWatchMark(ctx, userID, key, true, false)
 	}
 	return s.ScrobbleMany(ctx, userID, []core.RatingKey{key})
 }
@@ -1490,7 +1491,7 @@ func (s *State) scrobbleManyAt(ctx context.Context, userID int64, keys []core.Ra
 // user's rating and history log are kept (history is a log, not status).
 func (s *State) Unscrobble(ctx context.Context, userID int64, key core.RatingKey) error {
 	if s.pending != nil {
-		return s.queueWatchMark(ctx, userID, key, false)
+		return s.queueWatchMark(ctx, userID, key, false, false)
 	}
 	return s.UnscrobbleMany(ctx, userID, []core.RatingKey{key})
 }
@@ -1512,12 +1513,12 @@ func watchMarkEvent(userID int64, key core.RatingKey, now time.Time, played bool
 	return ev
 }
 
-func (s *State) queueWatchMark(ctx context.Context, userID int64, key core.RatingKey, played bool) error {
+func (s *State) queueWatchMark(ctx context.Context, userID int64, key core.RatingKey, played, plexTree bool) error {
 	kind := watchUnscrobble
 	if played {
 		kind = watchScrobble
 	}
-	write := progressWrite{at: s.now().UTC(), origin: originFrom(ctx), publishLocalMark: true,
+	write := progressWrite{at: s.now().UTC(), origin: originFrom(ctx), publishLocalMark: true, plexTree: plexTree,
 		attribution: store.CaptureQueryAttribution(ctx)}
 	accepted, err := s.pending.put(progressKey{userID, key}, pendingWrite{kind: kind, progress: write})
 	if err == nil && accepted {
@@ -1542,7 +1543,7 @@ func (s *State) markChange(ctx context.Context, userID int64, w progressWrite) r
 		if played {
 			ev.Duration = cur.ws.Duration
 		}
-		return played, played, []Event{ev}
+		return played && (!w.plexTree || cur.ws.Key.Kind() == core.KindMovie), played, []Event{ev}
 	}
 }
 

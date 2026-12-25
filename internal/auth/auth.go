@@ -400,6 +400,7 @@ type Service struct {
 	ownerPlexID  int64
 	plexDefaults map[int64]PlexViewerDefaults
 	gen          atomic.Uint64
+	access       atomic.Uint64 // without pictures and languages
 	plexEpoch    atomic.Int64
 
 	activeHomeProfiles int // protected by mu and published with users
@@ -492,6 +493,20 @@ func (s *Service) Generation() uint64 {
 		return 0
 	}
 	return s.gen.Load()
+}
+
+// AccessGeneration changes when what a viewer may see may have changed, and not
+// for a new picture or the languages somebody chose.
+func (s *Service) AccessGeneration() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.access.Load()
+}
+
+func (s *Service) accessChanged() {
+	s.access.Add(1)
+	s.gen.Add(1)
 }
 
 type row struct {
@@ -820,11 +835,15 @@ func (s *Service) reload(ctx context.Context) error {
 			s.tokenGen[h]++
 		}
 	}
-	changed := !plexDefaultsEqual(s.plexDefaults, defaults) || userThumbsChanged(oldUsers, users) || userAccessChanged(oldUsers, users) || userLanguagesChanged(oldUsers, users)
+	access := !plexDefaultsEqual(s.plexDefaults, defaults) || userAccessChanged(oldUsers, users)
+	changed := access || userThumbsChanged(oldUsers, users) || userLanguagesChanged(oldUsers, users)
 	s.users, s.byPlex, s.tokens, s.serverTokens, s.ownerPlexID, s.plexDefaults = users, byPlex, tokens, serverTokens, owner, defaults
 	s.activeHomeProfiles = activeHomeProfiles
 	s.hasCachedHome = hasCachedHome
 	s.plexEpoch.Store(plexEpoch)
+	if access {
+		s.access.Add(1)
+	}
 	if changed {
 		s.gen.Add(1)
 	}
@@ -1282,7 +1301,7 @@ func (s *Service) validateOnce(ctx context.Context, token, h string, ownerRead b
 				if _, err := s.db.ExecContext(ctx, `UPDATE auth_users SET active=0, plex_shared=0 WHERE id=? AND origin=? AND is_owner=0 AND active=1`, localID, originValidated); err != nil {
 					return validation{}, err
 				}
-				s.gen.Add(1)
+				s.accessChanged()
 				if err := s.reload(ctx); err != nil {
 					return validation{}, err
 				}
@@ -2076,7 +2095,7 @@ RETURNING id, username, title, plex_shared, is_owner, is_home`),
 		return err
 	}
 	if len(gone) > 0 {
-		s.gen.Add(1)
+		s.accessChanged()
 		s.log.Info("friends lost access", "count", len(gone))
 	}
 	err = s.reload(ctx)
@@ -2398,7 +2417,7 @@ func (s *Service) UpdateUser(ctx context.Context, u core.User) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return core.ErrNotFound
 	}
-	s.gen.Add(1)
+	s.accessChanged()
 	err = s.refreshViewer(ctx, u.ID)
 	s.notify("")
 	if err == nil {

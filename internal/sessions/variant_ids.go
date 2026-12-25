@@ -139,14 +139,19 @@ func (r *VariantIDs) ReadIDs(ctx context.Context, refs []VariantRef) (map[Varian
 		Selector string  `json:"s"`
 		Release  *string `json:"r"`
 		Ordinal  int64   `json:"o"`
+		Ending   int64   `json:"e"`
 	}
+	// A release's number whose row goes soon is not listed any more.
+	ending := r.now().Add(variantHandover - variantRetention).Unix()
 	wanted := make([]lookup, len(refs))
 	anchors := false
 	for i, ref := range refs {
 		item := lookup{Key: int64(ref.Key), Selector: ref.ReleaseID}
-		if ref.Key.Kind() == core.KindMovie || ref.Key.Kind() == core.KindEpisode {
-			item.Ordinal = fixedSlotOrdinal(ref.ReleaseID)
-			anchors = anchors || item.Ordinal != 0
+		item.Ordinal = fixedSlot(ref)
+		if item.Ordinal != 0 {
+			anchors = true
+		} else {
+			item.Ending = ending
 		}
 		if !core.IsExplicitVersionSlotSelector(ref.ReleaseID) {
 			raw := strings.TrimPrefix(ref.ReleaseID, partids.ReleaseChoicePrefix)
@@ -159,39 +164,41 @@ func (r *VariantIDs) ReadIDs(ctx context.Context, refs []VariantRef) (map[Varian
 		return nil, err
 	}
 	source := `SELECT json_extract(value,'$.k'),json_extract(value,'$.s'),
-		json_extract(value,'$.r'),json_extract(value,'$.o') FROM json_each(?)`
-	bindings := `LEFT JOIN variants_ids v ON v.rating_key=w.key AND v.release_id=w.selector
+		json_extract(value,'$.r'),json_extract(value,'$.o'),json_extract(value,'$.e') FROM json_each(?)`
+	// Registries used without a catalogue can still read issued IDs. A slot
+	// has its old number only while its title has no anchor yet, which the
+	// backfill after an update gives it.
+	anchorColumn, anchorJoin, hasAnchor, unanchored := "CAST(NULL AS BIGINT)", "", "", ""
+	if anchors {
+		anchorColumn, hasAnchor, unanchored = "a.id", " OR a.id IS NOT NULL", " AND a.id IS NULL"
+		anchorJoin = `LEFT JOIN catalog_plex_part_anchors a ON w.ordinal<>0 AND a.rating_key=w.key
+		`
+	}
+	bindings := `LEFT JOIN variants_ids v ON v.rating_key=w.key AND v.release_id=w.selector AND NOT (v.last_seen BETWEEN 1 AND w.ending)` + unanchored + `
 		LEFT JOIN plex_release_parts p ON v.media_id IS NULL AND p.rating_key=w.key AND p.release_id=w.raw_id`
 	postgres := store.DialectOf(r.db) == store.Postgres
 	if postgres {
-		source = `SELECT k,s,r,o FROM jsonb_to_recordset(CAST(? AS JSONB)) AS item(k BIGINT,s TEXT,r TEXT,o BIGINT)`
+		source = `SELECT k,s,r,o,e FROM jsonb_to_recordset(CAST(? AS JSONB)) AS item(k BIGINT,s TEXT,r TEXT,o BIGINT,e BIGINT)`
 		// Keep the unique-key lookups driven by the requested Parts. OFFSET 0
 		// prevents PostgreSQL from flattening them into joins that can scan
 		// unrelated bindings. Test the fallback condition inside each lookup.
 		bindings = `LEFT JOIN LATERAL (
-			SELECT media_id FROM variants_ids WHERE rating_key=w.key AND release_id=w.selector OFFSET 0
+			SELECT media_id FROM variants_ids WHERE rating_key=w.key AND release_id=w.selector AND NOT (last_seen BETWEEN 1 AND w.ending)` + unanchored + ` OFFSET 0
 		) v ON TRUE
 		LEFT JOIN LATERAL (
 			SELECT id FROM plex_release_parts
 			WHERE v.media_id IS NULL AND rating_key=w.key AND release_id=w.raw_id OFFSET 0
 		) p ON TRUE`
-	}
-	// Registries used without a catalogue can still read issued IDs.
-	anchorColumn, anchorJoin, hasAnchor := "CAST(NULL AS BIGINT)", "", ""
-	if anchors {
-		anchorColumn = "a.id"
-		anchorJoin = " LEFT JOIN catalog_plex_part_anchors a ON v.media_id IS NULL AND w.ordinal<>0 AND a.rating_key=w.key"
-		if postgres {
-			anchorJoin = ` LEFT JOIN LATERAL (
-				SELECT id FROM catalog_plex_part_anchors
-				WHERE v.media_id IS NULL AND w.ordinal<>0 AND rating_key=w.key OFFSET 0
-			) a ON TRUE`
+		if anchors {
+			anchorJoin = `LEFT JOIN LATERAL (
+			SELECT id FROM catalog_plex_part_anchors WHERE w.ordinal<>0 AND rating_key=w.key OFFSET 0
+		) a ON TRUE
+		`
 		}
-		hasAnchor = " OR a.id IS NOT NULL"
 	}
-	rows, err := r.db.QueryContext(ctx, `WITH wanted(key,selector,raw_id,ordinal) AS (`+source+`)
+	rows, err := r.db.QueryContext(ctx, `WITH wanted(key,selector,raw_id,ordinal,ending) AS (`+source+`)
 		SELECT w.key,w.selector,w.raw_id,w.ordinal,v.media_id,p.id,`+anchorColumn+` FROM wanted w
-		`+bindings+anchorJoin+`
+		`+anchorJoin+bindings+`
 		WHERE v.media_id IS NOT NULL OR p.id IS NOT NULL`+hasAnchor, string(data))
 	if err != nil {
 		return nil, fmt.Errorf("read Plex Parts: %w", err)

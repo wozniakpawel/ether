@@ -496,6 +496,16 @@ var (
 	ErrClientConversionRefused        = errors.New("client requested playback without conversion")
 )
 
+// ChannelSourceLimitError means that every copy of a title that is left is
+// above the bitrate limit of the channel's request. It comes with
+// ErrNotAvailable.
+type ChannelSourceLimitError struct {
+	// NeedsKbps is the limit that lets the smallest of them in, as a last resort.
+	NeedsKbps int
+}
+
+func (*ChannelSourceLimitError) Error() string { return "source exceeds channel delivery budget" }
+
 type videoTranscodingDisabledError struct{}
 
 func (videoTranscodingDisabledError) Error() string {
@@ -847,7 +857,10 @@ type ClientCaps struct {
 	OwnerPlayback         OwnerPlaybackCaps `json:"-"`
 	// Broadcast inputs are selected for the channel rendition, independently
 	// of viewer quality preferences. Exclusions last only for this airing.
-	BroadcastBitrateKbps  int      `json:"-"`
+	BroadcastBitrateKbps int `json:"-"`
+	// BroadcastLastResort also takes copies a channel otherwise never opens,
+	// a remux or one of unknown length: there is no other.
+	BroadcastLastResort   bool     `json:"-"`
 	BroadcastExclude      []string `json:"-"`
 	BroadcastReadyRelease string   `json:"-"`
 	// BroadcastPreloadSource prepares a larger channel source ahead of time,

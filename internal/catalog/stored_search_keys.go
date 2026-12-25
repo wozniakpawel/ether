@@ -19,6 +19,7 @@ type storedPostingArm struct {
 	gramStrict bool
 	kinds      string
 	tier       int
+	base       int // thousandths of the score, instead of the tier's own
 	nameRank   core.TitleNameRank
 	filter     storedArmFilter
 	franchise  bool
@@ -38,6 +39,7 @@ type storedArmFilter struct {
 	terms   *storedTermsFilter // the query's other mandatory terms
 	infix   string             // a name, spaces removed, contains this
 	words   string             // a name's words are exactly these
+	own     string             // the title, its original or English title is one of these, spaces removed
 	yearOp  int                // storedYearEqual or storedYearOther
 	year    int
 	notGram string // the title holds no posting of this gram
@@ -94,6 +96,11 @@ func (f storedArmFilter) sql(infix string) (string, []any) {
 	if f.words != "" {
 		where = append(where, "EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key=p.key AND n.field<4 AND n.words=? LIMIT 1 OFFSET 0)")
 		args = append(args, f.words)
+	}
+	if f.own != "" {
+		where = append(where, "EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key=p.key AND n.field<3 AND "+
+			infix+"(?,' '||replace(n.words,' ','')||' ')>0 LIMIT 1 OFFSET 0)")
+		args = append(args, f.own)
 	}
 	switch f.yearOp {
 	case storedYearEqual:
@@ -575,10 +582,24 @@ func (c *Catalog) titlePostingArms(ctx context.Context, query searchQuery, types
 	if exactOnly {
 		return arms, nil
 	}
+	// A title counts by its own names. Another name it has somewhere in the
+	// world counts for less, so that a film nobody knows does not lead with one
+	// ("Shining") before the famous film of that title.
+	last := &arms[len(arms)-1]
+	last.filter.own = " " + query.join + " "
+	other := *last
+	other.filter.own, other.nameRank, other.base = "", NearTitleName, storedOtherNameBase
+	arms = append(arms, other)
 	if whole {
+		add("a:"+query.join, postingNear, NearTitleName, storedArmFilter{own: " the" + query.join + " a" + query.join + " an" + query.join + " "})
 		add("a:"+query.join, postingNear, NearTitleName, storedArmFilter{})
+		arms[len(arms)-1].base = storedOtherNameBase
 		if query.noArticle != "" {
-			add("n:"+query.noArticle, postingNear, NearTitleName, storedArmFilter{})
+			// The viewer typed an article that the title does not have. It
+			// leads no group: "the godfather" means the famous film and its
+			// sequels before any film called just "Godfather".
+			add("n:"+query.noArticle, postingNear, UnmatchedTitleName, storedArmFilter{})
+			arms[len(arms)-1].base = storedNoArticleBase
 		}
 	}
 	addPrefix(query.join, whole, whole, postingNameStart, UnmatchedTitleName, storedArmFilter{})
@@ -622,7 +643,12 @@ func (c *Catalog) titlePostingArms(ctx context.Context, query searchQuery, types
 	if slices.Contains(types, core.TypeMovie) && len([]rune(query.join)) >= 3 {
 		// Franchise names share the lexeme writer and impact ladder, but
 		// their indexed posting addresses a collection of related movies.
-		arms = append(arms, storedPostingArm{gram: "f:n:" + query.join, kinds: "'movie'", tier: postingNear, franchise: true})
+		// The series' own name counts as a name of its films: "avengers" means
+		// Infinity War before a film nobody knows that is called just that. It
+		// counts for a little less than the film's own title, so that The
+		// Terminator stays before a newer sequel.
+		arms = append(arms, storedPostingArm{gram: "f:n:" + query.join, kinds: "'movie'", tier: postingNear,
+			base: storedFranchiseBase, nameRank: NearTitleName, franchise: true})
 		if len([]rune(query.join)) <= storedShortPrefixRunes {
 			arms = append(arms, storedPostingArm{gram: "f:h:" + query.join, kinds: "'movie'", tier: postingNameStart, franchise: true})
 		} else {
@@ -725,7 +751,11 @@ const liveSearchImpactSQL = "ether_search_impact(CAST(t.popularity AS DOUBLE PRE
 
 func storedPostingRank(arm storedPostingArm) (string, string) {
 	base := [...]string{"1.0", "0.96", "0.84", "0.72", "0.57", "0.50"}
-	score := base[min(arm.tier, len(base)-1)] + "+" + liveSearchImpactSQL
+	value := base[min(arm.tier, len(base)-1)]
+	if arm.base > 0 {
+		value = fmt.Sprint(float64(arm.base) / 1000)
+	}
+	score := value + "+" + liveSearchImpactSQL
 	if arm.child {
 		score = fmt.Sprintf("(%s)*%v", score, searchChildDiscount)
 	}
@@ -779,10 +809,21 @@ func (c *Catalog) renderPostingRanks(ctx context.Context, arms []storedPostingAr
 // storedPostingRank.
 var storedPostingBase = [...]int{1000, 960, 840, 720, 570, 500}
 
+// The bases of an exact match on the name of a film's series, on a title's other
+// name, and of a title that lacks the article the viewer typed.
+const (
+	storedFranchiseBase = 1000 * searchFranchiseScore
+	storedOtherNameBase = 920
+	storedNoArticleBase = 890
+)
+
 // storedArmBase is arm's base. The discount of a season or episode is taken
 // off the base alone, so that a list stays in the order of its stored ranks.
 func storedArmBase(arm storedPostingArm) int {
 	base := storedPostingBase[min(arm.tier, len(storedPostingBase)-1)]
+	if arm.base > 0 {
+		base = arm.base
+	}
 	if arm.child {
 		return int(math.Round(float64(base) * searchChildDiscount))
 	}

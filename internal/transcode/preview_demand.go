@@ -10,11 +10,13 @@ import (
 	"image"
 	"image/jpeg"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -147,6 +149,7 @@ func (t *Thumbnails) generateRequested(ctx context.Context, src core.TrickplaySo
 		return
 	}
 	toneMapped := keepsHDR(src.Info.Video())
+	t.loadStoredPreview(src)
 	t.restorePreview(src.ReleaseID, toneMapped)
 	if src.Request.EarlyFrame && src.LocalLifetime == nil {
 		t.generateSeekSheet(ctx, src, toneMapped)
@@ -773,22 +776,123 @@ func (t *Thumbnails) restorePreview(key string, toneMapped bool) bool {
 		return false
 	}
 	if bif != nil {
-		for i := 0; i < bif.Len(); i++ {
-			raw := bif.Frame(i)
-			if len(raw) > core.TrickplayMaxJPEGBytes || decodePreviewJPEG(raw) == nil {
-				continue
-			}
-			at := bif.Time(i)
-			t.mu.Lock()
-			// Copy each retained cell so it does not pin the file buffer.
-			t.mergePreviewFrameLocked(key, at, bytes.Clone(raw))
-			t.mu.Unlock()
+		_ = os.Chtimes(path, time.Now(), time.Now())
+		for i := range bif.Len() {
+			t.mergePreviewJPEG(key, bif.Time(i), bif.Frame(i))
 		}
 	}
 	t.mu.Lock()
 	entry.previewRestored = true
 	t.mu.Unlock()
 	return true
+}
+
+func (t *Thumbnails) mergePreviewJPEG(key string, at time.Duration, raw []byte) bool {
+	if len(raw) > core.TrickplayMaxJPEGBytes || decodePreviewJPEG(raw) == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// Copy each retained cell so it does not pin the file buffer.
+	return t.mergePreviewFrameLocked(key, at, bytes.Clone(raw))
+}
+
+// storedPath is where another program would keep the preview of the file that
+// one playback has open.
+type storedPath struct {
+	life context.Context // ends with that playback
+	once sync.Once
+	path string
+}
+
+// storedPreviewPath asks for that place once per playback: the answer reads the
+// beginning and the end of the film. Whether a preview is there by now is looked
+// at each time, since it can still be made while the film plays.
+func (t *Thumbnails) storedPreviewPath(src core.TrickplaySource) string {
+	t.mu.Lock()
+	known := t.storedPaths[src.InputURL]
+	if known == nil || known.life != src.LocalLifetime {
+		maps.DeleteFunc(t.storedPaths, func(_ string, p *storedPath) bool { return p.life.Err() != nil })
+		if t.storedPaths == nil {
+			t.storedPaths = make(map[string]*storedPath)
+		}
+		known = &storedPath{life: src.LocalLifetime}
+		t.storedPaths[src.InputURL] = known
+	}
+	t.mu.Unlock()
+	known.once.Do(func() { known.path = t.storedPreview(src.InputURL) })
+	return known.path
+}
+
+// readStoredPreview returns the preview another program made for src. Only a
+// local file has one; a missing or damaged file means Ether makes its own.
+func (t *Thumbnails) readStoredPreview(src core.TrickplaySource) (string, *BIF) {
+	if t.storedPreview == nil || src.LocalLifetime == nil || src.LocalLifetime.Err() != nil {
+		return "", nil
+	}
+	path := t.storedPreviewPath(src)
+	if path == "" {
+		return "", nil
+	}
+	bif, err := t.readPreview(path)
+	if err != nil {
+		t.log.Debug("read stored seek previews", "err", err)
+		return "", nil
+	}
+	if bif == nil || bif.Len() == 0 {
+		return "", nil
+	}
+	return path, bif
+}
+
+// loadStoredPreview fills the entry from a stored preview, so only frames it
+// lacks are extracted.
+func (t *Thumbnails) loadStoredPreview(src core.TrickplaySource) {
+	t.mu.Lock()
+	loaded := t.entries[src.ReleaseID].storedLoaded
+	t.mu.Unlock()
+	if loaded {
+		return
+	}
+	_, bif := t.readStoredPreview(src)
+	if bif == nil {
+		return // It can still be made while this file plays.
+	}
+	frames := t.mergeStoredPreview(src.ReleaseID, src.Info.Duration, bif)
+	t.mu.Lock()
+	if entry := t.entries[src.ReleaseID]; entry != nil {
+		entry.storedLoaded = true
+	}
+	t.mu.Unlock()
+	t.log.Info("using stored seek previews", "key", src.ReleaseID, "stored", bif.Len(), "used", frames)
+}
+
+// mergeStoredPreview takes one frame for each of Ether's slots: the last one at
+// or before it, if that is less than a slot old. The other program chooses its
+// own interval, often far shorter than Ether's.
+func (t *Thumbnails) mergeStoredPreview(key string, duration time.Duration, bif *BIF) (used int) {
+	next := 0
+	for _, slot := range intervalSlots(duration, t.interval) {
+		for next < bif.Len() && bif.Time(next) <= slot {
+			next++
+		}
+		if next == 0 || slot-bif.Time(next-1) >= t.interval {
+			continue
+		}
+		if t.mergePreviewJPEG(key, slot, bif.Frame(next-1)) {
+			used++
+		}
+	}
+	return used
+}
+
+// StoredTrickplayIndex finds a stored preview index with every frame it has.
+func (t *Thumbnails) StoredTrickplayIndex(src core.TrickplaySource) string {
+	if !t.TrickplayEnabled() {
+		return ""
+	}
+	path, _ := t.readStoredPreview(src)
+	return path
 }
 
 func (t *Thumbnails) readPreview(path string) (*BIF, error) {
@@ -811,7 +915,6 @@ func (t *Thumbnails) readPreview(path string) (*BIF, error) {
 	if err != nil {
 		return nil, nil
 	}
-	_ = os.Chtimes(path, time.Now(), time.Now())
 	return bif, nil
 }
 

@@ -21,8 +21,8 @@ func TestOpenSetsJournalSizeLimitAndMaintainRetainsBoundedWAL(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `PRAGMA journal_size_limit`).Scan(&limit); err != nil {
 		t.Fatal(err)
 	}
-	if limit != journalSizeLimit {
-		t.Fatalf("journal_size_limit = %d, want %d", limit, journalSizeLimit)
+	if limit != retainedWAL {
+		t.Fatalf("journal_size_limit = %d, want %d", limit, retainedWAL)
 	}
 	var synchronous int
 	if err := db.QueryRowContext(ctx, `PRAGMA synchronous`).Scan(&synchronous); err != nil {
@@ -69,9 +69,10 @@ func TestOpenSetsJournalSizeLimitAndMaintainRetainsBoundedWAL(t *testing.T) {
 	}
 }
 
-// journal_size_limit is a post-reuse retention bound, not a peak file-size
-// cap. Exercise the same SQLite policy with a small limit, avoiding a 64MiB
-// fixture. Keep the connection open so last-close cleanup cannot fake success.
+// A used-up WAL is cut by the next commit, so that the following ones don't write
+// over pages which the system has to read from the disk first. It is a bound after
+// reuse, not a peak file-size cap. Keep the connection open so last-close cleanup
+// cannot fake success.
 func TestMaintainWALRetentionAppliesOnReuse(t *testing.T) {
 	ctx := context.Background()
 	db, err := Open(ctx, t.TempDir())
@@ -81,11 +82,8 @@ func TestMaintainWALRetentionAppliesOnReuse(t *testing.T) {
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	const limit = 64 << 10
-	if _, err := db.ExecContext(ctx, `PRAGMA journal_size_limit=65536`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := db.ExecContext(ctx, `CREATE TABLE wal_reuse(id INTEGER PRIMARY KEY,v BLOB); INSERT INTO wal_reuse VALUES(1,zeroblob(131072))`); err != nil {
+	const limit = retainedWAL
+	if _, err := db.ExecContext(ctx, `CREATE TABLE wal_reuse(id INTEGER PRIMARY KEY,v BLOB); INSERT INTO wal_reuse VALUES(1,zeroblob(3000000))`); err != nil {
 		t.Fatal(err)
 	}
 	path, err := sqlitePath(ctx, db)
@@ -95,7 +93,7 @@ func TestMaintainWALRetentionAppliesOnReuse(t *testing.T) {
 	wal := path + "-wal"
 	before, err := livestat.Stat(wal)
 	if err != nil || before.Size() <= limit {
-		t.Fatalf("fixture must exceed scaled retention: %v %v", before, err)
+		t.Fatalf("fixture must exceed the retention: %v %v", before, err)
 	}
 	if err := Maintain(ctx, db); err != nil {
 		t.Fatal(err)

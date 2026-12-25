@@ -33,12 +33,16 @@ const (
 
 func init() {
 	store.Register("livetv", 30, catchUpTitleKeyDDL)
-	store.RegisterApply("livetv", 30, func(ctx context.Context, tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, catchUpTitleKeyDDL); err != nil {
-			return err
+	apply := func(d store.Dialect) func(context.Context, *sql.Tx) error {
+		return func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, store.WithoutRetired(d, catchUpTitleKeyDDL)); err != nil {
+				return err
+			}
+			return backfillCatchUpTitleKeys(ctx, tx)
 		}
-		return backfillCatchUpTitleKeys(ctx, tx)
-	})
+	}
+	store.RegisterSQLiteApply("livetv", 30, apply(store.SQLite))
+	store.RegisterPostgresApply("livetv", 30, apply(store.Postgres))
 	// A dump from before livetv 30 restores its guide rows without keys.
 	store.RegisterRestore("livetv_title_keys", func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		if store.RestoreSourceVersion(ctx, "livetv") >= 30 {
@@ -166,8 +170,8 @@ const (
 
 // catchUpGroupAiringsSQL is the airing lookup for one title filter (with its
 // start bounds) and the optional guide channel filter.
-func catchUpGroupAiringsSQL(filter, guideFilter string) string {
-	return `SELECT source_id, channel_id, data FROM livetv_active_programmes
+func catchUpGroupAiringsSQL(form guideForm, filter, guideFilter string) string {
+	return `SELECT source_id, channel_id, data FROM ` + form.view() + `
 			WHERE ` + filter + guideFilter + ` AND end_ms<=? AND end_ms>start_ms`
 }
 
@@ -265,26 +269,30 @@ func (h liveTVHost) catchUpGroupAiringsIn(ctx context.Context, u *core.User, vie
 	// Each filter carries its own start bound. A GUID names only a key
 	// prefix, a range SQLite would otherwise serve from the start-time index
 	// (the whole window); start_ms+0 keeps it on the title index.
+	form, err := h.s.guideForm(ctx)
+	if err != nil {
+		return nil, err
+	}
 	var filters []string
 	var filterArgs [][]any
 	keys := slices.Sorted(maps.Keys(whole))
 	for batch := range slices.Chunk(keys, catchUpKeyBatch) {
 		args := make([]any, 0, len(batch))
 		for _, k := range batch {
-			args = append(args, k)
+			args = append(args, form.titleKey(k))
 		}
 		filters = append(filters, `title_key IN (`+strings.TrimSuffix(strings.Repeat("?,", len(batch)), ",")+`) AND start_ms>=? AND start_ms<?`)
 		filterArgs = append(filterArgs, args)
 	}
 	for _, p := range slices.Sorted(maps.Keys(prefix)) {
 		filters = append(filters, `title_key>=? AND title_key<=? AND start_ms+0>=? AND start_ms+0<?`)
-		filterArgs = append(filterArgs, []any{p + "0000", p + "ffff"})
+		filterArgs = append(filterArgs, []any{form.titleKey(p + "0000"), form.titleKey(p + "ffff")})
 	}
 	var found []Programme
 	for i, filter := range filters {
 		args := append(filterArgs[i], earliest, until.UnixMilli())
 		args = append(append(args, guideArgs...), now.UnixMilli())
-		rows, err := h.s.o.DB.QueryContext(ctx, catchUpGroupAiringsSQL(filter, guideFilter), args...)
+		rows, err := h.s.o.DB.QueryContext(ctx, catchUpGroupAiringsSQL(form, filter, guideFilter), args...)
 		if err != nil {
 			return nil, err
 		}
@@ -316,7 +324,7 @@ func (h liveTVHost) catchUpGroupAiringsIn(ctx context.Context, u *core.User, vie
 			return nil, err
 		}
 	}
-	found, err := h.s.catchUpAllowed(ctx, u, policy, ratings, byID, found)
+	found, err = h.s.catchUpAllowed(ctx, u, policy, ratings, byID, found)
 	if err != nil {
 		return nil, err
 	}

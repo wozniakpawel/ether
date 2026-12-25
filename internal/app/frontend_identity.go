@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -294,9 +295,25 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 	}
 	appName := s.surfaceAppName(device)
 	origUsername := username
-	if err := s.allowAttempt(ctx, s.login.AllowPasswordWithRetry, origUsername, appName); err != nil {
+	var attempt identity.PasswordAttempt
+	admit := func(ctx context.Context, name string, ip netip.Addr) (allowed bool, retry time.Duration, err error) {
+		attempt, allowed, retry, err = s.login.AdmitPassword(ctx, name, ip)
+		return allowed, retry, err
+	}
+	if err := s.allowAttempt(ctx, admit, origUsername, appName); err != nil {
 		s.app.emitLoginFailed(username, "password", "rate_limited", clientName, string(s.surface), remoteIP)
-		return "", err
+		return "", identityLookupErr(err) // a locked database could not count it, and nobody looked at the password
+	}
+	failed := func(err error, method, reason string) error {
+		if errors.Is(err, identity.ErrNotJudged) {
+			attempt.Refund(ctx)
+			err = fmt.Errorf("%w: %w", frontend.ErrIdentityUnavailable, err)
+		}
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			reason = "unavailable"
+		}
+		s.app.emitLoginFailed(username, method, reason, clientName, string(s.surface), remoteIP)
+		return err
 	}
 	if core.IsGrantCredential(password) {
 		if s.grants == nil {
@@ -305,8 +322,7 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 		}
 		tok, err := s.grants.SignInWithGrant(ctx, string(s.surface), username, password, device)
 		if err != nil {
-			s.app.emitLoginFailed(username, "grant", "invalid_credentials", clientName, string(s.surface), remoteIP)
-			return "", err
+			return "", failed(err, "grant", "invalid_credentials")
 		}
 		s.resetIdentity(ctx, origUsername)
 		var viewerID int64
@@ -321,19 +337,13 @@ func (s surfaceIdentity) SignIn(ctx context.Context, username, password string, 
 	}
 	viewer, link, err := s.local.SignInPassword(ctx, username, password)
 	if err != nil {
-		reason := "invalid_credentials"
-		if errors.Is(err, frontend.ErrIdentityUnavailable) {
-			reason = "unavailable"
-		}
-		s.app.emitLoginFailed(username, "password", reason, clientName, string(s.surface), remoteIP)
-		return "", err
+		return "", failed(err, "password", "invalid_credentials")
 	}
 	// The grant is the sign-in. Login timestamps are recorded after the
 	// response so a large catalogue database cannot hold the client open.
 	tok, err := s.grants.Issue(ctx, viewer, &link, string(s.surface), device)
 	if err != nil {
-		s.app.emitLoginFailed(username, "password", "grant_issue_failed", clientName, string(s.surface), remoteIP)
-		return "", err
+		return "", failed(err, "password", "grant_issue_failed")
 	}
 	s.resetIdentity(ctx, origUsername)
 	s.app.emitLoginSucceeded(viewer, username, "password", clientName, string(s.surface), remoteIP)
@@ -428,7 +438,8 @@ func (s surfaceIdentity) SignInWithPlex(ctx context.Context, plexToken string, d
 	return tok, nil
 }
 func (s surfaceIdentity) IssueRefresh(ctx context.Context, access string, device core.Device) (string, error) {
-	return s.grants.IssueRefresh(ctx, string(s.surface), access, device)
+	refresh, err := s.grants.IssueRefresh(ctx, string(s.surface), access, device)
+	return refresh, identityLookupErr(err)
 }
 func (s surfaceIdentity) VerifyRefreshDevice(ctx context.Context, token string, device core.Device) (bool, error) {
 	return s.grants.VerifyRefreshDevice(ctx, string(s.surface), token, device)

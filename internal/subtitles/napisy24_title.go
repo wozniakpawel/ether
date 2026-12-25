@@ -304,7 +304,7 @@ func (s *Service) downloadNapisy24Listing(ctx context.Context, c Candidate, id s
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("napisy24: download HTTP %d", resp.StatusCode)
+		return nil, refusedResponse(fmt.Errorf("napisy24: download HTTP %d", resp.StatusCode), resp, s.now())
 	}
 	zipped, err := io.ReadAll(io.LimitReader(resp.Body, maxSubtitleBytes+1))
 	if err != nil {

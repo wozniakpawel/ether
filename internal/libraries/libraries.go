@@ -230,6 +230,7 @@ type Service struct {
 	log                    *slog.Logger
 	now                    func() time.Time
 	gen                    atomic.Uint64
+	rights                 atomic.Uint64 // without ContentsChanged
 	onChange               atomic.Pointer[func()]
 	snap                   atomic.Pointer[snapshot]
 	showSpecialsDefault    bool
@@ -357,7 +358,25 @@ func (s *Service) Touch() {
 	if s == nil {
 		return
 	}
+	s.rights.Add(1)
 	s.gen.Add(1)
+}
+
+// ContentsChanged advances Generation because a library has other titles now,
+// such as after a scan of its files. Who may see which library stays the same.
+func (s *Service) ContentsChanged() {
+	if s != nil {
+		s.gen.Add(1)
+	}
+}
+
+// RightsGeneration changes with the libraries and their rules, but not with
+// their titles.
+func (s *Service) RightsGeneration() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.rights.Load()
 }
 
 // SetChangeHook sets the callback for committed library configuration changes.
@@ -367,6 +386,7 @@ func (s *Service) SetChangeHook(hook func()) {
 }
 
 func (s *Service) changed() {
+	s.rights.Add(1)
 	s.gen.Add(1)
 	if hook := s.onChange.Load(); hook != nil && *hook != nil {
 		(*hook)()

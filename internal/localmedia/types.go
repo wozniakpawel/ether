@@ -64,6 +64,7 @@ type Entry struct {
 	contentSample      string
 	indexed            scan.IndexedFile
 	arrProbe           string
+	ownFacts           bool // Arr describes another version of this file
 }
 
 // Op is what happened to an entry. Missing is one strike, never "deleted".

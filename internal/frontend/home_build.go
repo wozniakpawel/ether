@@ -101,6 +101,29 @@ func FullHomeBuild(ctx context.Context) bool {
 	return ctx.Value(homeBuildStageKey{}) != nil
 }
 
+// HomeWork observes the unfinished inputs of a page.
+type HomeWork struct{ pending, later atomic.Int32 }
+
+func (w *HomeWork) Observe(ctx context.Context) context.Context {
+	return core.WithHomeWorkLater(WithFullHomeWorkPending(ctx, func() { w.pending.Add(1) }), func() { w.later.Add(1) })
+}
+
+// Pending reports whether anything is unfinished.
+func (w *HomeWork) Pending() bool { return w.pending.Load() > 0 }
+
+// Awaited reports whether some of it may be done while the page is waited for.
+func (w *HomeWork) Awaited() bool { return w.pending.Load() > w.later.Load() }
+
+// Report passes on to ctx what was observed.
+func (w *HomeWork) Report(ctx context.Context) {
+	switch {
+	case w.Awaited():
+		ReportHomeWorkPending(ctx)
+	case w.Pending():
+		core.ReportHomeWorkLater(ctx)
+	}
+}
+
 // WithFullHomeWorkPending observes unfinished inputs without selecting the
 // foreground's ready-only personalization path.
 func WithFullHomeWorkPending(ctx context.Context, pending func()) context.Context {

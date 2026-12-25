@@ -135,7 +135,7 @@ func napiprojektRequest(ctx context.Context, base, agent, hash string) (*http.Re
 // readNapiProjekt returns the raw subtitle, or nil when there is none.
 func readNapiProjekt(resp *http.Response) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("napiprojekt: HTTP %d", resp.StatusCode)
+		return nil, refusedResponse(fmt.Errorf("napiprojekt: HTTP %d", resp.StatusCode), resp, time.Now())
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSubtitleBytes+1))
 	if err != nil {

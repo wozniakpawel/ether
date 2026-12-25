@@ -53,6 +53,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/homefilter"
 	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/recommend"
@@ -296,26 +297,34 @@ type Engine struct {
 
 	mu           sync.Mutex
 	closed       bool
-	coldDeadline time.Time // non-zero after the first cold-model wait starts
+	coldDeadline time.Time          // non-zero after the first cold-model wait starts
+	ownRows      map[int64]*ownRows // by viewer, until their model is there
+	ownRowsLine  []ownRowsWaiter    // in line for ownRowsAtOnce
+	ownRowsMade  int                // how many are being made
 	// firstModelBy ends the wait for a first model, zero before it begins.
 	// firstModel closes when there is one; firstRows is what a build has of it.
 	firstModelBy    time.Time
 	firstModel      chan struct{}
 	firstRows       *userModel
 	firstModelReady sync.Once
-	models          map[int64]*userModel
-	modelUsed       map[int64]time.Time // last request that read a viewer's model
-	coldLoads       map[int64]*coldLoad
-	ahead           map[int64]*aheadModel
-	coldSlots       chan struct{}
-	pageModels      map[int64]pageModel
-	users           map[int64]core.User
-	lastCtx         map[int64]core.HubContext
-	flights         map[int64]*flight
-	work            lifecycle.Activity
-	modelRetries    map[int64]time.Time
-	debounce        map[int64]*time.Timer
-	debounceForce   map[int64]bool
+	// firstViewer asked for Home while there was no whole shared model.
+	firstViewer int64
+	// thinModels counts a viewer's first models that had fewer rows than the
+	// shared Home (fillFirstModel).
+	thinModels    map[int64]int
+	models        map[int64]*userModel
+	modelUsed     map[int64]time.Time // last request that read a viewer's model
+	coldLoads     map[int64]*coldLoad
+	ahead         map[int64]*aheadModel
+	coldSlots     chan struct{}
+	pageModels    map[int64]pageModel
+	users         map[int64]core.User
+	lastCtx       map[int64]core.HubContext
+	flights       map[int64]*flight
+	work          lifecycle.Activity
+	modelRetries  map[int64]time.Time
+	debounce      map[int64]*time.Timer
+	debounceForce map[int64]bool
 	// pages are the saved Recommendations pages (pages.go); saveMu
 	// serializes page writes.
 	pages         map[core.PageKey]core.RowPage
@@ -842,6 +851,8 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	excluded, exclusionSig, exclusionErr := e.exclusions(ctx, &u)
 	if exclusionErr != nil {
 		e.log.Warn("personalize: recommendation exclusions unavailable", "user", u.ID, "err", exclusionErr)
+		responseexpiry.Note(ctx, responseexpiry.Never)
+		reportRecommendationPending(ctx) // the last page with rows is better
 		return p
 	}
 	pl := e.planFor(ctx, u.ID, e.sectionFor(section, hc))
@@ -857,8 +868,14 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 			shared = e.models[genericID]
 			e.mu.Unlock()
 		}
-		if m == nil || m.partial || (m.first || shared != nil && shared.first) && !core.KeptHome(ctx) {
+		switch {
+		case m == nil || m.partial:
 			reportRecommendationPending(ctx)
+		case (m.first || shared != nil && shared.first || e.ownRowsPending(u.ID)) && !core.KeptHome(ctx):
+			// The stored titles alone fill the page. The charts from the provider
+			// come half a minute later.
+			core.ReportHomeWorkLater(ctx)
+			responseexpiry.From(ctx).MarkPartial()
 		}
 	}
 	m, chartVersion := withSharedChart(m, shared)
@@ -933,7 +950,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		observe = nil
 	}
 	owner, ownerVer := e.ownerRows(ctx, &u, hc, section, pl, wait, m)
-	if e.refillHomeCollections(ctx, &u, hc, section, pl, m, owner) {
+	if e.refillHomeCollections(ctx, &u, hc, section, pl, m, owner, wait) {
 		// Watch changes can move the window independently of the saved collection.
 		ownerVer = -1
 	}
@@ -969,7 +986,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		libraryCandidates: libraryCandidates, layout: layoutVer, stats: int64(stats.revision), owner: ownerVer, cw: progressSig(inprog, wait), nextUp: nextUp.String(),
 		limits: u.MaxContentRating + "|" + fmt.Sprint(u.AllowedLibraries, u.IsOwner) + libraryViewer, intent: intentVer, tuning: tune.key(), exclusions: exclusionSig}
 	if m.first || shared != nil && shared.first {
-		key.limits += "|first" + strconv.Itoa(len(m.rows)) // it has no version of its own
+		key.limits += "|first" + strconv.Itoa(m.step) + "." + strconv.Itoa(len(m.rows)) // it has no version of its own
 	}
 	if pl.listed[SourceShelf] || pl.listed[KindPluginFacet] {
 		key.pluginCandidates = pluginCandidateMembership(derived)
@@ -996,6 +1013,9 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	}
 	draftPage, hasDraft := ctx.Value(draftPagesKey{}).(core.RowPage)
 	draft := hasDraft && draftPage.Key == pl.key
+	if _, counted := ctx.Value(countedPageKey{}).(countedPage); counted {
+		draft = true // nobody sees it: it leaves no trace, as a preview doesn't
+	}
 	var policyContinue []candItem
 	if allow != nil && !inLibrary {
 		policyContinue = e.continueFrom(ctx, inprog)
@@ -1066,6 +1086,8 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 			members, revision, scoped, err := e.opts.LibraryMembers(ctx, key.library, poolKeys)
 			if err != nil {
 				e.log.Warn("personalize: library membership unavailable", "library", key.library, "err", err)
+				responseexpiry.Note(ctx, responseexpiry.Never)
+				reportRecommendationPending(ctx)
 				return p
 			}
 			if scoped {
@@ -1267,6 +1289,11 @@ func (e *Engine) dropIdleModelsLocked(now time.Time) {
 func (e *Engine) pruneMemos(now time.Time) {
 	e.mu.Lock()
 	e.dropIdleModelsLocked(now)
+	for id, own := range e.ownRows {
+		if !own.waiting && time.Since(own.used) >= modelIdle {
+			delete(e.ownRows, id)
+		}
+	}
 	for viewer, selected := range e.pageModels {
 		if selected.minute < now.Unix()/60-1 {
 			delete(e.pageModels, viewer)

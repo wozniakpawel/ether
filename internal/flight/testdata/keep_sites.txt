@@ -26,6 +26,7 @@ catalog.hydration.done outside Only cached title metadata is needed.
 catalog.hydration.published outside Keep does not wait for catalogue metadata publication.
 catalog.posterResolver.workers outside Keep does not fetch artwork.
 catalog.searchIndexState.building outside Local namesake SQL does not rebuild the search index.
+catalog.showTurn.taken outside Writes of one series wait for each other, bounded by their context and holding no connection; Keep writes no catalogue seasons.
 catalog.tailState.loaded outside Indexed year checks bypass long-tail search loading.
 catalog.tierMigrationState.wake outside Keep must not start catalogue background work.
 catalog.titleTextState.wake outside The background fill of titles in viewers' languages waits for this signal; requests only signal it without blocking.
@@ -42,6 +43,7 @@ debrid.connCap.freed outside No media streaming, acquisition or add claims durin
 debrid.connWatch.ready outside No media streaming, acquisition or add claims during matching.
 debrid.gateWaiter.ready outside No media streaming, acquisition or add claims during matching.
 debrid.hashOwner.done outside No media streaming, acquisition or add claims during matching.
+debrid.laneGroup.settled outside A direct play waits for the server's answer to its own requests; matching opens no media.
 debrid.hostBackoffState.recovered outside Requests to a debrid media host wait out its backoff, with ctx cancellation, or leave when another one succeeds; matching never streams media.
 debrid.limiter.wake quota Spare provider capacity and upstream throttles.
 debrid.listFlight.done outside Inventory reads list directly without shared Find.
@@ -54,6 +56,7 @@ debrid.remoteFile.raSlots outside No media streaming, acquisition or add claims 
 debrid.remoteFile.rerouteSem outside No media streaming, acquisition or add claims during matching.
 debrid.remoteFile.sustainSlot outside No media streaming, acquisition or add claims during matching.
 debrid.remoteFile.yieldSig outside No media streaming, acquisition or add claims during matching.
+debrid.serverErrors.changed outside Reads of a film wait for one request's answer while a TorBox server fails, with ctx cancellation, a try a second and two seconds of patience; matching never streams media.
 debrid.torBoxMediaHost.changed outside Inventory reads do not open media streams or wait for media connections.
 debrid.verdictWriter.done outside No media streaming, acquisition or add claims during matching.
 debrid.warmAdmission.released outside Playback range admission waits for a preempted warm slot with ctx cancellation; matching never streams media.
@@ -64,6 +67,7 @@ livetv.Service.breakWake outside No live stream, guide or VOD work in torrent ma
 livetv.Service.graphicsWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.guideCleanupDone outside Service shutdown cancels and joins the worker that removes old Live TV guides. Torrent matching never joins it.
 livetv.Service.guideCleanupWake outside Imports and source deletions signal without blocking. Only the worker that removes old Live TV guides waits on this signal, with its own cancellation. Torrent matching never uses it.
+livetv.Service.lengthsWake outside Saving a channel signals without blocking. Only the loop that gives channels the lengths of their titles waits on this signal, with service cancellation. Torrent matching never uses it.
 livetv.Service.lifetimeDone outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.lifetimeStop outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.lifetimeWake outside No live stream, guide or VOD work in torrent matching.
@@ -73,10 +77,10 @@ livetv.Service.pluginStreamOpen outside No live stream, guide or VOD work in tor
 livetv.Service.readinessWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.searchDone outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.sourceWake outside No live stream, guide or VOD work in torrent matching.
-livetv.Service.sweepWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.vodDetailFetch outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.vodWake outside No live stream, guide or VOD work in torrent matching.
-livetv.appAvailabilityCache.wake outside Request handlers queue a viewer check and signal without blocking. Only the Live TV availability worker waits on this signal, with service cancellation and no polling timer. Torrent matching never uses the queue.
+livetv.appAvailabilityCache.wake outside Request handlers queue a viewer check and signal without blocking. Only the first Live TV availability worker waits on this signal, with service cancellation and no polling timer. Torrent matching never uses the queue.
+livetv.appAvailabilityCache.wakeAwaited outside Requests signal without blocking that a page waits for a check. Only the two Live TV availability workers wait on this signal, with service cancellation and no polling timer. Torrent matching never uses the queue.
 livetv.appAvailabilityCheck.done outside Explicit availability waiters select on check completion, their own cancellation and worker exit. Ordinary app and Home reads use cached availability while a check is pending. The separate idle signal can remain open if shutdown leaves queued checks behind.
 livetv.authCache.loads outside Concurrent Live TV callers share one database read per source and cache generation. Each caller can cancel its wait. The read uses the initiating caller's context, and a caller whose context is still live retries a canceled read itself. Torrent matching never reads these settings.
 livetv.broadcast.retryRequests outside No live stream, guide or VOD work in torrent matching.

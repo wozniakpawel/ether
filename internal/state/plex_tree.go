@@ -47,6 +47,7 @@ func (s *State) writePlexTreeTx(ctx context.Context, user int64, keys []core.Rat
 		return nil, err
 	}
 	defer tx.Rollback()
+	watchWriteBegan(ctx)
 	pg := store.DialectOf(s.db) == store.Postgres
 	if s.requireViewer {
 		query := `SELECT id FROM auth_users WHERE id=?`

@@ -113,18 +113,16 @@ afterEach(() => {
 
 describe("Activity drawer web player", () => {
   it.each([
-    ["jellyfin", ["vela", "jellyfin"], "jellyfin", episode.title],
-    ["jellyfin", ["vela", "jellyfin"], "jellyfin", "Night Shift · S2 E7"],
-    ["vela", ["jellyfin"], "jellyfin", launchLabel],
-  ] satisfies [WebPlayerID, WebPlayerID[], WebPlayerID, string][])(
+    ["jellyfin", ["vela", "jellyfin"], "jellyfin"],
+    ["vela", ["jellyfin"], "jellyfin"],
+  ] satisfies [WebPlayerID, WebPlayerID[], WebPlayerID][])(
     "opens the current episode with preference %s and offers %j",
-    async (preferred, offered, selected, trigger) => {
+    async (preferred, offered, selected) => {
       localStorage.setItem(webPlayerPreferenceKey, preferred);
       const { tab, open } = mockTab();
       const { issueCode } = renderPlay({ offered });
       const dialog = within(await screen.findByRole("dialog", { name: episode.title }));
-      const buttons = await dialog.findAllByRole("button", { name: trigger });
-      fireEvent.click(buttons.at(-1)!);
+      fireEvent.click(await dialog.findByRole("button", { name: launchLabel }));
 
       await waitFor(() => expect(tab.location.replace).toHaveBeenCalledOnce());
       expect(open).toHaveBeenCalledExactlyOnceWith("about:blank", "_blank");
@@ -158,8 +156,6 @@ describe("Activity drawer web player", () => {
     else await waitFor(() => expect(discover).toHaveBeenCalled());
     if ("live" in options) expect(resolveTitle).not.toHaveBeenCalled();
     else await waitFor(() => expect(resolveTitle).toHaveBeenCalled());
-    expect(dialog.queryByRole("button", { name: episode.title })).toBeNull();
-    expect(dialog.queryByRole("button", { name: "Night Shift · S2 E7" })).toBeNull();
     expect(dialog.queryByRole("button", { name: launchLabel })).toBeNull();
     expect(open).not.toHaveBeenCalled();
     expect(issueCode).not.toHaveBeenCalled();
@@ -177,13 +173,10 @@ describe("Activity drawer web player", () => {
     const { tab, open } = mockTab();
     const { issueCode } = renderPlay({ offered: ["jellyfin"], launch: () => pending });
     const dialog = within(await screen.findByRole("dialog", { name: episode.title }));
-    const title = await dialog.findByRole("button", { name: episode.title });
-    const triggers = [title, ...dialog.getAllByRole("button", { name: launchLabel })];
-    fireEvent.click(title);
-    for (const button of triggers) {
-      expect(button).toBeDisabled();
-      fireEvent.click(button);
-    }
+    const button = await dialog.findByRole("button", { name: launchLabel });
+    fireEvent.click(button);
+    expect(button).toBeDisabled();
+    fireEvent.click(button);
     expect(open).toHaveBeenCalledOnce();
     expect(issueCode).toHaveBeenCalledOnce();
 
@@ -197,6 +190,6 @@ describe("Activity drawer web player", () => {
     );
     expect(tab.close).toHaveBeenCalledOnce();
     expect(tab.location.replace).not.toHaveBeenCalled();
-    expect(title).toBeEnabled();
+    expect(button).toBeEnabled();
   });
 });

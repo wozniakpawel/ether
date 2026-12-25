@@ -57,7 +57,7 @@ func TestSQLiteShareLabelProbesIgnoreUnrelatedCollections(t *testing.T) {
 		{labelFacts{18, 23, ""}, true},              // a show tag allows its child
 		{labelFacts{19, 0, ""}, true},               // a title tag allows
 		{labelFacts{20, 0, "Family"}, false},        // a title tag can still deny
-		{labelFacts{24, 0, ""}, false},              // an allow label in use disables the empty-name fallback
+		{labelFacts{24, 0, ""}, false},              // an empty name doesn't carry the allow label
 		{labelFacts{25, 23, ""}, false},             // a direct tag denies even if the show tag allows
 		{labelFacts{9007199254740993, 0, ""}, true}, // JSON facts preserve integer keys above float64 precision
 	}
@@ -105,7 +105,6 @@ func TestSQLiteShareLabelProbesIgnoreUnrelatedCollections(t *testing.T) {
 					"USING INDEX " + memberIndex + " (key=?)",
 					"USING INTEGER PRIMARY KEY (rowid=?)",
 					"USING COVERING INDEX sqlite_autoindex_catalog_owner_tags_1 (key=? AND tag=?)",
-					"USING COVERING INDEX catalog_owner_tags_value (tag=?)",
 				} {
 					if !strings.Contains(plan.String(), seek) {
 						t.Errorf("missing %q in batch plan:\n%s", seek, plan.String())
@@ -160,11 +159,15 @@ func TestSQLiteShareLabelProbesIgnoreUnrelatedCollections(t *testing.T) {
 				t.Fatalf("empty name after tag change: batch %t, point %t, want %t", batch, point, want)
 			}
 		}
-		assertPolicy(true)
+		// Nothing shows that the title carries the label, whether or not
+		// another title has it, until the title has it itself.
+		assertPolicy(false)
 		exec(`INSERT INTO catalog_owner_tags VALUES (26,'unmapped')`)
 		assertPolicy(false)
-		exec(`DELETE FROM catalog_owner_tags WHERE key=26 AND tag='unmapped'`)
+		exec(`INSERT INTO catalog_owner_tags VALUES (24,'unmapped')`)
 		assertPolicy(true)
+		exec(`DELETE FROM catalog_owner_tags WHERE tag='unmapped'`)
+		assertPolicy(false)
 	}
 	grow := func(first, last int64) {
 		t.Helper()

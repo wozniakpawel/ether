@@ -204,7 +204,7 @@ func TestCompactPlexPickerSourceFactsAndMobileManualOffers(t *testing.T) {
 			}
 			if client.appendsRes {
 				if first.Title != "Auto · Ready" || pick.Title != "5.8 GB" ||
-					noRate.Title != "" || rate.Title != "2" || empty.Title != "" {
+					noRate.Title != "" || rate.Title != "Version 2" || empty.Title != "" {
 					t.Fatalf("suffix-appending client got redundant or non-differential titles: %+v", body.Media)
 				}
 			} else {

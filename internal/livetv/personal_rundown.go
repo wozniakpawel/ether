@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -266,8 +268,14 @@ func (s *Service) buildPersonal(ctx context.Context, c Channel, u *core.User) er
 		return err
 	}
 
+	lengths := s.pickLengths(ctx, picks)
 	safe := picks[:0]
 	for _, p := range picks {
+		if p.Title != nil && lengths[p.Title.Key] > 0 {
+			title := *p.Title
+			title.Runtime = lengths[title.Key]
+			p.Title = &title
+		}
 		if p.Title != nil && s.allowed(ctx, u, c, &Programme{Item: itemFromTitle(*p.Title)}) {
 			safe = append(safe, p)
 		}
@@ -317,25 +325,113 @@ func (s *Service) buildPersonal(ctx context.Context, c Channel, u *core.User) er
 
 	if err == nil {
 		s.personalMu.Lock()
-		if s.personalLineup == nil {
-			s.personalLineup = map[int64]time.Time{}
-		}
-		at := now
-		if !at.After(s.personalLineup[u.ID]) {
-			at = s.personalLineup[u.ID].Add(time.Second)
-		}
-		s.personalLineup[u.ID] = at
 		if s.personalRecipes == nil {
 			s.personalRecipes = map[personalKey]string{}
 		}
 		s.personalRecipes[k] = string(fingerprint)
 		s.personalMu.Unlock()
-		s.noteGuideWarmed()
-		if s.o.PersonalChanged != nil {
-			s.o.PersonalChanged(u.ID)
-		}
+		s.personalPlanned(u.ID, now)
 	}
 	return err
+}
+
+// pickLengths are the real lengths of what a personal channel can air, as far as
+// they are known. The channel is built without them if they can't be read.
+func (s *Service) pickLengths(ctx context.Context, picks []core.PersonalPick) map[core.RatingKey]time.Duration {
+	known, err := s.titleFacts(ctx)
+	if err != nil {
+		s.o.Logger.Debug("title lengths not read for a personal channel", "error", err)
+		return nil
+	}
+	items, out := map[core.RatingKey]Item{}, map[core.RatingKey]time.Duration{}
+	for _, p := range picks {
+		if p.Title != nil && p.Title.Runtime > 0 {
+			items[p.Title.Key] = itemFromTitle(*p.Title)
+			out[p.Title.Key] = known[p.Title.Key].length
+		}
+	}
+	if s.o.FileLengths == nil {
+		return out
+	}
+	files, _, err := s.o.FileLengths(ctx, slices.Sorted(maps.Keys(items)), time.Time{})
+	if err != nil {
+		s.o.Logger.Debug("file lengths not read for a personal channel", "error", err)
+	}
+	for key, copies := range files {
+		if length, ok := lengthOf(items[key], copies); ok && !known[key].played {
+			out[key] = length
+		}
+	}
+	return out
+}
+
+// personalPlanned tells a viewer's apps that the plan of a personal channel changed.
+func (s *Service) personalPlanned(viewer int64, now time.Time) {
+	s.personalMu.Lock()
+	if s.personalLineup == nil {
+		s.personalLineup = map[int64]time.Time{}
+	}
+	if !now.After(s.personalLineup[viewer]) {
+		now = s.personalLineup[viewer].Add(time.Second)
+	}
+	s.personalLineup[viewer] = now
+	s.personalMu.Unlock()
+	s.noteGuideWarmed()
+	if s.o.PersonalChanged != nil {
+		s.o.PersonalChanged(viewer)
+	}
+}
+
+// movePersonal gives a title that is on air or about to start on a personal
+// channel its real length. What was planned behind it follows.
+func (s *Service) movePersonal(ctx context.Context, c Channel, airing Programme, length time.Duration) error {
+	u := c.personalViewer
+	k := personalKey{u.ID, c.ID}
+	old, err := s.readPersonal(ctx, k)
+	if err != nil {
+		return err
+	}
+	start := airing.Start.Add(-s.personalGuideShift(c, u, old.cursor))
+	at := slices.IndexFunc(old.programmes, func(p Programme) bool {
+		return p.Item.Key == airing.Item.Key && sameLength(p.Start.Sub(start), 0, time.Second)
+	})
+	if at < 0 {
+		return nil
+	}
+	ps := slices.Clone(old.programmes)
+	end := ps[at].Start.Add(length)
+	ps[at].End, ps[at].Item.DurationMS = end, length.Milliseconds()
+	for i := at + 1; i < len(ps); i++ {
+		runs := ps[i].End.Sub(ps[i].Start)
+		ps[i].Start, ps[i].End, ps[i].ID = end, end.Add(runs), fmt.Sprintf("%s-%d", c.ID, end.UnixMilli())
+		end = ps[i].End
+	}
+	data, err := json.Marshal(ps)
+	if err != nil {
+		return err
+	}
+	records := s.personalIndexRecords(ctx, personalIndexed(ps, time.UnixMilli(old.cursor)))
+	tx, err := s.o.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var day string
+	err = tx.QueryRowContext(ctx, `UPDATE livetv_personal SET rundown=? WHERE viewer_id=? AND channel_id=? AND built_at=? RETURNING day`, data, u.ID, c.ID, old.built.UnixMilli()).Scan(&day)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // planned anew meanwhile
+	}
+	if err != nil {
+		return err
+	}
+	if err := s.indexPersonal(ctx, tx, u.ID, c.ID, day, records); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.personalPlanned(u.ID, s.o.Now())
+	return nil
 }
 
 func (s *Service) personalProgrammes(ctx context.Context, c Channel, u *core.User, from, until time.Time) ([]Programme, error) {

@@ -277,7 +277,7 @@ func (p *SignInProviders) apply(ctx context.Context, provider config.SignInProvi
 		return 0, 0, err
 	}
 	if revoked > 0 {
-		p.grants.gen.Add(1)
+		p.grants.noteRevocation()
 		p.grants.emitRevoked(viewer, "viewer", "sign_in_access_changed")
 	}
 	if err = p.reload(ctx); err != nil {

@@ -215,11 +215,11 @@ func (s *Service) prepareSources(ctx context.Context, cands []candidate, title *
 		if cands[0].verified {
 			return false
 		}
-		if ready != 0 && !equivalentHedge(cands[0], cands[ready], margin) {
+		if ready != 0 && !graceHedge(ctx, cands[0], cands[ready], margin) {
 			return false
 		}
 		for _, ti := range torrents {
-			if ti != ready && !equivalentHedge(cands[ti], cands[ready], margin) {
+			if ti != ready && !graceHedge(ctx, cands[ti], cands[ready], margin) {
 				return false
 			}
 		}

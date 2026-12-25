@@ -177,6 +177,14 @@ func (p *pendingWrites) snapshot(user int64, keys []core.RatingKey) map[core.Rat
 	}
 	return out
 }
+
+// room reports whether n more writes fit.
+func (p *pendingWrites) room(n int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return !p.closed && len(p.entries)+n <= pendingCapacity
+}
+
 func (p *pendingWrites) userKeys(user int64) []core.RatingKey {
 	p.mu.Lock()
 	defer p.mu.Unlock()

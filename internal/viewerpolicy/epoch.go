@@ -161,3 +161,14 @@ func Bump(ctx context.Context, db *sql.DB) error {
 	_, err := db.ExecContext(ctx, `UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`)
 	return err
 }
+
+// Advance publishes a change of policy inputs that no trigger watches, with
+// the transaction that makes it.
+func Advance(ctx context.Context, tx *sql.Tx, d store.Dialect) error {
+	advance := `UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`
+	if d == store.Postgres {
+		advance = `SELECT viewer_policy_advance()`
+	}
+	_, err := tx.ExecContext(ctx, advance)
+	return err
+}

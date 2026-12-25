@@ -52,7 +52,7 @@ func TestTapReadDeadlineWakesWithoutProviderBytes(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("cancelled reader remained asleep")
 	}
 }

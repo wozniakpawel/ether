@@ -15,6 +15,7 @@
 package encguard
 
 import (
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -31,16 +32,26 @@ const (
 	// PriorityEnv=background lowers the encoder below live outputs;
 	// PriorityEnv=preview lowers it further.
 	PriorityEnv = "ETHER_INTERNAL_ENCODER_PRIORITY"
+
+	plainArg = "--ether-internal-without-films"
 )
 
 // waitDelay bounds how long encoder output is forwarded after it exits.
 const waitDelay = 4 * time.Second
 
 func init() {
-	if os.Getenv(Env) != "1" || len(os.Args) < 3 || os.Args[1] != Arg {
+	if os.Getenv(Env) != "1" || len(os.Args) < 3 {
+		forgetFilms()
 		return
 	}
-	os.Exit(run(os.Args[2], os.Args[2:]))
+	switch os.Args[1] {
+	case Arg:
+		status := dropInherited()
+		finish(status, run(os.Args[2], os.Args[2:]))
+	case plainArg:
+		status := dropInherited()
+		finish(status, runPlain(os.Args[2], os.Args[2:]))
+	}
 }
 
 // run starts argv (argv[0] == path) and returns the guardian's exit code.
@@ -106,6 +117,9 @@ func run(path string, argv []string) int {
 	case <-lost:
 		stop()
 		exitErr = <-done
+	}
+	if exit, ok := errors.AsType[*exec.ExitError](exitErr); ok && !exit.Exited() {
+		return 128 // ended by a signal, as shells report it
 	}
 	if exitErr != nil {
 		return 1

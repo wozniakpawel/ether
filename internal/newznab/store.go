@@ -602,6 +602,10 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 			return err
 		}
 		core.RecordBackgroundSpend(ctx, kind, c.Name(), 1)
+		if err != nil && c.playbackAccounting(ctx) && store.IsWriteContention(err) {
+			// The queued settlement keeps the charge; count the request now.
+			c.recordUsage(ctx, kind, ep.id, day, at)
+		}
 		if err != nil || !billed {
 			return err
 		}

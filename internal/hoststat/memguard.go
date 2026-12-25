@@ -149,7 +149,7 @@ func watchMemoryLimit(log *slog.Logger, adjustable bool, ceiling int64) {
 		}
 		nextCheck = now.Add(guardInterval)
 		bound := ceiling
-		reserved := encoderMemory.active
+		reserved := len(encoderMemory.running) > 0
 		if !adjustable || reserved {
 			bound = 0
 		}

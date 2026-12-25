@@ -632,13 +632,82 @@ func (s *Server) prepareReleaseChoice(ctx context.Context, pr *Request, key fron
 	if !versionSourceUnavailable(err) && !errors.Is(err, frontend.ErrNoSources) && !errors.Is(err, frontend.ErrSourceUnavailable) {
 		return nil, err
 	}
-	s.log.Info("plex: listed release unavailable, playing auto version", "key", key, "selector", selector, "err", err)
 	// Keep the chosen Media and Part IDs. Auto can consume the tap's
 	// prepared source and the admission binds those IDs to that release.
 	if !frontend.IsPlaybackProbe(ctx) {
 		ctx = frontend.WithExplicitPlay(ctx)
 	}
+	if ps := s.openCopyInstead(ctx, pr, t, caps, selector, err); ps != nil {
+		return ps, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.log.Info("plex: listed release unavailable, playing auto version", "key", key, "selector", selector, "err", err)
 	return s.prepareForRelease(ctx, pr.User, key, caps, "", false)
+}
+
+// maxCopiesInstead is how many other copies of the picked resolution are opened
+// before a lower one.
+const maxCopiesInstead = 2
+
+// copyInsteadWait is what all of them together may take. The viewer waits, and
+// Auto is still to come.
+var copyInsteadWait = 6 * time.Second
+
+// openCopyInstead opens another copy when the picked release failed with err.
+// It returns nil when none opens in time, whatever the reason: Auto comes next
+// and says what the viewer has to know.
+func (s *Server) openCopyInstead(ctx context.Context, pr *Request, t *frontend.Title, caps frontend.ClientCaps, selector string, err error) *frontend.PlaySession {
+	ctx, cancel := context.WithTimeout(ctx, copyInsteadWait)
+	defer cancel()
+	for _, id := range s.copiesInsteadOf(ctx, pr, t, caps, selector) {
+		ps, other := s.openReleaseChoice(ctx, pr, t, caps, releaseChoicePrefix+id)
+		if other == nil {
+			s.log.Info("plex: listed release unavailable, playing another copy", "key", t.Key, "selector", selector, "copy", id, "err", err)
+			return ps
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+	}
+	return nil
+}
+
+// copiesInsteadOf are the known copies to try when the picked release cannot be
+// opened: others of its resolution, then the best of the next lower one. Who
+// picks 1080p often cannot play the 4K file that Auto takes.
+func (s *Server) copiesInsteadOf(ctx context.Context, pr *Request, t *frontend.Title, caps frontend.ClientCaps, selector string) []string {
+	source, ok := s.svc().variants.(frontend.ReleaseChoiceSource)
+	if !ok {
+		return nil
+	}
+	id, picked := strings.TrimPrefix(selector, releaseChoicePrefix), 0
+	if offer, issued := s.issuedVersion(s.playIdentityFor(pr, t.Key), selector); issued {
+		picked = offer.Release.Info.ResolutionTier()
+	} else if release, found := source.LookupReleaseChoice(ctx, t.Key, id); found {
+		picked = release.Info.ResolutionTier()
+	}
+	choices, err := source.ReleaseChoices(frontend.WithLocalResponse(ctx), frontend.ResolveRequest{Title: t, Client: caps, User: pr.User}, false)
+	if picked == 0 || err != nil {
+		return nil
+	}
+	var same []string
+	lower, lowerID := 0, ""
+	for _, choice := range choices {
+		height := choice.Release.Info.ResolutionTier()
+		switch {
+		case !playableReleaseChoice(choice) || choice.Release.ID == id:
+		case height == picked && len(same) < maxCopiesInstead:
+			same = append(same, choice.Release.ID)
+		case height < picked && height > lower:
+			lower, lowerID = height, choice.Release.ID
+		}
+	}
+	if lowerID != "" {
+		same = append(same, lowerID)
+	}
+	return same
 }
 
 func (s *Server) openReleaseChoice(ctx context.Context, pr *Request, t *frontend.Title, caps frontend.ClientCaps, selector string) (*frontend.PlaySession, error) {

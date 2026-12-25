@@ -243,6 +243,14 @@ func (a *App) nodeLoad() int {
 	return len(a.playback.Sessions())
 }
 
+// somebodyWatches is the question of background work that makes way for a
+// viewer. A download has a session too and can run for hours, but nobody waits
+// for its next second. Work that reads from the same accounts and drives in
+// bulk, or rewrites the database, asks for every session instead.
+func (a *App) somebodyWatches() bool {
+	return a.playback != nil && slices.ContainsFunc(a.playback.Sessions(), func(p *core.PlaySession) bool { return !p.Client.Download })
+}
+
 // peerSet caches the other live nodes' URIs for the registrar, which reads
 // it on every publish without touching the database.
 type peerSet struct {

@@ -1015,7 +1015,7 @@ func (s *Service) versionSlotsWithSavedResults(ctx context.Context, req core.Res
 			// stands for; Play searches for it. Any other row has no
 			// resolution of its own to name and is listed only while a file
 			// fills it (#1730), as is every row for other clients.
-			always := pool.listsEmptyRows && fixedPositionalSlot(slot)
+			always := req.Client.Protocol == "plex" && fixedPositionalSlot(slot)
 			if i != 0 && (pick.ID == "" || savedRows) && !always {
 				continue
 			}
@@ -2163,7 +2163,7 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 	// A named tier can be fulfilled by a matching release that the menu
 	// reserved for Auto. An ordinal still needs its own ranked pick.
 	allowFulfill := openAlternative || slotPick.ID != "" || p.slot.Kind == "language" || p.slot.Kind == "stream" ||
-		(p.req.PreferredOnly && p.slot.Kind == "tier" && p.slot.Ordinal == 0)
+		(p.req.PreferredOnly && fixedPositionalSlot(p.slot))
 	matcher := s.newSlotMatcher(ctx, p.slot, p.selected, picks, auto, titleOriginalLanguage(t))
 	if shown.ID != "" {
 		original := titleOriginalLanguage(t)

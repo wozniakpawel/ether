@@ -229,6 +229,15 @@ func (s *Server) beginPluginShelfRows(ctx context.Context, pr *Request, sec Sect
 			}
 			return finishedPluginShelfRows(ctx, read)
 		}
+		// The page goes out without the read's rows, and nobody waits for them: a read
+		// that is stuck must not keep the other rows.
+		deferToNextPage := func() {
+			if deferred, ok := ctx.Value(homeShelfDeferredKey{}).(*atomic.Bool); ok {
+				deferred.Store(true)
+			} else {
+				frontend.ReportHomeWorkPending(ctx)
+			}
+		}
 		var retained *pluginShelfRead
 		if known && clientHomeBuild(ctx) && !ownerOpen && len(candidates) == 0 && !valid() {
 			// A ready complete result or an authorization error takes precedence
@@ -255,17 +264,16 @@ func (s *Server) beginPluginShelfRows(ctx context.Context, pr *Request, sec Sect
 					default:
 						s.finishPluginShelfReadDetached(readKey, read, true)
 					}
-					return finishedPluginShelfRows(ctx, retained)
+					responseexpiry.Note(ctx, retained.until)
+					responseexpiry.From(ctx).Depend(retained.checks)
+					deferToNextPage()
+					return retained.result, true, nil
 				}
 			}
 		}
 		deferForHome := func() (frontend.PluginShelfRows, bool, error) {
 			s.finishPluginShelfReadDetached(readKey, read, true)
-			if deferred, ok := ctx.Value(homeShelfDeferredKey{}).(*atomic.Bool); ok {
-				deferred.Store(true)
-			} else {
-				frontend.ReportHomeWorkPending(ctx)
-			}
+			deferToNextPage()
 			s.log.DebugContext(ctx, "Plex Home deferred plugin shelves", "section", sec.ID, "reason", "shelf read deadline")
 			return frontend.PluginShelfRows{}, false, nil
 		}

@@ -96,6 +96,10 @@ var integrationEnvironment = map[string]string{
 	"prowlarr.apiKey":        "ETHER_PROWLARR_API_KEY",
 }
 
+// PlexMediaDirEnv names the Media folder of a Plex server whose stored seek
+// previews Ether may read for the same local files.
+const PlexMediaDirEnv = "ETHER_PLEX_MEDIA_DIR"
+
 // IntegrationEnvironmentSet reports whether a scalar integration field has an override.
 func IntegrationEnvironmentSet(path string) bool {
 	if path == "cache.password" {
@@ -235,6 +239,15 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 			return nil, err
 		}
 	}
+	if raw := strings.TrimSpace(os.Getenv(AIAnswerTokensEnv)); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil || limit != 0 && limit < MinAnswerTokens {
+			return nil, fmt.Errorf("%s: expected 0 for no limit, or at least %d", AIAnswerTokensEnv, MinAnswerTokens)
+		}
+		if err := add("llm.answerTokens", AIAnswerTokensEnv, limit); err != nil {
+			return nil, err
+		}
+	}
 	if raw := strings.TrimSpace(os.Getenv(NodeRolesEnv)); raw != "" {
 		roles, err := ParseNodeRoles(raw)
 		if err != nil {
@@ -276,6 +289,11 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 			return nil, fmt.Errorf("%s: expected relay, auto, or redirect", mediaDelivery)
 		}
 		if err := add("server.mediaDelivery", mediaDelivery, mode); err != nil {
+			return nil, err
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv(PlexMediaDirEnv)); raw != "" {
+		if err := add("transcode.plexMediaDir", PlexMediaDirEnv, raw); err != nil {
 			return nil, err
 		}
 	}

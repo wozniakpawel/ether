@@ -638,8 +638,12 @@ func (c *Catalog) RunPostgresStoredLexicon(ctx context.Context) {
 			complete()
 		}
 	}()
+	paced, held := store.PaceChunks(ctx)
 	for ctx.Err() == nil {
-		filled, err := c.fillPostgresStoredLexicon(ctx)
+		start := time.Now()
+		filled, err := c.fillPostgresStoredLexicon(paced)
+		took := time.Since(start)
+		held(took)
 		if filled && err == nil {
 			var ready bool
 			ready, err = c.finishPostgresStoredLexicon(ctx)
@@ -650,7 +654,10 @@ func (c *Catalog) RunPostgresStoredLexicon(ctx context.Context) {
 		if err == nil && complete == nil {
 			complete = store.TrackUpgradeWork(c.db)
 		}
-		delay := 25 * time.Millisecond
+		// Each batch writes a lot of log, and every commit waits until the log
+		// before it is on the disk. Rest as long as the batch took, so a Play's
+		// commits find the disk free at least half of the time.
+		delay := max(took, 25*time.Millisecond)
 		if err != nil && ctx.Err() == nil {
 			c.log.Warn("catalog: retry stored search lexicon backfill", "err", err)
 			delay = 15 * time.Second

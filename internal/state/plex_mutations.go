@@ -2,10 +2,12 @@ package state
 
 import (
 	"context"
+	"errors"
 	"math"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // RateExact preserves the distinction between clearing a rating and writing
@@ -68,9 +70,19 @@ func (s *State) ScrobbleTree(ctx context.Context, user int64, key core.RatingKey
 			}
 		}
 	}
-	if key.Kind() == core.KindShow || key.Kind() == core.KindSeason || (key.Kind() != core.KindEpisode && len(leaves) > 1) {
-		return s.writePlexTree(ctx, user, keys, parentOnly, watched)
+	touched := parentOnly
+	if !watched || key.Kind() == core.KindEpisode {
+		touched = nil // an episode counts for its season and show, too
 	}
+	return s.writeOrQueueMarks(ctx, user, keys, touched, watched, func(ctx context.Context) error {
+		if key.Kind() == core.KindShow || key.Kind() == core.KindSeason || (key.Kind() != core.KindEpisode && len(leaves) > 1) {
+			return s.writePlexTree(ctx, user, keys, parentOnly, watched)
+		}
+		return s.writePlexMark(ctx, user, keys, parentOnly, key, watched)
+	})
+}
+
+func (s *State) writePlexMark(ctx context.Context, user int64, keys []core.RatingKey, parentOnly map[core.RatingKey]bool, key core.RatingKey, watched bool) error {
 	return s.update(ctx, user, keys, func(cur *row, now time.Time) (bool, bool, []Event) {
 		k := cur.ws.Key
 		if parentOnly[k] && watched && key.Kind() != core.KindEpisode {
@@ -151,4 +163,50 @@ func (s *State) resolveAncestry(ctx context.Context, keys []core.RatingKey) (map
 		}
 	}
 	return out, nil
+}
+
+// watchWriterPatience is how long a mark waits for the database before it is
+// accepted and written later. An update of a large library builds an index that
+// holds SQLite's only writer for up to half a minute.
+const watchWriterPatience = time.Second
+
+var errWatchWriterBusy = errors.New("state: the database takes no writes")
+
+type watchWriteBeganKey struct{}
+
+// watchWriteBegan ends the patience: a write that has begun may take its time.
+func watchWriteBegan(ctx context.Context) {
+	if began, ok := ctx.Value(watchWriteBeganKey{}).(func() bool); ok {
+		began()
+	}
+}
+
+// writeOrQueueMarks writes marks from Plex, or queues them where the writer is
+// held (standalone SQLite). Queued marks are shown at once and written when the
+// writer is free, at the latest when the server stops.
+func (s *State) writeOrQueueMarks(ctx context.Context, user int64, keys []core.RatingKey, touched map[core.RatingKey]bool, watched bool, write func(context.Context) error) error {
+	if s.pending == nil || !s.pending.room(len(keys)) {
+		return write(ctx)
+	}
+	wait, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	timer := time.AfterFunc(watchWriterPatience, func() { cancel(errWatchWriterBusy) })
+	defer timer.Stop()
+	err := write(context.WithValue(wait, watchWriteBeganKey{}, timer.Stop))
+	busy := context.Cause(wait) == errWatchWriterBusy || store.IsDatabaseWriteContention(err)
+	if err == nil || !busy || ctx.Err() != nil || !s.pending.room(len(keys)) {
+		return err
+	}
+	for _, key := range keys {
+		if touched[key] {
+			touch := progressWrite{at: s.now().UTC(), origin: originFrom(ctx), attribution: store.CaptureQueryAttribution(ctx)}
+			_, err = s.pending.put(progressKey{user, key}, pendingWrite{kind: watchTouch, progress: touch})
+		} else {
+			err = s.queueWatchMark(ctx, user, key, watched, true)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

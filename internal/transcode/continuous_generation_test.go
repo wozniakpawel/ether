@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -297,5 +298,50 @@ func TestContinuousOutputWithoutRewindKeepsItsFetchGrace(t *testing.T) {
 				t.Fatalf("segment %d is listed without its media", segment.Seq)
 			}
 		}
+	}
+}
+
+// A viewer waits while an encoder starts, and a folder can take a busy disk half a
+// minute. An encoder that keeps its pieces in memory makes none, and leaves what
+// belongs to others in the temporary folder when it ends.
+func TestContinuousEncoderNeedsNoFolder(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs a folder nobody can write to")
+	}
+	e := newRealEnv(t, WithoutHWDetection())
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	other := filepath.Join(e.m.tempDir, "s-film")
+	if err := os.WriteFile(other, []byte("film"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(e.m.tempDir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(e.m.tempDir, 0o700)
+	format := RawFormat{Width: 320, Height: 180, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
+	encoder, err := e.m.StartEncoder(ctx, EncoderRequest{Source: format, SegmentDuration: time.Second, DVRWindow: time.Minute,
+		DVRCache: NewLiveDVRCache(e.m.tempDir, func() int64 { return 1 << 20 }), Decision: core.Decision{VideoCodec: "h264", AudioCodec: "aac", BitrateKbps: 500}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+	frame := RawFrame{Video: make([]byte, format.Width*format.Height*3/2), PCM: make([]byte, 6400)}
+	for range 90 {
+		if err := encoder.Write(ctx, frame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := encoder.Segments().Wait(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := encoder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(e.m.tempDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("the end of a channel took somebody else's file: %v", err)
 	}
 }

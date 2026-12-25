@@ -433,6 +433,10 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 	if failure := g.sourceFailure(); errors.Is(failure, core.ErrOriginalLost) {
 		return failure
 	}
+	probeRead := core.IsPlaybackProbe(ctx)
+	if !probeRead {
+		s.noteDirectRead(start, start, g.src.Size(), m.now())
+	}
 	var rangeStarted time.Time
 	var openingRange uint32
 	if !core.IsPlaybackProbe(ctx) && s.startupRanges.Load() < 8 {
@@ -481,6 +485,9 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			g.retryPending = false
 			g.mu.Unlock()
 			s.recordMediaBytes(n, now)
+			if !probeRead {
+				s.noteDirectRead(nextOffset-int64(n), nextOffset, g.src.Size(), now)
+			}
 			s.mu.Lock()
 			if s.cur == g && s.decision == core.DecisionDirectPlay &&
 				(s.deliveredOutput == nil || s.deliveredOutput.Decision != core.DecisionDirectPlay) &&
@@ -496,6 +503,7 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 		}
 	}
 	end := start + length
+	var refusals refusalWait
 	for srcpos := start; srcpos < end; {
 		readCtx := ctx
 		endRead := func() {}
@@ -524,6 +532,9 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 			rerr = errRetired
 		}
 		srcpos += n
+		if n > 0 {
+			refusals.progress()
+		}
 		if werr != nil {
 			return werr
 		}
@@ -629,6 +640,12 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 				if usenetFull && ctx.Err() == nil {
 					m.emitSessionFailed(s, nil, "delivery", rerr)
 					return rerr
+				}
+				if wait, ok := refusals.allows(m.now(), rerr); ok && ctx.Err() == nil {
+					m.noteRefusalWait(s, g, rerr, wait)
+					if m.outlast(ctx, s, g, &refusals, wait) {
+						continue
+					}
 				}
 				if boundedDirect && ctx.Err() == nil {
 					m.Stop(s.id)
@@ -1399,7 +1416,16 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 			core.NoteSourceBytesRead(readCtx, n)
 			count(n)
 		}
-		n, rerr, werr := m.copyFrom(bodyCtx, w, g, start, length, timed, background)
+		read := func(ctx context.Context, g *generation, off, length int64) (int64, error, error) {
+			return m.copyFrom(ctx, w, g, off, length, timed, background)
+		}
+		copyInput := m.copyEncoderInput
+		if background || scopedSubtitle {
+			copyInput = func(ctx context.Context, read writerTo, g *generation, off, length int64) (int64, error, error) {
+				return read(ctx, g, off, length)
+			}
+		}
+		n, rerr, werr := copyInput(bodyCtx, read, g, start, length)
 		if m.opts.TracePlayback {
 			m.log.Info("loopback read", "session", s.id, "offset", start, "length", length, "written", n,
 				"took", time.Since(began), "background", background, "err", errors.Join(rerr, werr))
@@ -1411,7 +1437,7 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 		if werr != nil {
 			return werr
 		}
-		if !background {
+		if !background && scopedSubtitle {
 			m.noteEncoderReadFailure(readCtx, g, start+n, rerr)
 		}
 		return rerr

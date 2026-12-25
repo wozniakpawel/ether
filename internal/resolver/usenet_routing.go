@@ -60,14 +60,14 @@ const pinSkippedByRoutingNote = "skipped: Always Usenet only uses Usenet"
 // owner pin on it cannot apply. It matches allowsExplicit when only is set.
 // Resolver and playback both read pins through pinForResolve, so they agree.
 func pinExcludedByRouting(cfg config.Resolver, rel core.Release) bool {
-	return usenetOnlyConfigured(cfg) && rel.Protocol != core.ProtocolUsenet
+	return usenetOnlyConfigured(cfg) && rel.Protocol != core.ProtocolUsenet && !rel.OwnLocalFile()
 }
 
 func (r *usenetRouting) allows(rel core.Release) bool {
 	if r == nil {
 		return true
 	}
-	inFirst := rel.Protocol == core.ProtocolUsenet || (r.preferLocal && rel.GrantedLocalFile())
+	inFirst := rel.Protocol == core.ProtocolUsenet || (r.preferLocal && rel.GrantedLocalFile()) || (r.only && rel.OwnLocalFile())
 	return inFirst != r.fallback
 }
 
@@ -76,7 +76,7 @@ func (r *usenetRouting) allowsExplicit(rel core.Release) bool {
 		return true
 	}
 	if r.only {
-		return rel.Protocol == core.ProtocolUsenet
+		return rel.Protocol == core.ProtocolUsenet || rel.OwnLocalFile()
 	}
 	// Under "Usenet first", explicit owner pins and saved viewer version choices
 	// run once on the first pass regardless of source, and are skipped on fallback.

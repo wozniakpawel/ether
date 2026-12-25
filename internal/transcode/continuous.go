@@ -52,6 +52,10 @@ type DecoderRequest struct {
 	// limit: hardware decoding, HDR to SDR and an undistorted picture. It needs
 	// InputVideo. SoftwareDecode keeps such a source off the GPU.
 	Convert, SoftwareDecode bool
+	// DecodeOwner names the channel that decodes. Only one viewer or channel at
+	// a time may decode 4K on some graphics cards; a channel's programmes
+	// overlap and count as one. Empty for a check of the hardware.
+	DecodeOwner string
 	// Seeked marks a trusted indexed projection already starting at a keyframe.
 	// Offset is then a small forward trim, without another demuxer seek.
 	Seeked bool

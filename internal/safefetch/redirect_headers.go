@@ -316,6 +316,9 @@ func canonicalRedirectHost(host string) string {
 	return strings.TrimSuffix(strings.ToLower(trimmed), ".")
 }
 
+// URLPort is the port a URL is requested at: its own, or its scheme's.
+func URLPort(u *url.URL) string { return urlEffectivePort(u) }
+
 func urlEffectivePort(u *url.URL) string {
 	if u == nil {
 		return ""

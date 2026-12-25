@@ -307,7 +307,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if mixed {
 		pluginName = fmt.Sprintf("CASE WHEN p.name_rank>0 THEN %d ELSE 0 END", core.NearTitleName)
 	}
-	setPageRank := func(bounded bool) error {
+	setPageRank := func(bounded bool, extra int) error {
 		if mixed {
 			pluginName = "0"
 		}
@@ -319,7 +319,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		// fields, but they do not invoke the lexical scorer on those keys.
 		window := 0
 		if bounded && order.Sort == "" && anchor == 0 {
-			window = postingPagePrefix(offset, limit)
+			window = postingPagePrefix(offset, min(limit, math.MaxInt-extra)+extra)
 		}
 		var source storedLexemeRankSource
 		if window > 0 && !postgres && c.storedRankReady(ctx) {
@@ -426,7 +426,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	if anchor != 0 && leading == nil {
 		perftrace.CatalogueBranchPhase(ctx, "page_rank")
-		if err := setPageRank(false); err != nil {
+		if err := setPageRank(false, 0); err != nil {
 			return page, err
 		}
 		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
@@ -505,9 +505,17 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			members[key] = max(members[key], core.TitleNameRank(row[1]))
 		}
 	}
+	// The stored index also ranks titles that are stored but not in the library,
+	// as if they were. Their live rank places them.
+	outside := make(map[core.RatingKey]bool)
 	for _, row := range liveRanks {
 		page.Named = page.Named || row.named || row.score >= 0.83
-		if existing, ok := members[row.key]; !ok {
+		if existing, ok := members[row.key]; ok && row.outside && order.Sort == "" {
+			outside[row.key] = true
+			if existing == core.ExactTitleName {
+				page.ExactTitlePrefix--
+			}
+		} else if !ok {
 			page.Total++
 			if row.nameRank == core.ExactTitleName {
 				page.ExactTitlePrefix++
@@ -528,7 +536,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			if err != nil {
 				return page, err
 			}
-			if err := setPageRank(false); err != nil {
+			if err := setPageRank(false, 0); err != nil {
 				return page, err
 			}
 			scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
@@ -543,7 +551,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 
 	if anchor != 0 {
 		perftrace.CatalogueBranchPhase(ctx, "page_rank")
-		if err := setPageRank(false); err != nil {
+		if err := setPageRank(false, 0); err != nil {
 			return page, err
 		}
 		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
@@ -558,9 +566,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	perftrace.CatalogueBranchPhase(ctx, "page_rank")
 	sqlOffset, sqlLimit := max(0, offset), limit
 	if len(liveRanks) > 0 {
-		sqlOffset, sqlLimit = 0, limit+min(max(0, offset), math.MaxInt-limit)
+		sqlOffset, sqlLimit = 0, limit+min(max(0, offset)+len(outside), math.MaxInt-limit)
 	}
-	if err := setPageRank(true); err != nil {
+	if err := setPageRank(true, len(outside)); err != nil {
 		return page, err
 	}
 	scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
@@ -588,7 +596,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		return page, err
 	}
 
-	ranked := stored
+	ranked := slices.DeleteFunc(stored, func(row rootSearchRank) bool { return outside[row.key] })
 	if len(liveRanks) > 0 {
 		ranked = append(ranked, liveRanks...)
 		slices.SortStableFunc(ranked, func(a, b rootSearchRank) int { return compareSearchOrder(order, a, b) })
@@ -763,12 +771,22 @@ type rootSearchRank struct {
 	score              float64
 	leadPosition       int
 	named              bool // a live title's name answers the query
+	outside            bool // a live title the library does not hold
 	live               *core.Title
 }
 
+// sameNameGroup reports whether a title's name answers the query: it is the
+// title or that of its series, give or take an article or a letter. Those come first, and among them
+// the score decides, which weighs how well the name fits and how well known the
+// title is: "matrix" means The Matrix before four films called just "Matrix".
+func sameNameGroup(rank core.TitleNameRank) bool { return rank > UnmatchedTitleName }
+
 func compareRootSearchRank(a, b rootSearchRank) int {
-	if value := cmp.Compare(b.nameRank, a.nameRank); value != 0 {
-		return value
+	if named := sameNameGroup(a.nameRank); named != sameNameGroup(b.nameRank) {
+		if named {
+			return -1
+		}
+		return 1
 	}
 	if value := cmp.Compare(b.score, a.score); value != 0 {
 		return value
@@ -785,11 +803,11 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 		return nil, err
 	}
 	ranks := make([]rootSearchRank, 0, len(live))
-	match := TitleNameMatcher(query)
+	match := titleNameRanks(query)
 	for i := range live {
-		nameRank := match(live[i])
+		nameRank, evidence := match(live[i])
 		rank := rootSearchRank{key: keys[i], nameRank: nameRank, score: live[i].SearchScore,
-			popularity: live[i].Popularity, live: &live[i], named: nameRank > UnmatchedTitleName}
+			popularity: live[i].Popularity, live: &live[i], named: evidence > UnmatchedTitleName, outside: live[i].SearchOutside}
 		if live[i].SearchOutside || mixed && live[i].Key.IsPluginKey() {
 			// The name rank leads the order, so it would put every long-tail
 			// namesake ("Button", "The Button", "Buttons") above the library's
@@ -818,6 +836,8 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 
 // StoredRootSearchPage merges ranked catalogue keys with admitted plugin
 // sources before reading display metadata for a single page.
+// It does not hide anything from a viewer by itself: the caller's check decides
+// about every stored title, also one outside the browsable catalogue.
 func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, order core.SearchPageOrder, offset, limit int,
 	pluginRanks []core.StoredPluginSearchRank, pluginLive []core.Title, leading core.SearchLeadingResults, authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
 	perftrace.CatalogueBranchPhase(ctx, "index_candidates")

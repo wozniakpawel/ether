@@ -80,13 +80,16 @@ func (b *Broker) noteStartupVideoFailure(ctx context.Context, s *brokerSession) 
 	hs, ok := b.transcodeSession(s.public.ID)
 	failed, reportsFailure := hs.(interface{ StartupOutputFailed() bool })
 	if ok && reportsFailure && failed.StartupOutputFailed() {
-		return b.recordStartupVideoFailure(ctx, s, ps, "startup output failed")
+		return b.recordOwnStartupFailure(s, ps)
 	}
 	return nil
 }
 
 // Explicit player failures carry stronger evidence than a stop or timeout.
 func (b *Broker) notePlayerStartupVideoFailure(ctx context.Context, s *brokerSession, requireDelivery bool) *startupRetryFailure {
+	if own := b.noteStartupVideoFailure(ctx, s); own != nil {
+		return own // the player had nothing to decode
+	}
 	if ps := b.startupFailureSession(s); ps != nil && (!requireDelivery || ps.MediaDelivered()) {
 		return b.recordStartupVideoFailure(ctx, s, ps, "player reported startup failure")
 	}
@@ -113,8 +116,58 @@ func (b *Broker) NoteEncoderStartupFailure(ctx context.Context, id, input string
 				ps = &snapshot
 			}
 		}
-		b.recordStartupVideoFailure(ctx, &s, ps, "encoder startup failed")
+		b.recordOwnStartupFailure(&s, ps)
 	}
+}
+
+// ownFailureTTL is how long a start that Ether's own encoder failed steers the
+// same device's next one for that file. It lets the viewer press Play again and
+// get a picture. It says nothing about the device, so it is never stored.
+const ownFailureTTL = 10 * time.Minute
+
+type ownStartupFailure struct {
+	device deviceKey
+	name   string
+}
+
+func (f startupVideoFailure) ownCurrent(now time.Time) bool {
+	return now.Sub(time.UnixMilli(f.At)) < ownFailureTTL
+}
+
+func (b *Broker) recordOwnStartupFailure(s *brokerSession, ps *core.PlaySession) *startupRetryFailure {
+	codec, height := deliveredStartupVideo(ps, s.decision)
+	if codec == "" || height <= 0 {
+		return nil
+	}
+	key := deviceKey{viewer: s.public.ViewerID, protocol: s.public.Protocol, device: s.public.Device.ID}
+	prefix := startupFailurePrefix(ps)
+	now, id := b.deps.Now(), ownStartupFailure{key, prefix + codec}
+	b.mu.Lock()
+	maps.DeleteFunc(b.ownStartupFailures, func(_ ownStartupFailure, f startupVideoFailure) bool { return !f.ownCurrent(now) })
+	if b.ownStartupFailures == nil {
+		b.ownStartupFailures = make(map[ownStartupFailure]startupVideoFailure)
+	}
+	b.ownStartupFailures[id] = startupVideoFailure{Height: stricterLimit(b.ownStartupFailures[id].Height, height), At: now.UnixMilli()}
+	b.mu.Unlock()
+	b.logStartupVideoObservation("Ether could not make the video for this start; the next one uses a simpler picture", key, prefix+codec, height, "encoder startup failed")
+	return &startupRetryFailure{prefix: prefix, codec: codec, height: height}
+}
+
+// withOwnStartupFailures adds this server's recent failures for the file to
+// what the device is known to have failed.
+func (b *Broker) withOwnStartupFailures(failed map[string]int, key deviceKey, prefix string) map[string]int {
+	now := b.deps.Now()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for id, f := range b.ownStartupFailures {
+		if codec, ok := strings.CutPrefix(id.name, prefix); ok && id.device == key && f.ownCurrent(now) {
+			if failed == nil {
+				failed = make(map[string]int)
+			}
+			failed[codec] = stricterLimit(failed[codec], f.Height)
+		}
+	}
+	return failed
 }
 
 func (b *Broker) recordStartupVideoFailure(ctx context.Context, s *brokerSession, ps *core.PlaySession, reason string) *startupRetryFailure {
@@ -175,7 +228,8 @@ func (b *Broker) applyStartupRecovery(ctx context.Context, req *frontend.PlanReq
 func (b *Broker) startupRecoveryFailures(ctx context.Context, req *frontend.PlanRequest, ps *core.PlaySession) func() map[string]int {
 	return sync.OnceValue(func() map[string]int {
 		key := deviceKey{viewer: req.Viewer.ID, protocol: req.Protocol, device: req.Device.ID}
-		return b.startupVideoFailuresForVersion(ctx, key, startupFailurePrefix(ps), req.Caps.Version)
+		prefix := startupFailurePrefix(ps)
+		return b.withOwnStartupFailures(b.startupVideoFailuresForVersion(ctx, key, prefix, req.Caps.Version), key, prefix)
 	})
 }
 

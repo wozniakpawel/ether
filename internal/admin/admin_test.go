@@ -408,6 +408,26 @@ func TestStremioAddonCountsAsSource(t *testing.T) {
 	}
 }
 
+func TestOwnMediaNeedsNoSourceAndNoIndexer(t *testing.T) {
+	store := newStore(t, func(c *config.Config) {
+		c.Plex.Token, c.Plex.Claimed = "owner-token", true
+		c.Cache.Dir = t.TempDir()
+	})
+	for _, own := range []admin.OwnMedia{{}, {Folders: true}, {LiveTV: true}} {
+		h := admin.NewHandler(admin.Deps{
+			Config: store, IsOwnerToken: storedOwner(store),
+			OwnMedia: func(context.Context) admin.OwnMedia { return own },
+		})
+		var st struct {
+			RequiredComplete bool `json:"requiredComplete"`
+		}
+		decode(t, serve(h, req(http.MethodGet, "/ether/api/setup/status", "")), &st)
+		if st.RequiredComplete != (own.Folders || own.LiveTV) {
+			t.Errorf("%+v: complete %v", own, st.RequiredComplete)
+		}
+	}
+}
+
 func TestSetupReportsCacheRestartUntilSavedDirectoryIsActive(t *testing.T) {
 	store := newStore(t, seededConfig)
 	activeDir := store.Get().Cache.Dir

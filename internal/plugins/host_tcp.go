@@ -194,8 +194,8 @@ func (h *host) tcpAccess(ctx context.Context, address string) (tcpAccess, error)
 	if p == nil || address == "" || playbackSocketRevoked(ctx, g) {
 		return tcpAccess{}, ErrPermissionDenied
 	}
-	host, _, _ := net.SplitHostPort(address)
-	if h.m.CheckIndexerNetwork(host) != nil {
+	host, port, _ := net.SplitHostPort(address)
+	if h.m.checkIndexerNetwork(host, port) != nil {
 		return tcpAccess{}, ErrPermissionDenied
 	}
 	access := tcpAccess{permission: p}
@@ -293,7 +293,7 @@ func (h *host) dialTCP(ctx context.Context, scope *tcpScope, address string, imp
 }
 
 func (h *host) openTCP(ctx context.Context, access tcpAccess, address string) (net.Conn, netip.Addr, *tls.Config, error) {
-	host, _, _ := net.SplitHostPort(address)
+	host, port, _ := net.SplitHostPort(address)
 	p := access.permission
 	cfg := &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12}
 	if p.CASetting != "" || p.InsecureSetting != "" {
@@ -324,7 +324,7 @@ func (h *host) openTCP(ctx context.Context, access tcpAccess, address string) (n
 	for _, ip := range ips {
 		ip = ip.Unmap()
 		if !access.allowsIP(address, ip) ||
-			h.m.CheckIndexerNetwork(ip.String()) != nil {
+			h.m.checkIndexerNetwork(ip.String(), port) != nil {
 			return nil, netip.Addr{}, nil, ErrPermissionDenied
 		}
 	}

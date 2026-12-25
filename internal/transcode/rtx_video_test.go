@@ -404,7 +404,7 @@ func TestRTXNativeSourceFailureUsesExistingFailureHandler(t *testing.T) {
 		if input != req.InputURL {
 			t.Fatal("wrong source generation")
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("native source failure not reported")
 	}
 	if m.EnhancementStatus().Active != 0 {

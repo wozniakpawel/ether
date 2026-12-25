@@ -176,8 +176,3 @@ func paintTurnedLabel(dst *image.RGBA, rect image.Rectangle, t *labelText, text 
 	})
 	z.Draw(dst, r, image.NewUniform(ink), image.Point{})
 }
-
-// capHeight is the height of a capital in pixels.
-func (t *labelText) capHeight() float64 {
-	return float64(t.face.Metrics().CapHeight) / 64
-}

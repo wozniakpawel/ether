@@ -188,6 +188,32 @@ func (s surfaceLiveTV) Groups(ctx context.Context, u *frontend.User) ([]frontend
 	return h.Groups(ctx, viewer)
 }
 
+func (s surfaceLiveTV) GuideTabLimits(ctx context.Context, u *frontend.User) (string, bool, error) {
+	h, ok := s.host().(frontend.LiveGuideTabs)
+	if !ok {
+		return "", false, core.ErrNotAvailable
+	}
+	ctx = s.withApp(ctx)
+	viewer, err := s.viewer(ctx, u)
+	if err != nil {
+		return "", false, err
+	}
+	return h.GuideTabLimits(ctx, viewer)
+}
+
+func (s surfaceLiveTV) GroupsAmong(ctx context.Context, u *frontend.User, ids []string) ([]frontend.LiveGroup, error) {
+	h, ok := s.host().(frontend.LiveGuideTabs)
+	if !ok {
+		return nil, core.ErrNotAvailable
+	}
+	ctx = s.withApp(ctx)
+	viewer, err := s.viewer(ctx, u)
+	if err != nil {
+		return nil, err
+	}
+	return h.GroupsAmong(ctx, viewer, ids)
+}
+
 func (s surfaceLiveTV) GroupChannels(ctx context.Context, u *frontend.User, id string) ([]frontend.LiveTVChannel, error) {
 	ctx = s.withApp(ctx)
 	viewer, err := s.viewer(ctx, u)
@@ -1007,6 +1033,12 @@ func (s surfaceLiveTV) GuideForChannels(ctx context.Context, u *frontend.User, f
 	}
 	return h.GuideForChannels(s.withApp(ctx), u, from, until, channelIDs)
 }
+func (s surfaceLiveTV) MovedProgrammeID(id string) string {
+	if h, ok := s.host().(frontend.LiveTVProgrammeMover); ok {
+		return h.MovedProgrammeID(id)
+	}
+	return id
+}
 func (s surfaceLiveTV) GuideForChannelBatches(ctx context.Context, u *frontend.User, from, until time.Time, batches [][]string) ([][]frontend.LiveTVProgramme, error) {
 	h, ok := s.host().(frontend.LiveTVGuideBatchReader)
 	if !ok {
@@ -1179,6 +1211,7 @@ func (s surfaceLiveTV) LogoKey() []byte {
 var (
 	_ frontend.LiveTV                   = surfaceLiveTV{}
 	_ frontend.LiveTVGroups             = surfaceLiveTV{}
+	_ frontend.LiveGuideTabs            = surfaceLiveTV{}
 	_ frontend.LiveTVQualityNegotiator  = surfaceLiveTV{}
 	_ frontend.LiveTVActivity           = surfaceLiveTV{}
 	_ frontend.LiveTVSearch             = surfaceLiveTV{}
@@ -1576,6 +1609,21 @@ func (s surfaceLiveTV) LiveHomeShelves(ctx context.Context, v *frontend.Viewer, 
 		out[kind] = shelf
 	}
 	return out, nil
+}
+
+func (s surfaceLiveTV) LiveOnNow(ctx context.Context, v *frontend.Viewer, now time.Time, ids []string) ([]frontend.LiveTVChannel, []frontend.LiveTVProgramme, error) {
+	if !s.appsOffered() {
+		return nil, nil, core.ErrNotAvailable
+	}
+	cs, ps, err := s.app.livetv.OnNowForIDs(s.withApp(core.WithCatalogViewer(ctx, v)), v, now, now.Add(time.Second), ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	channels := make([]frontend.LiveTVChannel, 0, len(cs))
+	for _, c := range cs {
+		channels = append(channels, livetv.ToFrontendChannel(c))
+	}
+	return channels, livetv.ToFrontendProgrammes(ps), nil
 }
 
 func (s surfaceLiveTV) LiveHomeRevision(ctx context.Context, v *frontend.Viewer) string {

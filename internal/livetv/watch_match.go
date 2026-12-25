@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -352,7 +351,7 @@ func (s *Service) channelWatchHealth(ctx context.Context, c Channel, now time.Ti
 	activeCount := 0
 	unpausedCount := 0
 	healthyCount := 0
-	sweptUnavailable := s.sweepState(c) == "unavailable"
+	gone := s.channelHealth(c) == channelUnavailable
 
 	for _, src := range inputs {
 		if !src.Enabled || !s.autoDonorActive(src.AutoFrom) {
@@ -376,7 +375,7 @@ func (s *Service) channelWatchHealth(ctx context.Context, c Channel, now time.Ti
 			}
 		}
 		unpausedCount++
-		if sweptUnavailable {
+		if gone {
 			continue // keep scanning only to see whether all active inputs are paused
 		}
 		if effSourceID != "" && !s.sourceAccountHealthy(effSourceID, entry, now) {
@@ -395,7 +394,7 @@ func (s *Service) channelWatchHealth(ctx context.Context, c Channel, now time.Ti
 	if activeCount > 0 && unpausedCount == 0 {
 		return watchChannelPaused
 	}
-	if sweptUnavailable || activeCount == 0 || healthyCount == 0 {
+	if gone || activeCount == 0 || healthyCount == 0 {
 		return watchChannelUnhealthy
 	}
 	return watchChannelHealthy
@@ -432,8 +431,10 @@ func (s *Service) watchGuideRevision(ctx context.Context, u *core.User) (string,
 	}
 	rw := s.viewerRecentWatchedGen(u)
 	sum := sha256.New()
-	_, _ = fmt.Fprintf(sum, "g=%d|h=%d|u=%d|owner=%t|rat=%s|libs=%v|pol=%s|sr=%d|rw=%d|app=%s",
-		gen, healthRev, u.ID, u.IsOwner, u.MaxContentRating, u.AllowedLibraries, rawPol, sr, rw, core.LiveApp(ctx))
+	var genres Policy
+	s.loadViewerGenres(u, &genres)
+	_, _ = fmt.Fprintf(sum, "g=%d|h=%d|u=%d|owner=%t|rat=%s|genres=%q|libs=%v|pol=%s|sr=%d|rw=%d|app=%s",
+		gen, healthRev, u.ID, u.IsOwner, u.MaxContentRating, genres.blockedGenres, u.AllowedLibraries, rawPol, sr, rw, core.LiveApp(ctx))
 	return fmt.Sprintf("g%d:h%d:%s", gen, healthRev, hex.EncodeToString(sum.Sum(nil)[:8])), gen, nil
 }
 
@@ -775,7 +776,7 @@ func (s *Service) WatchCandidatesQuery(ctx context.Context, u *core.User, q Watc
 	var discoveredChanIDs []string
 	collectJoinedProg := func(id string, raw []byte) {
 		var p Programme
-		if err := json.Unmarshal(raw, &p); err != nil {
+		if err := decodeAiring(raw, &p); err != nil {
 			return
 		}
 		discoveredProgs = append(discoveredProgs, rawChanProg{channelID: id, prog: p})
@@ -893,6 +894,10 @@ func (s *Service) scanWatchTimeSliceJoined(
 	limit int,
 	emit func(channelID string, raw []byte),
 ) error {
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return err
+	}
 	order := "ASC"
 	if !asc {
 		order = "DESC"
@@ -900,7 +905,7 @@ func (s *Service) scanWatchTimeSliceJoined(
 	query := `SELECT c.id, p.data
 FROM (
 	SELECT source_id, channel_id, data
-	FROM livetv_active_programmes
+	FROM ` + form.view() + `
 	WHERE start_ms>=? AND start_ms<? AND end_ms>?
 	ORDER BY start_ms ` + order + `
 	LIMIT ?
@@ -912,7 +917,7 @@ JOIN livetv_channels c
 		query = `SELECT c.id, p.data
 FROM (
 	SELECT source_id, channel_id, data
-	FROM livetv_active_programmes
+	FROM ` + form.view() + `
 	WHERE start_ms>=? AND start_ms<? AND end_ms>?
 	ORDER BY start_ms ` + order + `
 	LIMIT ?
@@ -1134,10 +1139,9 @@ func (s *Service) searchWatchProgrammesHeadToHead(ctx context.Context, pg bool, 
 	if len(b) > 6 {
 		b = b[:6]
 	}
-	var expr, query string
+	var expr string
 	if pg {
 		expr = "(" + strings.Join(a, " | ") + ") & (" + strings.Join(b, " | ") + ")"
-		query = `SELECT c.id, p.data FROM livetv_programmes p LEFT JOIN livetv_guide_generations g ON g.storage_id=p.source_id JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=COALESCE(g.source_id,p.source_id) AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.source_id=` + guideStorageFor("COALESCE(g.source_id,p.source_id)") + ` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	} else {
 		qa := make([]string, len(a))
 		for i, w := range a {
@@ -1148,12 +1152,13 @@ func (s *Service) searchWatchProgrammesHeadToHead(ctx context.Context, pg bool, 
 			qb[i] = `"` + w + `"`
 		}
 		expr = "(" + strings.Join(qa, " OR ") + ") AND (" + strings.Join(qb, " OR ") + ")"
-		query = `SELECT c.id, p.data FROM livetv_search_programmes f CROSS JOIN livetv_programmes p
-		ON p.source_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start
-		LEFT JOIN livetv_guide_generations g ON g.storage_id=p.source_id
-		JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+COALESCE(g.source_id,p.source_id) AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.source_id=` + guideStorageFor("COALESCE(g.source_id,p.source_id)") + ` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	}
-	rows, err := s.o.DB.QueryContext(ctx, query, expr, fromMS, untilMS, limit)
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return err
+	}
+	from, _ := form.searched(pg)
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT c.id, `+form.data()+` FROM `+from+` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`, expr, fromMS, untilMS, limit)
 	if err != nil {
 		return err
 	}
@@ -1174,22 +1179,22 @@ func (s *Service) searchWatchProgrammesByPhrase(ctx context.Context, pg bool, ph
 	if len(words) == 0 {
 		return nil
 	}
-	var expr, query string
+	var expr string
 	if pg {
 		expr = strings.Join(words, " & ")
-		query = `SELECT c.id, p.data FROM livetv_programmes p LEFT JOIN livetv_guide_generations g ON g.storage_id=p.source_id JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=COALESCE(g.source_id,p.source_id) AND (c.data::jsonb->>'guideId')=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.source_id=` + guideStorageFor("COALESCE(g.source_id,p.source_id)") + ` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	} else {
 		q := make([]string, len(words))
 		for i, w := range words {
 			q[i] = `"` + w + `"`
 		}
 		expr = strings.Join(q, " AND ")
-		query = `SELECT c.id, p.data FROM livetv_search_programmes f CROSS JOIN livetv_programmes p
-		ON p.source_id=f.source AND p.channel_id=f.channel AND p.start_ms=f.start
-		LEFT JOIN livetv_guide_generations g ON g.storage_id=p.source_id
-		JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+COALESCE(g.source_id,p.source_id) AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.source_id=` + guideStorageFor("COALESCE(g.source_id,p.source_id)") + ` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`
 	}
-	rows, err := s.o.DB.QueryContext(ctx, query, expr, fromMS, untilMS, limit)
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return err
+	}
+	from, _ := form.searched(pg)
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT c.id, `+form.data()+` FROM `+from+` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms, c.id LIMIT ?`, expr, fromMS, untilMS, limit)
 	if err != nil {
 		return err
 	}

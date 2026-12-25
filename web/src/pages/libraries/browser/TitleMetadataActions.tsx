@@ -21,6 +21,7 @@ import type { TitleCard, TitleDetail } from "../../../lib/contract";
 import type { ArrTitle } from "./arrTitle";
 import { CreateTitleDrawer, type AttachedSource, type ManualTitleSeed } from "./CreateTitleDrawer";
 import { TitleActionsPopover } from "./TitleActionsPopover";
+import { tmdbHref } from "./titleSites";
 
 type MatchCandidate = TitleCard & { source: string; providerId: string };
 
@@ -445,7 +446,7 @@ function MatchCard({
       </label>
       {title.source === "tmdb" && title.providerId ? (
         <a
-          href={`https://www.themoviedb.org/${isShow ? "tv" : "movie"}/${encodeURIComponent(title.providerId)}`}
+          href={tmdbHref(title.type, title.providerId)}
           target="_blank"
           rel="noreferrer"
           className="absolute right-3 top-3 inline-flex items-center gap-0.5 rounded text-xs text-fg-muted hover:text-fg hover:underline focus-visible:ring-2 focus-visible:ring-ring max-md:right-1 max-md:top-1 max-md:min-h-10 max-md:px-2"

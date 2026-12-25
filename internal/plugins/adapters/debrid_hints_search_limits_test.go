@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/debrid"
@@ -163,33 +164,35 @@ func TestDebridCacheHintsSearchReadyFollowsReservations(t *testing.T) {
 // While a search-time ask is in flight the plugin is skipped at once,
 // never queued, even past the 5 s spacing.
 func TestDebridCacheHintsSearchOneInFlight(t *testing.T) {
-	caller := &searchCaller{block: make(chan struct{}), enter: make(chan struct{}, 1)}
-	clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
-	h := newSearchHints(caller, clock, "p")
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		h.askSearch(t, "movie:1")
-	}()
-	<-caller.enter
-	clock.add(10 * time.Second)
-	start := time.Now()
-	h.askSearch(t, "movie:2")
-	if took := time.Since(start); took > 100*time.Millisecond {
-		t.Fatalf("waited %v behind an ask in flight", took)
-	}
-	close(caller.block)
-	<-done
-	if n := len(caller.calls()); n != 1 {
-		t.Fatalf("asked %d times while one ask was in flight", n)
-	}
-	caller.mu.Lock()
-	caller.enter = nil
-	caller.mu.Unlock()
-	h.askSearch(t, "movie:2")
-	if n := len(caller.calls()); n != 2 {
-		t.Fatalf("not asked once the first ask ended (%d calls)", n)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		caller := &searchCaller{block: make(chan struct{}), enter: make(chan struct{}, 1)}
+		clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
+		h := newSearchHints(caller, clock, "p")
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.askSearch(t, "movie:1")
+		}()
+		<-caller.enter
+		clock.add(10 * time.Second)
+		start := time.Now()
+		h.askSearch(t, "movie:2")
+		if took := time.Since(start); took != 0 {
+			t.Fatalf("waited %v behind an ask in flight", took)
+		}
+		close(caller.block)
+		<-done
+		if n := len(caller.calls()); n != 1 {
+			t.Fatalf("asked %d times while one ask was in flight", n)
+		}
+		caller.mu.Lock()
+		caller.enter = nil
+		caller.mu.Unlock()
+		h.askSearch(t, "movie:2")
+		if n := len(caller.calls()); n != 2 {
+			t.Fatalf("not asked once the first ask ended (%d calls)", n)
+		}
+	})
 }
 
 // Concurrent searches for one title ask the plugin once.

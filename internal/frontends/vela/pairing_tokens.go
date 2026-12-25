@@ -77,7 +77,11 @@ func (i *instance) tokenResult(w http.ResponseWriter, r *http.Request, access, r
 		}
 		if err != nil {
 			_ = i.host.Identity.Revoke(pctx, access)
-			fail(out, err, r)
+			if errors.Is(err, frontend.ErrIdentityUnavailable) {
+				problem(out, http.StatusServiceUnavailable, "transient", "identity_unavailable")
+			} else {
+				fail(out, err, r)
+			}
 		} else {
 			send(out, 200, object{"accessToken": access, "refreshToken": refresh, "expiresAt": expires.UTC().Format(time.RFC3339), "viewer": viewerWire(v)})
 		}
@@ -119,6 +123,10 @@ func (i *instance) writeTokenResult(w http.ResponseWriter, r *http.Request, acce
 			return
 		}
 		v, _, err := resolver.ResolveDevice(r.Context(), access, d)
+		if errors.Is(err, frontend.ErrIdentityUnavailable) {
+			problem(w, http.StatusServiceUnavailable, "transient", "identity_unavailable")
+			return
+		}
 		if err != nil || v == nil {
 			fail(w, frontend.ErrUnauthorized)
 			return

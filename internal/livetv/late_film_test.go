@@ -81,10 +81,12 @@ func TestLateFilmStaysOnAir(t *testing.T) {
 		still     int  // pictures that may stand still
 		behind    bool // stays behind the schedule
 		lead      bool // the output first runs ahead as fast as it can
+		reduced   bool // a 4K copy on a smaller channel
 	}{
 		{name: "4K opens slowly", format: large, opening: time.Second, perSecond: 41, behind: true},
 		{name: "4K builds up a lead", format: large, opening: time.Second, perSecond: 41, behind: true, lead: true},
 		{name: "4K source silent in the middle", format: large, opening: time.Second, perSecond: 41, silentAt: 200, silent: 2 * time.Second, still: 60, behind: true},
+		{name: "4K on a 1080p channel opens slowly", format: transcode.RawFormat{Width: 1280, Height: 720, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}, opening: time.Second, perSecond: 41, behind: true, reduced: true},
 		{name: "1080p opens slowly", format: smallBroadcastFormat(), opening: time.Second, perSecond: 300, still: 45},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -94,7 +96,7 @@ func TestLateFilmStaysOnAir(t *testing.T) {
 					opens++
 					began := time.Now()
 					time.Sleep(tc.opening)
-					return &overlayDecoder{Decoder: &numberedDecoder{broadcastFakeDecoder: &broadcastFakeDecoder{format: tc.format, closed: make(chan struct{})}, perSecond: tc.perSecond, silentAt: tc.silentAt, silent: tc.silent}, format: tc.format, wallStart: began}, nil, nil
+					return &overlayDecoder{Decoder: &numberedDecoder{broadcastFakeDecoder: &broadcastFakeDecoder{format: tc.format, closed: make(chan struct{})}, perSecond: tc.perSecond, silentAt: tc.silentAt, silent: tc.silent}, format: tc.format, wallStart: began, reducedUHD: tc.reduced}, nil, nil
 				}}
 				runner := &numberRunner{}
 				var planner broadcastPlanner = broadcastFakePlanner{plan: film}
@@ -120,6 +122,7 @@ func TestLateFilmStaysOnAir(t *testing.T) {
 				moving := false // a cut fades the sound of its first picture
 				for i, p := range runner.pairs {
 					switch {
+					case tc.reduced && last == 0 && p[0] == 16: // black until the film opens
 					case p[0] == last || p[0] == 0:
 						if last != 0 {
 							still++
@@ -154,13 +157,18 @@ func TestLateFilmStaysOnAir(t *testing.T) {
 // A decoder slower than the film may fall behind only so far. Then the film is
 // opened again, where the schedule is.
 func TestSlowFilmDecoderIsOpenedAgain(t *testing.T) {
+	t.Run("4K", func(t *testing.T) { slowFilmDecoder(t, 2048, 1152, false, 40*time.Second) })
+	t.Run("4K on a smaller channel", func(t *testing.T) { slowFilmDecoder(t, 1280, 720, true, 25*time.Second) })
+}
+
+func slowFilmDecoder(t *testing.T, width, height int, reduced bool, least time.Duration) {
 	synctest.Test(t, func(t *testing.T) {
-		f := transcode.RawFormat{Width: 2048, Height: 1152, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
+		f := transcode.RawFormat{Width: width, Height: height, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
 		origin := time.Now()
 		var opened []time.Duration
 		film := broadcastPlan{id: "film", element: "programme", programme: true, mediaKey: 1, start: origin.Add(-time.Minute), end: origin.Add(time.Hour), open: func(context.Context) (transcode.Decoder, func(), error) {
 			opened = append(opened, time.Since(origin))
-			return &overlayDecoder{Decoder: &numberedDecoder{broadcastFakeDecoder: &broadcastFakeDecoder{format: f, closed: make(chan struct{})}, perSecond: 20}, format: f, wallStart: time.Now()}, nil, nil
+			return &overlayDecoder{Decoder: &numberedDecoder{broadcastFakeDecoder: &broadcastFakeDecoder{format: f, closed: make(chan struct{})}, perSecond: 20}, format: f, wallStart: time.Now(), reducedUHD: reduced}, nil, nil
 		}}
 		b, err := newBroadcast(t.Context(), &numberRunner{}, broadcastFakePlanner{plan: film}, f)
 		if err != nil {
@@ -173,8 +181,8 @@ func TestSlowFilmDecoderIsOpenedAgain(t *testing.T) {
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		b.close()
-		if len(opened) != 2 || opened[1] < 20*time.Second {
-			t.Errorf("opened the film at %v, want once more after it fell %s behind", opened, broadcastMostLate)
+		if len(opened) != 2 || opened[1] < least || opened[1] > least+10*time.Second {
+			t.Errorf("opened the film at %v, want once more about %s later", opened, least)
 		}
 	})
 }

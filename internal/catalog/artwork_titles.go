@@ -54,6 +54,45 @@ func (c *Catalog) summaryTitle(key core.RatingKey) (core.Title, bool) {
 	return t, ok
 }
 
+// StoredTitleKeys implements frontend.StoredTitleKeys: one row of the table for
+// each key.
+func (c *Catalog) StoredTitleKeys(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	keys = uniqueRatingKeys(keys)
+	out := make(map[core.RatingKey]bool, len(keys))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	aliases, err := c.ResolveTitleAliases(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	of := make(map[core.RatingKey][]core.RatingKey, len(keys))
+	resolved := make([]core.RatingKey, len(keys))
+	for n, key := range keys {
+		resolved[n] = key
+		if canonical := aliases[key]; canonical != 0 {
+			resolved[n] = canonical
+		}
+		of[resolved[n]] = append(of[resolved[n]], key)
+	}
+	filter, args := c.keyMembership("key", false, resolved)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), "SELECT key FROM catalog_titles WHERE "+filter, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		for _, asked := range of[key] {
+			out[asked] = true
+		}
+	}
+	return out, rows.Err()
+}
+
 // StoredShowArtworkParents projects the fields ArtPath inherits from a show.
 // It includes held summaries, as StoredTitle does, and leaves absent keys
 // absent so an entire page can share one lookup, including misses.

@@ -271,7 +271,23 @@ func TestEncoderStartupFailureSteersNextAutomaticPick(t *testing.T) {
 		t.Fatal("failure on a replaced input changed automatic playback")
 	}
 	b.NoteEncoderStartupFailure(ctx, binding.public.ID, playback.InputURL(ps.ID))
+	automatic := req
 	if !b.applyStartupRecovery(ctx, &req, ps, info, decision, nil) || req.Caps.MaxHeight != 1080 {
 		t.Fatalf("failed 2160p encode did not steer the next automatic pick: %+v", req.Caps)
+	}
+	// It is this server's failure. The device is not marked, and soon the file
+	// is made in full size again.
+	key := deviceKey{viewer: viewer.ID, protocol: "jellyfin", device: device.ID}
+	if got := b.startupVideoFailuresForVersion(ctx, key, startupFailurePrefix(ps), ""); len(got) != 0 {
+		t.Fatalf("the device was marked: %v", got)
+	}
+	other := automatic
+	other.Device.ID = "another device"
+	if b.applyStartupRecovery(ctx, &other, ps, info, decision, nil) {
+		t.Fatal("the failure steered another device")
+	}
+	b.deps.Now = func() time.Time { return time.Now().Add(ownFailureTTL) }
+	if b.applyStartupRecovery(ctx, &automatic, ps, info, decision, nil) {
+		t.Fatalf("an old failure of this server still limits the picture: %+v", automatic.Caps)
 	}
 }

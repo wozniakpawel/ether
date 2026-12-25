@@ -130,8 +130,8 @@ func clientEligibility(caps core.ClientCaps) (string, bool) {
 	excluded := slices.Clone(caps.BroadcastExclude)
 	slices.Sort(excluded)
 	excluded = slices.Compact(excluded)
-	extra := fmt.Sprintf("|%d|%d|%d|%d|%d|%q|%v|%v|%d|%d", caps.DeviceMaxHeight, caps.QualityRuleMaxHeight, caps.QualityRuleMaxBitrateKbps,
-		caps.UploadBudgetCapKbps, caps.BroadcastBitrateKbps, excluded, caps.DVProfilesForced, caps.DeviceMaxHeightCaptured, caps.PreferredSourceHeight, caps.ChannelPreloadMaxHeight())
+	extra := fmt.Sprintf("|%d|%d|%d|%d|%d|%q|%v|%v|%d|%d|%v", caps.DeviceMaxHeight, caps.QualityRuleMaxHeight, caps.QualityRuleMaxBitrateKbps,
+		caps.UploadBudgetCapKbps, caps.BroadcastBitrateKbps, excluded, caps.DVProfilesForced, caps.DeviceMaxHeightCaptured, caps.PreferredSourceHeight, caps.ChannelPreloadMaxHeight(), caps.BroadcastLastResort)
 	sum := sha256.Sum256(append(b, extra...))
 	return hex.EncodeToString(sum[:12]), true
 }

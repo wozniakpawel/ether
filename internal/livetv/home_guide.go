@@ -82,7 +82,7 @@ CREATE INDEX livetv_home_bucket_time ON livetv_guide_buckets(bucket,start_ms,sou
 	// the last page GuideShelf reads the programmes themselves.
 	store.RegisterSQLiteChunks(component, 1, func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
 		if cursor == "" {
-			_, err := tx.ExecContext(ctx, schema+triggers)
+			_, err := tx.ExecContext(ctx, store.WithoutRetired(store.SQLite, schema)+triggers)
 			return "0", false, err
 		}
 		after, err := strconv.ParseInt(cursor, 10, 64)
@@ -170,6 +170,10 @@ func (s *Service) GuideShelf(ctx context.Context, u *core.User, from, until time
 	}
 	args := []any{string(body), guideBucketName(category), from.Add(-24 * time.Hour).UnixMilli(), until.UnixMilli(), from.UnixMilli(), min(max(1, limit)*4+1, 801)}
 	dialect := store.DialectOf(s.o.DB)
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	query := `WITH channels(id,source,guide,unused) AS (` + shelfChannelRows(dialect) + `),
  chosen AS (
  SELECT c.id,b.source_id,b.channel_id,b.start_ms FROM livetv_guide_buckets b
@@ -179,7 +183,23 @@ func (s *Service) GuideShelf(ctx context.Context, u *core.User, from, until time
  ) SELECT c.id,p.data FROM chosen c JOIN livetv_programmes p
  ON p.source_id=c.source_id AND p.channel_id=c.channel_id AND p.start_ms=c.start_ms
  ORDER BY c.start_ms,c.id,c.source_id,c.channel_id`
-	if dialect == store.Postgres {
+	if form.lean {
+		// Everything on now or later is "all"; a category or genre has rows of
+		// its own on SQLite and an index over the airing on PostgreSQL.
+		airings, in := `livetv_airings p`, `?2='all'`
+		if bucket := guideBucketName(category); bucket != "all" {
+			airings, in = `livetv_airing_buckets b CROSS JOIN livetv_airings p ON p.id=b.airing`, `b.bucket=?2 AND b.start_ms>=?3 AND b.start_ms<?4`
+			if dialect == store.Postgres {
+				airings, in = `livetv_airings p`, `livetv_airing_buckets(p.data) @> ARRAY[CAST(?2 AS TEXT)]`
+			}
+		}
+		// As many as are read for the page, in the order of their start.
+		query = `WITH channels(id,source,guide,unused) AS (` + shelfChannelRows(dialect) + `)
+		SELECT c.id,` + form.data() + ` FROM ` + airings + `
+		JOIN livetv_airing_channels k ON k.id=p.channel JOIN channels c ON c.source=k.source_id AND c.guide=k.guide_id
+		WHERE ` + in + ` AND p.start_ms>=?3 AND p.start_ms<?4 AND p.end_ms>?5
+		ORDER BY p.start_ms,k.source_id,k.guide_id,c.id LIMIT ?6`
+	} else if dialect == store.Postgres {
 		query = `WITH channels(id,source,guide,unused) AS (` + shelfChannelRows(dialect) + `)
 		SELECT c.id,p.data FROM livetv_programmes p JOIN channels c
 		    ON p.source_id=` + guideStorageFor("c.source") + ` AND p.channel_id=c.guide
@@ -217,7 +237,7 @@ func (s *Service) GuideShelf(ctx context.Context, u *core.User, from, until time
 			return nil, nil, err
 		}
 		var p Programme
-		if err := json.Unmarshal(raw, &p); err != nil {
+		if err := decodeAiring(raw, &p); err != nil {
 			return nil, nil, err
 		}
 		p.ID = fmt.Sprintf("%s-%d", id, p.Start.UnixMilli())

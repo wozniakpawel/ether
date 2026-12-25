@@ -3,6 +3,8 @@ package plex
 import (
 	"bytes"
 	"context"
+	"io"
+	"os"
 
 	"fmt"
 	"net/http"
@@ -17,6 +19,14 @@ import (
 func (s *Server) previewSource(ctx context.Context, ps *frontend.PlaySession, request bool, at *time.Duration) bool {
 	provider, ok := s.broker().(frontend.SourceTrickplay)
 	return ok && provider.SourceTrickplay(ctx, ps, request, at)
+}
+
+func (s *Server) storedPreview(ps *frontend.PlaySession) (*os.File, error) {
+	provider, ok := s.broker().(frontend.SourceStoredTrickplay)
+	if !ok {
+		return nil, nil
+	}
+	return provider.SourceStoredTrickplay(ps)
 }
 
 func (s *Server) canAdvertisePreview(ctx context.Context, pr *Request, info frontend.MediaInfo, ps *frontend.PlaySession) bool {
@@ -72,6 +82,17 @@ func (s *Server) handleIndexBIF(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
+	// A complete stored index has every frame, so it needs no coarse layout.
+	stored, err := s.storedPreview(ps)
+	if err != nil {
+		writeHTTPError(w, http.StatusNotFound)
+		return
+	}
+	if stored != nil {
+		defer stored.Close()
+		s.serveStoredIndex(w, r, key, stored)
+		return
+	}
 	if s.previewSource(r.Context(), ps, false, nil) {
 		s.servePreviewIndex(w, r, key, ps)
 		return
@@ -81,6 +102,21 @@ func (s *Server) handleIndexBIF(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
+	serveIndex(w, r, key, s.now(), bytes.NewReader(data))
+}
+
+func (s *Server) serveStoredIndex(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, file *os.File) {
+	info, err := file.Stat()
+	if err != nil {
+		writeHTTPError(w, http.StatusNotFound)
+		return
+	}
+	serveIndex(w, r, key, info.ModTime(), file)
+}
+
+// serveIndex sends a whole index, thinned out when the client asks for fewer
+// frames.
+func serveIndex(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, modified time.Time, index io.ReadSeeker) {
 	if raw := r.URL.Query().Get("interval"); raw != "" {
 		interval, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || interval < 10_000 {
@@ -88,16 +124,20 @@ func (s *Server) handleIndexBIF(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if interval > 10_000 {
-			data = resampleBIF(data, time.Duration(interval)*time.Millisecond)
-			if len(data) == 0 {
+			data, err := io.ReadAll(index)
+			if err == nil {
+				data = resampleBIF(data, time.Duration(interval)*time.Millisecond)
+			}
+			if err != nil || len(data) == 0 {
 				writeHTTPError(w, http.StatusNotFound)
 				return
 			}
+			index = bytes.NewReader(data)
 		}
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
-	http.ServeContent(w, r, fmt.Sprintf("%s.bif", key), s.now(), bytes.NewReader(data))
+	http.ServeContent(w, r, fmt.Sprintf("%s.bif", key), modified, index)
 }
 
 func resampleBIF(data []byte, interval time.Duration) []byte {

@@ -60,6 +60,8 @@ type Thumbnails struct {
 	previewInput        func(context.Context, string) (string, func(), error)
 	indexedPreviewInput func(context.Context, string, time.Duration) (string, func(), error)
 	hardware            func(*core.StreamInfo) previewDecoder
+	storedPreview       func(string) string
+	storedPaths         map[string]*storedPath // by input, guarded by mu
 }
 
 var (
@@ -79,6 +81,9 @@ type ThumbOptions struct {
 	PreviewInput        func(context.Context, string) (string, func(), error)
 	IndexedPreviewInput func(context.Context, string, time.Duration) (string, func(), error)
 	Hardware            func(*core.StreamInfo) previewDecoder
+	// StoredPreview returns the path of a BIF another program already made for
+	// a local input, or "". The file is only read and need not exist.
+	StoredPreview func(input string) string
 
 	Runner Runner
 	FFmpeg string
@@ -111,6 +116,7 @@ type thumbJob struct {
 type thumbEntry struct {
 	local           bool
 	previewRestored bool
+	storedLoaded    bool
 	frames          map[time.Duration][]byte
 	slotTimes       []time.Duration
 	fallback        []byte
@@ -178,7 +184,7 @@ func NewThumbnails(o ThumbOptions) *Thumbnails {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &Thumbnails{
-		disabled: o.Disabled, demand: o.OnDemand, cacheDir: o.CacheDir, waitForPlayback: o.WaitForPlayback, previewInput: o.PreviewInput, indexedPreviewInput: o.IndexedPreviewInput, hardware: o.Hardware,
+		disabled: o.Disabled, demand: o.OnDemand, cacheDir: o.CacheDir, waitForPlayback: o.WaitForPlayback, previewInput: o.PreviewInput, indexedPreviewInput: o.IndexedPreviewInput, hardware: o.Hardware, storedPreview: o.StoredPreview,
 		runner: o.Runner, ffmpeg: o.FFmpeg, log: o.Logger.With("component", "trickplay"),
 		interval: o.Interval, width: o.Width, quality: o.Quality,
 		frameTimeout: o.FrameTimeout, batchFrames: o.BatchFrames, batchPause: o.BatchPause,

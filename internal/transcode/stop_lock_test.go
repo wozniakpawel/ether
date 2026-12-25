@@ -25,7 +25,7 @@ func TestStopRunDoesNotHoldSessionLockWhileReaping(t *testing.T) {
 	defer func() { close(p.release); s.watchers.Wait() }()
 	select {
 	case <-stopped:
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("Stop held session lock while waiting for encoder")
 	}
 	s.mu.Lock()

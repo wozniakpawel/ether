@@ -125,7 +125,7 @@ func startLiveEtherWith(ctx context.Context, ff, fp, work string, setups []chann
 	if eo.Budget > 0 {
 		transcoder = budgetTranscoder{e.manager, eo.Budget}
 	}
-	opts := livetv.Options{Transcoder: transcoder, DB: e.db, HTTPClient: &http.Client{}, Logger: log.With("component", "livetv"), HealthSweepMinutes: func() int { return -1 }}
+	opts := livetv.Options{Transcoder: transcoder, DB: e.db, HTTPClient: &http.Client{}, Logger: log.With("component", "livetv")}
 	e.Stability = applyStability(&opts, nil, setups[0].Stability)
 	e.service, err = livetv.New(opts)
 	if err != nil {

@@ -118,7 +118,7 @@ func TestCatalogListKeepsLastGoodTitlesAndNeverBlocksClientReads(t *testing.T) {
 
 	// Wait for background hydration to populate listCache.
 	var warm []core.Title
-	for i := 0; i < 500; i++ {
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
 		c.listMu.Lock()
 		populated := len(c.listCache) > 0
 		c.listMu.Unlock()
@@ -169,7 +169,7 @@ func TestCatalogListKeepsLastGoodTitlesAndNeverBlocksClientReads(t *testing.T) {
 	// Wait for the failed background hydration slot to finish, then advance past
 	// retryTTL and verify synchronous List still keeps ShowKey(701) on error
 	// and on empty upstream response.
-	for i := 0; i < 500; i++ {
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); {
 		c.hydrateMu.Lock()
 		busy := len(c.hydrating) > 0
 		c.hydrateMu.Unlock()

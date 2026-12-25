@@ -223,14 +223,6 @@ func (r *broadcastRegistry) running(key broadcastKey) *broadcast {
 	return b
 }
 
-func (s *Service) steadyHardware() bool {
-	if s.transcoder() == nil {
-		return false
-	}
-	hw := s.transcoder().HWAccel()
-	return hw.Name != "" && hw.Name != "none"
-}
-
 // broadcastPixelFormat returns "nv12" when the active hardware encoder accepts
 // NV12 directly without a software format conversion, and "yuv420p" for
 // software encoders or backends whose raw NV12 input is unprobed.

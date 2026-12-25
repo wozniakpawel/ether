@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
-	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -38,18 +37,18 @@ type hubCandidateKey struct {
 }
 
 type hubCandidateResult struct {
-	hubs    []hubSpec
-	pending bool
+	hubs []hubSpec
+	work *frontend.HomeWork
 }
 
 type hubCandidateSnapshot struct {
 	hubs  []hubSpec
 	until time.Time
 	bytes int64
-	// pending records that an input was still being prepared. Such a set
+	// work records which inputs were still being prepared. Such a set
 	// is reused only under the home-work epoch it was built in.
-	pending bool
-	epoch   uint64
+	work  *frontend.HomeWork
+	epoch uint64
 }
 
 func (s *Server) sharedHubCandidates(ctx context.Context, pr *Request, section, count int, kind string, load func(context.Context) ([]hubSpec, error)) ([]hubSpec, error) {
@@ -76,14 +75,14 @@ func (s *Server) sharedHubCandidates(ctx context.Context, pr *Request, section, 
 		}
 		entry, hit := s.hubCandidateCache.Get(key)
 		s.homeSharedMu.Unlock()
-		if hit && time.Now().Before(entry.until) && (!entry.pending || entry.epoch == frontend.HomeWorkEpoch()) {
-			return hubCandidateResult{hubs: entry.hubs, pending: entry.pending}, nil
+		if hit && time.Now().Before(entry.until) && (!entry.work.Pending() || entry.epoch == frontend.HomeWorkEpoch()) {
+			return hubCandidateResult{hubs: entry.hubs, work: entry.work}, nil
 		}
 
-		var pending atomic.Bool
+		var work frontend.HomeWork
 		epoch := frontend.HomeWorkEpochFor(ctx)
-		hubs, err := load(frontend.WithFullHomeWorkPending(ctx, func() { pending.Store(true) }))
-		result := hubCandidateResult{hubs: hubs, pending: pending.Load()}
+		hubs, err := load(work.Observe(ctx))
+		result := hubCandidateResult{hubs: hubs, work: &work}
 		if err == nil && ctx.Err() == nil && len(hubs) > 0 {
 			// The viewer limit can make a fan-out arrive in waves. Keep
 			// just enough of the completed candidate set for the next wave.
@@ -91,15 +90,15 @@ func (s *Server) sharedHubCandidates(ctx context.Context, pr *Request, section, 
 				s.homeSharedMu.Lock()
 				s.hubCandidateCache.Add(key, hubCandidateSnapshot{
 					hubs: hubs, until: time.Now().Add(2 * time.Second), bytes: int64(len(wire)),
-					pending: result.pending, epoch: epoch,
+					work: result.work, epoch: epoch,
 				})
 				s.homeSharedMu.Unlock()
 			}
 		}
 		return result, err
 	})
-	if shared.pending {
-		frontend.ReportHomeWorkPending(ctx)
+	if shared.work != nil && shared.work.Pending() {
+		shared.work.Report(ctx)
 		responseexpiry.From(ctx).MarkPartial()
 	}
 	// Each caller gets its own slices for policy projection and painting.

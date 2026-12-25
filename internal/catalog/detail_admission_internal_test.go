@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -164,8 +165,9 @@ func TestSQLiteTierYieldsToAnActiveMove(t *testing.T) {
 	}
 }
 
-// Without a transaction execution budget, a real detail transaction blocks a
-// queued viewer even though the viewer only needs a single short write.
+// A long transaction that does not give way (the catalogue's own writes do,
+// store.GiveWayToSaves) blocks a queued viewer even though the viewer only needs a
+// single short write.
 func TestDetailUnbudgetedTransactionRejectsViewer(t *testing.T) {
 	c := admissionCatalog(t)
 	viewer, err := c.db.Conn(context.Background())
@@ -178,7 +180,7 @@ func TestDetailUnbudgetedTransactionRejectsViewer(t *testing.T) {
 	}
 	started, release, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 	go func() {
-		finished <- c.upsertItems(context.Background(), nil, func(ctx context.Context, tx *sql.Tx) error {
+		finished <- store.RunBackgroundTx(context.Background(), c.db, func(*sql.Tx) error {
 			close(started)
 			<-release
 			return errors.New("rollback controlled hold")
@@ -235,6 +237,7 @@ func TestSummaryUpsertYieldsToPlaybackWrites(t *testing.T) {
 	}
 	started, finished := make(chan struct{}), make(chan struct{})
 	release := make(chan struct{})
+	begun := sync.OnceFunc(func() { close(started) }) // the write runs again when it gave way
 	var upsertErr error
 	go func() {
 		defer close(finished)
@@ -242,7 +245,7 @@ func TestSummaryUpsertYieldsToPlaybackWrites(t *testing.T) {
 			if _, err := tx.ExecContext(work, "INSERT INTO admission_probe VALUES (1)"); err != nil {
 				return err
 			}
-			close(started)
+			begun()
 			select {
 			case <-release:
 				return nil

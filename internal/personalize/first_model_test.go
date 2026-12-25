@@ -2,12 +2,16 @@ package personalize
 
 import (
 	"context"
+	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -229,7 +233,9 @@ func TestStartBuildsAMissingSharedModel(t *testing.T) {
 		e.mu.Lock()
 		ahead := e.ahead[genericID]
 		e.mu.Unlock()
-		<-ahead.done
+		if ahead != nil { // else the build it began has it already
+			<-ahead.done
+		}
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		return e.flights[genericID], e.flights[genericID] != nil || e.models[genericID] != nil
@@ -308,5 +314,453 @@ func TestWholeModelInTheMinuteOfTheFirst(t *testing.T) {
 		}
 		h.e.mu.Unlock()
 		generators[i].run = run
+	}
+}
+
+// emptyServer is a new server's catalogue: only what its provider sends is
+// there, and nothing is stored that a first pass could use.
+type emptyServer struct{ *fakeCatalog }
+
+func (c emptyServer) Browse(ctx context.Context, q core.BrowseQuery) (core.Page, error) {
+	if core.LocalResponse(ctx) {
+		return core.Page{}, nil
+	}
+	return c.fakeCatalog.Browse(ctx, q)
+}
+
+func (c emptyServer) List(ctx context.Context, list string, t core.MediaType, limit int) ([]core.Title, error) {
+	if core.LocalResponse(ctx) {
+		return nil, nil
+	}
+	return c.fakeCatalog.List(ctx, list, t, limit)
+}
+
+// A new server has nothing to make first rows of. The rows of the build that
+// follows are shown as they are ready: they only get more, none is there twice,
+// and a viewer's limits hold for each. An app that keeps its list is told to
+// come back while there are only a few.
+func TestFirstHomeOfANewServerGrows(t *testing.T) {
+	step, own := make(chan struct{}), make(chan struct{})
+	kept := slices.Clone(generators)
+	t.Cleanup(func() { copy(generators, kept) })
+	for i := range generators {
+		run := kept[i].run
+		generators[i].run = func(b *builder) []*candRow {
+			switch {
+			case b.stored:
+			case b.generic:
+				<-step
+			default:
+				<-own // a viewer's own rows, which would make their Home whole
+			}
+			return run(b)
+		}
+	}
+	h := newHarness(t, func(o *Options) {
+		o.FirstModelWait = time.Millisecond
+		o.Catalog = emptyServer{o.Catalog.(*fakeCatalog)}
+	})
+	u, child := core.User{ID: 9, Username: "new"}, core.User{ID: 10, Username: "child", MaxContentRating: "PG"}
+	home := func(u *core.User) (ids []string, pending bool) {
+		ctx := core.WithKeptHome(core.WithHomeWorkPending(context.Background(), func() { pending = true }))
+		hubs, err := h.e.HomeHubsFor(ctx, u, hubContext(testNow, core.DeviceTV), 12)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, hub := range hubs {
+			if slices.Contains(ids, hub.ID) {
+				t.Errorf("%s is there twice", hub.ID)
+			}
+			ids = append(ids, hub.ID)
+			for _, item := range hub.Items {
+				if !contentrating.Allowed(item.ContentRating, u.MaxContentRating) {
+					t.Errorf("%s shows the child %q", hub.ID, item.Title)
+				}
+			}
+		}
+		return ids, pending
+	}
+	home(&u)
+	shared := h.e.ensureModel(genericID)
+	filled := func() int {
+		h.e.mu.Lock()
+		defer h.e.mu.Unlock()
+		if m := h.e.models[genericID]; m != nil {
+			n := 0
+			for _, row := range m.rows {
+				if !candRowEmpty(row) {
+					n++
+				}
+			}
+			return n
+		}
+		return 0
+	}
+	shown, most := 0, 0
+	for range generators {
+		if n := filled(); n > most {
+			most = n
+			ids, pending := home(&u)
+			home(&child)
+			if len(ids) < shown {
+				t.Errorf("Home went from %d rows to %v", shown, ids)
+			}
+			shown = len(ids)
+			if n < firstHomeRows && !pending {
+				t.Errorf("an app keeps %v as its Home", ids)
+			}
+		}
+		step <- struct{}{}
+	}
+	<-shared.done
+	whole, pending := home(&u)
+	close(own)
+	if shared.err != nil || pending || most < firstHomeRows || len(whole) < shown {
+		t.Errorf("whole Home %v, pending %v, %d rows before it was whole, %v", whole, pending, most, shared.err)
+	}
+	var stored int
+	if err := h.db.QueryRow(`SELECT COUNT(*) FROM home_published WHERE kind=? AND scope=?`, modelOutputKind, modelOutputScope(genericID)).Scan(&stored); err != nil || stored != 1 {
+		t.Errorf("%d shared models stored: %v", stored, err)
+	}
+}
+
+// newServerRows replaces the generators by one that gives rows of real kinds:
+// the draft has 15 rows of one title, the shared model full rows of the first
+// 12 kinds, and a viewer's own full rows of as many kinds as own says for each
+// of its builds.
+func newServerRows(t *testing.T, wait time.Duration, own func(build int32) int, before func(b *builder)) (*harness, *atomic.Int32) {
+	t.Helper()
+	kinds := []string{KindTrending, KindPopular, KindTopRated, KindNewReleases, KindAcclaimed, KindHiddenGems, KindOccasion, KindEra, KindStudio, KindWorld, KindFranchise, KindShortOnTime, KindTopGenre, KindDifferent, KindComfort}
+	builds := new(atomic.Int32)
+	kept := generators
+	t.Cleanup(func() { generators = kept })
+	generators = []generator{{KindAcclaimed, func(b *builder) []*candRow {
+		before(b)
+		n, titles := 12, 12
+		switch {
+		case b.stored:
+			n, titles = 15, 1
+		case !b.generic:
+			n = own(builds.Add(1))
+		}
+		var rows []*candRow
+		for i, kind := range kinds[:n] {
+			var items []candItem
+			for j := range titles {
+				items = append(items, candItem{t: core.Title{Key: core.MovieKey(int64(2000 + i*100 + j)), Type: core.TypeMovie, Title: "Film", Year: 2020, Rating: 7, VoteCount: 5000}, base: 1, qual: 0.7})
+			}
+			rows = append(rows, newRow(kind, kind, kind, "", items))
+		}
+		return rows
+	}}}
+	h := newHarness(t, func(o *Options) { o.MinRowItems, o.FirstModelWait = minRowItems, wait })
+	h.e.mu.Lock()
+	h.e.users[9], h.e.firstViewer = core.User{ID: 9}, 9
+	h.e.mu.Unlock()
+	return h, builds
+}
+
+func (h *harness) homeRows(t *testing.T, kept bool) (rows int, pending bool) {
+	t.Helper()
+	ctx := core.WithHomeWorkPending(context.Background(), func() { pending = true })
+	if kept {
+		ctx = core.WithKeptHome(ctx)
+	}
+	hubs, err := h.e.HomeHubsFor(ctx, &core.User{ID: 9}, hubContext(testNow, core.DeviceTV), 12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, hub := range hubs {
+		if len(hub.Items) >= shownRowTitles {
+			rows++
+		}
+	}
+	return rows, pending
+}
+
+// The viewer's own first model was ready a moment after the shared one and had
+// fewer rows, and they vanished from the screen. It is made again instead, and
+// as long as it has fewer rows the shared Home stays, but not for ever.
+func TestThinFirstModelTakesNoRowsAway(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		own    []int // rows of each build
+		models []bool
+	}{
+		{"as on the new server", []int{4, 12}, []bool{true}},
+		{"a good start", []int{12}, []bool{true}},
+		{"more than the shared one", []int{15}, []bool{true}},
+		{"always fewer", []int{4, 4, 4, 4, 4, 4}, []bool{false, false, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sharedDone := make(chan struct{})
+			h, builds := newServerRows(t, time.Millisecond, func(build int32) int { return tc.own[min(int(build), len(tc.own))-1] }, func(b *builder) {
+				if !b.generic {
+					<-sharedDone
+				}
+			})
+			mine := h.e.ensureModel(9)
+			<-h.e.ensureModel(genericID).done
+			before, _ := h.homeRows(t, false)
+			close(sharedDone)
+			for try, installed := range tc.models {
+				if try > 0 {
+					h.e.mu.Lock()
+					delete(h.e.modelRetries, 9) // the minute is over
+					h.e.mu.Unlock()
+					mine = h.e.ensureModel(9)
+				}
+				<-mine.done
+				h.e.mu.Lock()
+				own := h.e.models[9]
+				h.e.mu.Unlock()
+				if (own != nil) != installed {
+					t.Fatalf("try %d: own model %v (%v), want %v", try, own != nil, mine.err, installed)
+				}
+				if after, _ := h.homeRows(t, false); after < before && tc.name != "always fewer" || before < firstHomeRows {
+					t.Errorf("try %d: %d rows, %d before", try, after, before)
+				}
+			}
+			if int(builds.Load()) != len(tc.own) {
+				t.Errorf("%d builds, want %d", builds.Load(), len(tc.own))
+			}
+		})
+	}
+}
+
+// An own model that was finished before the shared one was whole is made again
+// once that is.
+func TestThinFirstModelIsRefilled(t *testing.T) {
+	own := make(chan struct{})
+	h, _ := newServerRows(t, time.Millisecond, func(build int32) int {
+		if build == 1 {
+			return 0
+		}
+		return 12
+	}, func(b *builder) {
+		if b.generic && !b.stored {
+			<-own
+		}
+	})
+	shared, mine := h.e.ensureModel(genericID), h.e.ensureModel(9)
+	<-mine.done
+	close(own)
+	<-shared.done
+	<-h.e.ensureModel(9).done
+	h.e.mu.Lock()
+	m := h.e.models[9]
+	h.e.mu.Unlock()
+	if m == nil || len(m.rows) != 12 {
+		t.Errorf("own model %v", m)
+	}
+}
+
+// Somebody with a taste of their own may well have fewer rows.
+func TestOwnTasteMayHaveFewerRows(t *testing.T) {
+	h, builds := newServerRows(t, time.Millisecond, func(int32) int { return 12 }, func(*builder) {})
+	<-h.e.ensureModel(genericID).done
+	m := &userModel{taste: &Taste{Evidence: make([]Evidence, 1)}}
+	if got, err := h.e.fillFirstModel(t.Context(), core.User{ID: 9}, m); got != m || err != nil || builds.Load() != 0 {
+		t.Errorf("a model with a taste was made again (%d builds, %v)", builds.Load(), err)
+	}
+}
+
+// Fifteen rows of one title are not a Home. An app that keeps its list is told
+// that it is unfinished until the real rows are there.
+func TestDraftOfThinRowsIsUnfinished(t *testing.T) {
+	whole := make(chan struct{})
+	h, _ := newServerRows(t, time.Millisecond, func(int32) int { return 12 }, func(b *builder) {
+		if !b.stored {
+			<-whole
+		}
+	})
+	shared := h.e.ensureModel(genericID)
+	for drafted := false; !drafted; runtime.Gosched() {
+		h.e.mu.Lock()
+		drafted = h.e.models[genericID] != nil
+		h.e.mu.Unlock()
+	}
+	if rows, pending := h.homeRows(t, true); rows >= firstHomeRows || !pending {
+		t.Errorf("an app keeps %d rows as its Home, pending %v", rows, pending)
+	}
+	select {
+	case <-h.e.firstModel:
+		t.Error("pages stop waiting for more rows")
+	default:
+	}
+	close(whole)
+	<-shared.done
+	if rows, pending := h.homeRows(t, true); rows < firstHomeRows || pending {
+		t.Errorf("whole Home: %d rows, pending %v", rows, pending)
+	}
+}
+
+// A child opens Home while their own recommendations are still being built. The shared
+// rows hold what a grown-up may see, and next to nothing would be left of them. The titles
+// that are stored give rows of their own at once.
+func TestViewerWithLimitsGetsRowsOfTheirOwnAtOnce(t *testing.T) {
+	whole := make(chan struct{})
+	h, _ := newServerRows(t, 5*time.Second, func(int32) int { return 12 }, func(b *builder) {
+		if !b.generic && !b.stored {
+			<-whole
+		}
+	})
+	made := generators[0].run
+	generators[0].run = func(b *builder) []*candRow {
+		rows := made(b)
+		if b.stored && !b.generic {
+			for i, row := range rows {
+				var items []candItem
+				for j := range 12 {
+					items = append(items, candItem{t: core.Title{Key: core.MovieKey(int64(9000 + i*100 + j)), Type: core.TypeMovie, Title: "Theirs", ContentRating: "PG", Year: 2020, Rating: 7, VoteCount: 5000}, base: 1, qual: 0.7})
+				}
+				rows[i] = newRow(row.kind, row.kind, row.kind, "", items)
+			}
+		}
+		return rows
+	}
+	<-h.e.ensureModel(genericID).done
+	open := func(user core.User) (theirs, others int, pending, later bool) {
+		t.Helper()
+		ctx := core.WithHomeWorkLater(core.WithHomeWorkPending(t.Context(), func() { pending = true }), func() { later = true })
+		hubs, err := h.e.HomeHubsFor(ctx, &user, hubContext(testNow, core.DeviceTV), 12)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, hub := range hubs {
+			if len(hub.Items) >= shownRowTitles && hub.Items[0].Title == "Theirs" {
+				theirs++
+			} else {
+				others++
+			}
+		}
+		return theirs, others, pending, later
+	}
+	child := core.User{ID: 11, MaxContentRating: "PG"}
+	for range 2 {
+		if theirs, others, pending, later := open(child); theirs < firstHomeRows || others != 0 || !pending || !later {
+			t.Errorf("the child has %d rows of their own and %d others, pending %t, later %t", theirs, others, pending, later)
+		}
+	}
+	if theirs, others, _, _ := open(core.User{ID: 12}); theirs != 0 || others < firstHomeRows {
+		t.Errorf("a viewer without limits has %d quick rows and %d shared ones", theirs, others)
+	}
+	f := h.e.ensureModel(child.ID)
+	close(whole)
+	<-f.done
+	h.e.mu.Lock()
+	m, own := h.e.models[child.ID], h.e.ownRows[child.ID]
+	h.e.mu.Unlock()
+	if m == nil || m.first || own != nil {
+		t.Errorf("their model %v, the quick rows %v", m, own)
+	}
+	if theirs, _, pending, _ := open(child); theirs != 0 || pending {
+		t.Errorf("with their model: %d quick rows, pending %t", theirs, pending)
+	}
+}
+
+// The quick rows take longer than anybody waits, and a page asks for each library by
+// itself. All its questions wait once. And after an update everybody with limits needs
+// such rows: two are made at a time, and the others are full at the next opening.
+func TestQuickRowsAreWaitedForOnceAndMadeTwoAtATime(t *testing.T) {
+	const wait = 300 * time.Millisecond
+	stuck := make(chan struct{})
+	var now, most atomic.Int32
+	h, _ := newServerRows(t, wait, func(int32) int { return 12 }, func(b *builder) {
+		if b.generic {
+			return
+		}
+		if !b.stored {
+			<-stuck // their whole model would take the place of the shared rows
+			return
+		}
+		n := now.Add(1)
+		for m := most.Load(); n > m && !most.CompareAndSwap(m, n); m = most.Load() {
+		}
+		<-stuck
+		now.Add(-1)
+	})
+	<-h.e.ensureModel(genericID).done
+	open := func(ctx context.Context, user core.User) (later bool) {
+		_, err := h.e.HomeHubsFor(core.WithHomeWorkLater(ctx, func() { later = true }), &user, hubContext(testNow, core.DeviceTV), 12)
+		if err != nil {
+			t.Error(err)
+		}
+		return later
+	}
+	friend := func(i int) core.User { return core.User{ID: int64(100 + i), AllowedLibraries: []core.LibraryID{1}} }
+	start := time.Now()
+	for range 5 {
+		if !open(t.Context(), friend(0)) {
+			t.Error("the shared rows count as theirs")
+		}
+	}
+	if took := time.Since(start); took < wait || took > 2*wait+time.Second {
+		t.Errorf("five questions waited %v, want %v in all", took, wait)
+	}
+	var friends sync.WaitGroup
+	for i := range 20 {
+		friends.Go(func() { open(t.Context(), friend(i)) })
+	}
+	friends.Wait()
+	h.e.mu.Lock()
+	making, line := h.e.ownRowsMade, len(h.e.ownRowsLine)
+	h.e.mu.Unlock()
+	if making != ownRowsAtOnce || line != 20-ownRowsAtOnce {
+		t.Errorf("%d are made and %d stand in line", making, line)
+	}
+	close(stuck)
+	for i := range 20 {
+		h.e.mu.Lock()
+		own := h.e.ownRows[friend(i).ID]
+		h.e.mu.Unlock()
+		if own != nil {
+			<-own.done
+		}
+	}
+	if most.Load() > ownRowsAtOnce {
+		t.Errorf("%d were made at the same time", most.Load())
+	}
+	// Their limits change: rows chosen with the old ones are of no use.
+	h.e.mu.Lock()
+	before := h.e.ownRows[friend(0).ID]
+	h.e.mu.Unlock()
+	changed := friend(0)
+	changed.MaxContentRating = "PG"
+	open(t.Context(), changed)
+	h.e.mu.Lock()
+	after := h.e.ownRows[changed.ID]
+	h.e.mu.Unlock()
+	if before != nil && (after == before || after != nil && after.limits != viewerLimits(changed)) {
+		t.Error("the rows are still those of the old limits")
+	}
+}
+
+// The quick rows of a viewer take no row off the screen: what they lack comes from the
+// shared model, thin or not.
+func TestQuickRowsTakeNoRowAway(t *testing.T) {
+	row := func(kind, id string, titles int) *candRow {
+		var items []candItem
+		for i := range titles {
+			items = append(items, candItem{t: core.Title{Key: core.MovieKey(int64(i + 1)), Type: core.TypeMovie, Title: id}})
+		}
+		return newRow(kind, id, id, "", items)
+	}
+	shared := &userModel{generic: true, rows: []*candRow{
+		row(KindTrending, "trending", 3), row(KindTopGenre, "action", 3), row(KindTopGenre, "horror", 3), row(KindEra, "eighties", 3), row(KindEra, "nineties", 3), row(KindStudio, "studio", 3)}}
+	own := &ownRows{model: &userModel{first: true, rows: []*candRow{
+		row(KindBecause, "because", 12), row(KindTrending, "trending", 12), row(KindEra, "nineties", 12), row(KindStudio, "studio", 0)}}}
+	var got []string
+	for _, r := range own.with(shared).rows {
+		got = append(got, fmt.Sprint(r.id, " ", len(r.items)))
+	}
+	if want := []string{"trending 12", "action 3", "horror 3", "nineties 12", "eighties 3", "studio 3", "because 12"}; !slices.Equal(got, want) {
+		t.Errorf("rows %q, want %q", got, want)
+	}
+	if first, second := own.with(shared), own.with(shared); first != second {
+		t.Error("two questions of one page have different rows")
+	}
+	if len(own.with(nil).rows) != 4 {
+		t.Error("without a shared model the quick rows are all there is")
 	}
 }

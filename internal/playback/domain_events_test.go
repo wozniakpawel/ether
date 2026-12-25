@@ -325,3 +325,24 @@ func TestPlaybackMarkerTransitionPicksUpWarmedCacheInSameSession(t *testing.T) {
 		t.Fatalf("unexpected marker entered payload: %+v", enterP)
 	}
 }
+
+// A film Ether reads for a channel is nobody's playback, so no webhook reports it.
+func TestChannelInputPublishesNoPlaybackEvents(t *testing.T) {
+	a := mkv("Movie.1999.1080p.WEB-DL", 128<<10, 10*time.Minute)
+	bus, rec := events.NewTestBus(t)
+	h := newHarness(t, []*fakeRelease{a}, []string{a.ID})
+	h.m.deps.Events = bus
+	for _, client := range []string{core.ChannelInputClientID("airing", movieKey), "tv"} {
+		ps, err := h.m.Prepare(t.Context(), owner, movieKey, core.ClientCaps{ClientID: client})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.m.Stop(ps.ID)
+	}
+	rec.WaitFor(t, events.EventPlaybackSessionStopped, 10*time.Second)
+	for _, e := range rec.Events() {
+		if e.Correlation.DeviceID != "tv" {
+			t.Fatalf("%s for the channel's own reading", e.Type)
+		}
+	}
+}

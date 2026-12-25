@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/artwork"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	"github.com/go-chi/chi/v5"
@@ -441,7 +442,7 @@ func (s *Service) libraryDerived(ctx context.Context, a LibraryAsset, wave bool)
 		defer cancel()
 		if wave {
 			args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "file,pipe", "-i", source, "-t", "30", "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"}
-			cmd := exec.CommandContext(cctx, s.o.FFmpeg(), args...)
+			cmd := encguard.Guard(exec.CommandContext(cctx, s.o.FFmpeg(), args...))
 			cmd.Stdout = &out
 			if e = cmd.Run(); e != nil {
 				return nil, e
@@ -466,7 +467,7 @@ func (s *Service) libraryDerived(ctx context.Context, a LibraryAsset, wave bool)
 			extract := func(ss float64) error {
 				out.Reset()
 				args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-ss", fmt.Sprintf("%.2f", ss), "-protocol_whitelist", "file,pipe", "-i", source, "-frames:v", "1", "-vf", "scale=480:-2", "-threads", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"}
-				cmd := exec.CommandContext(cctx, s.o.FFmpeg(), args...)
+				cmd := encguard.Guard(exec.CommandContext(cctx, s.o.FFmpeg(), args...))
 				cmd.Stdout = &out
 				return cmd.Run()
 			}
@@ -714,7 +715,7 @@ func (s *Service) trimLibraryAsset(w http.ResponseWriter, r *http.Request) {
 	} else {
 		args = append(args, "-c:v", "libx264", "-c:a", "aac")
 	}
-	e = exec.CommandContext(ctx, s.o.FFmpeg(), append(args, out)...).Run()
+	e = encguard.Guard(exec.CommandContext(ctx, s.o.FFmpeg(), append(args, out)...)).Run()
 	if e != nil {
 		result(w, nil, e)
 		return

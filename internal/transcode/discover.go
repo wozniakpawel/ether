@@ -152,7 +152,7 @@ func parseVersion(out []byte) string {
 
 // toolVersion runs `<path> -version`.
 func toolVersion(ctx context.Context, r Runner, path string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, hardwareTestLimit(ctx, 10*time.Second))
 	defer cancel()
 	var out bytes.Buffer
 	if err := r.Run(ctx, Command{Path: path, Args: []string{"-hide_banner", "-version"}, Stdout: &out, Stderr: &out}); err != nil {

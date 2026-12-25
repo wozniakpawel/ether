@@ -77,7 +77,7 @@ func TestDebridCacheHintPluginWireAndLifecycle(t *testing.T) {
 		return plugins.Response{Status: 200, Body: json.RawMessage(`{"cached":{"0123456789ABCDEF0123456789ABCDEF01234567":["realdebrid"]}}`)}, nil
 	}
 	var answers hintAnswers
-	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	hints.CacheHints(ctx, hintCands, answers.found)
 	want := `{"candidates":[{"infoHash":"` + hintHashA + `","private":false,"providerKinds":["realdebrid"]},{"infoHash":"` + hintHashB + `","private":true,"providerKinds":["realdebrid","torbox"]}]}`
@@ -127,7 +127,7 @@ func TestDebridCacheHintsAsksPluginsConcurrently(t *testing.T) {
 		return plugins.Response{Status: 200, Body: b}, nil
 	}
 	var answers hintAnswers
-	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	hints.CacheHints(ctx, hintCands, answers.found)
 	seen := map[string]bool{}

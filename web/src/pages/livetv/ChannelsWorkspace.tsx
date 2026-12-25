@@ -39,6 +39,7 @@ import { MoveChannelDialog } from "./MoveChannelDialog";
 import { GuideTabsDrawer } from "./SourceGroups";
 import { ManageOwnerGroupsDrawer, OwnerGroupDrawer } from "./OwnerGroupDrawer";
 import {
+  hasListings,
   channelVisibleInApp,
   compressOwnerGroupMembers,
   isChannelSource,
@@ -399,7 +400,7 @@ export function ChannelsWorkspace({
     (c: ChannelSummary): boolean => {
       if (c.kind === "virtual") return true;
       if (coverage && (coverage.size > 0 || coverage.has(c.id))) {
-        return (coverage.get(c.id)?.programmes ?? 0) > 0;
+        return hasListings(coverage.get(c.id));
       }
       return Boolean(c.guideId);
     },

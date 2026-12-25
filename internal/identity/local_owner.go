@@ -208,7 +208,7 @@ func (g *Grants) ChangeOwnerPassword(ctx context.Context, viewerID int64, curren
 		return err
 	}
 	if revoked > 0 {
-		g.gen.Add(1)
+		g.noteRevocation()
 		g.emitRevoked(viewerID, "viewer", "sign_out")
 	}
 	return nil

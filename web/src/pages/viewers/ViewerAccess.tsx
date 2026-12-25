@@ -482,7 +482,7 @@ export function ViewerAccess({ viewer }: { viewer: Viewer }) {
               <SettingsRow
                 setting="viewer-blocked-keywords"
                 title={t("Blocked keywords")}
-                description={t("Comma-separated TMDB keywords.")}
+                description={t("Comma-separated TMDB keywords, for movies and shows only.")}
                 control={
                   <div className="w-full sm:w-64">
                     <ListText

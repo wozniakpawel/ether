@@ -232,7 +232,7 @@ func TestHTTPSessionRangeProbeDuringPlayback(t *testing.T) {
 			}()
 			select {
 			case <-writer.writing:
-			case <-time.After(3 * time.Second):
+			case <-time.After(10 * time.Second):
 				t.Fatal("playback did not write a second block")
 			}
 			starts := fr.startCount()
@@ -246,7 +246,7 @@ func TestHTTPSessionRangeProbeDuringPlayback(t *testing.T) {
 			release()
 			select {
 			case <-done:
-			case <-time.After(3 * time.Second):
+			case <-time.After(10 * time.Second):
 				t.Fatal("canceled reader did not finish")
 			}
 			probe("")

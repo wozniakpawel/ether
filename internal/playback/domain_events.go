@@ -679,7 +679,7 @@ func (s *session) isBackgroundOnly() bool {
 		return false
 	}
 	s.mu.Lock()
-	bg := s.analysisSource || s.backgroundHold != nil
+	bg := s.analysisSource || s.backgroundHold != nil || core.IsChannelInput(s.caps.ClientID)
 	s.mu.Unlock()
 	return bg
 }

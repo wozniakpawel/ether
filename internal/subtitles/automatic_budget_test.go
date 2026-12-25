@@ -49,11 +49,19 @@ func TestAutomaticBudgetConcurrentRestartAndEpisodeIsolation(t *testing.T) {
 		t.Fatalf("downloads=%d", winners.Load())
 	}
 	b := NewAutomaticBudget(db)
-	if _, ok, err := b.Begin(ctx, 1, key, "de", now.Add(4*time.Minute)); err != nil || ok {
-		t.Fatalf("restart/failover refunded at once: %v %v", ok, err)
+	// The file may have been counted: one more request a day later, then none.
+	if _, ok, err := b.Begin(ctx, 1, key, "de", now.Add(23*time.Hour)); err != nil || ok {
+		t.Fatalf("restart/failover refunded: %v %v", ok, err)
 	}
-	if _, ok, err := b.Begin(ctx, 1, key, "de", now.Add(5*time.Minute)); err != nil || !ok {
-		t.Fatalf("a crash blocked the title: %v %v", ok, err)
+	last, ok, err := b.Begin(ctx, 1, key, "de", now.Add(24*time.Hour))
+	if err != nil || !ok {
+		t.Fatalf("no further attempt after a day: %v %v", ok, err)
+	}
+	if ok, err := b.Spend(ctx, last, now.Add(24*time.Hour), true); err != nil || !ok {
+		t.Fatalf("further request: %v %v", ok, err)
+	}
+	if _, ok, err := b.Begin(ctx, 1, key, "de", now.Add(365*24*time.Hour)); err != nil || ok {
+		t.Fatalf("a third request: %v %v", ok, err)
 	}
 	for _, pair := range []struct {
 		viewer int64
@@ -120,8 +128,8 @@ func TestAutomaticBudgetExpiryPauseAndFencing(t *testing.T) {
 	if err = b.Finish(ctx, next, "error"); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err = b.Begin(ctx, 1, key, "de", now.Add(6*time.Hour+4*time.Minute)); err != nil || ok {
-		t.Fatal("error retried at once", ok, err)
+	if _, ok, err = b.Begin(ctx, 1, key, "de", now.Add(24*time.Hour)); err != nil || ok {
+		t.Fatal("error refunded", ok, err)
 	}
 	cancelled, cancel := context.WithCancel(ctx)
 	cancel()
@@ -161,12 +169,12 @@ func TestAutomaticBudgetMergePreservesSpentAndFencesSearch(t *testing.T) {
 	if ok, err := b.Spend(ctx, other, now, true); err != nil || ok {
 		t.Fatal("merge lost spent bit", ok, err)
 	}
-	if _, ok, err := b.Begin(ctx, 2, key, "de", now.Add(4*time.Minute)); err != nil || ok {
+	if _, ok, err := b.Begin(ctx, 2, key, "de", now.Add(24*time.Hour)); err != nil || ok {
 		t.Fatal("merge refunded", ok, err)
 	}
 }
 
-func TestAutomaticBudgetMigrationLeavesNothingBlocked(t *testing.T) {
+func TestAutomaticBudgetMigrationPreservesLegacySpends(t *testing.T) {
 	ctx := t.Context()
 	db, err := store.Open(store.WithMigrationCeiling(ctx, map[string]int{"subtitles_auto": 1}), t.TempDir())
 	if err != nil {
@@ -182,11 +190,13 @@ func TestAutomaticBudgetMigrationLeavesNothingBlocked(t *testing.T) {
 		t.Fatal(err)
 	}
 	budget := NewAutomaticBudget(db)
-	if _, ok, err := budget.Begin(ctx, 1, key, "hu", now.Add(time.Second)); err != nil || !ok {
-		t.Fatal("a legacy spend blocks for good", ok, err)
+	if _, ok, err := budget.Begin(ctx, 1, key, "hu", now.Add(24*time.Hour)); err != nil || ok {
+		t.Fatal("legacy spend was refunded", ok, err)
 	}
-	// Its outcome was not recorded, so it waits no longer than a failure.
-	if _, ok, err := budget.Begin(ctx, 2, key, "hu", now); err != nil || !ok {
-		t.Fatal("a legacy backoff blocks", ok, err)
+	if _, ok, err := budget.Begin(ctx, 2, key, "hu", now); err != nil || ok {
+		t.Fatal("legacy backoff was lost", ok, err)
+	}
+	if _, ok, err := budget.Begin(ctx, 2, key, "hu", now.Add(time.Hour)); err != nil || !ok {
+		t.Fatal("legacy backoff did not expire", ok, err)
 	}
 }

@@ -130,9 +130,8 @@ func layoutSash(w, h int, v *SashLayer) sashGeometry {
 
 // premulCanvas is an RGBA float canvas with premultiplied colour.
 type premulCanvas struct {
-	r       image.Rectangle
-	c       [][4]float64
-	scratch *vector.Rasterizer
+	r image.Rectangle
+	c [][4]float64
 }
 
 func newPremulCanvas(r image.Rectangle) *premulCanvas {

@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/localmedia/scan"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/transcode"
+	"github.com/braedonsaunders/ether/internal/updater"
 )
 
 // The local-files wiring map:
@@ -60,6 +61,7 @@ func (a *App) localRunner() *localmedia.Runner {
 		ArrScanRevision:           a.localArrRevision,
 		ArrMedia:                  localArrIndexedMedia,
 		ArrManagesRoot:            a.arrManagesLocalRoot,
+		QuietTime:                 func() bool { return updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates) },
 		ArrForPreview:             a.localArrForPreview,
 		ResolveNFO:                a.resolveLocalNFO,
 		MaterializeCommitted:      a.materializeCommittedLocalTitles,

@@ -109,8 +109,7 @@ func TestCollectionShareEvidenceTracksLiveOwnerMembership(t *testing.T) {
 		(1,0,?,1),(2,0,?,1),(3,0,?,1),(4,0,?,1),(5,0,?,1),(6,0,?,1),(7,0,?,1),(8,0,?,1)`,
 		core.MovieKey(1), core.MovieKey(2), core.MovieKey(1), core.MovieKey(3),
 		core.MovieKey(1), core.MovieKey(3), core.MovieKey(1), core.MovieKey(1))
-	// A tag anywhere disables the unnamed-title fallback even if its title
-	// is outside these collections.
+	// Another title's tag says nothing about a title without a name.
 	exec(`INSERT INTO catalog_owner_tags(key,tag) VALUES (?,'family')`, core.MovieKey(99))
 	viewer := &core.User{ID: 2}
 	check := func(want ...int64) {
@@ -136,5 +135,7 @@ func TestCollectionShareEvidenceTracksLiveOwnerMembership(t *testing.T) {
 	exec(`UPDATE collections_members SET shared=0 WHERE spec_id IN (5,6)`)
 	check(1, 2)
 	exec(`DELETE FROM catalog_owner_tags WHERE tag='family'`)
+	check(1, 2)
+	exec(`INSERT INTO catalog_owner_tags(key,tag) VALUES (?,'family')`, core.MovieKey(2))
 	check(1)
 }

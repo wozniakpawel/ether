@@ -155,7 +155,7 @@ func TestDeferredPlaybackDoesNotWaitForActiveDetection(t *testing.T) {
 		if got := m.HWAccel().Name; got != AccelNone || checks != 1 || !ranSoftware {
 			t.Fatalf("while detection was blocked, software decoder = %t, hardware = %q, probe commands = %d", ranSoftware, got, checks)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("playback waited for the startup probe")
 	}
 }

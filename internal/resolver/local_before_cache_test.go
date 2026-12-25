@@ -88,6 +88,21 @@ func TestLocalFileBeatsACachedCopy(t *testing.T) {
 					if got.Release.ID != want {
 						t.Errorf("plays %s (%s), want %s", got.Release.ID, got.SelectionDetail, want)
 					}
+					// A film begun on another copy asks for the owner's own file alone.
+					own := s.ResolveOwnFile(play, req)
+					if want := guid[:5] == "local" && !tc.unfit; (own != nil) != want || own != nil && own.Release.ID != local.ID {
+						t.Errorf("own file %+v, want one: %v", own, want)
+					}
+					broken := req
+					broken.Exclude = []string{local.ID}
+					if own := s.ResolveOwnFile(play, broken); own != nil {
+						t.Errorf("a file that broke comes again: %s", own.Release.ID)
+					}
+					byHand := req
+					byHand.Prefer = remote.ID
+					if own := s.ResolveOwnFile(play, byHand); own != nil {
+						t.Errorf("a copy picked by hand gives way to %s", own.Release.ID)
+					}
 				})
 			}
 		}

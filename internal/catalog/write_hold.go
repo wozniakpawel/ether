@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
@@ -15,9 +16,8 @@ const (
 	// backgroundSummaryRows is a background writer's summary chunk on
 	// SQLite. Each chunk holds the database's only writer, and a viewer's
 	// write (a Play saving its release's Parts) waits for the chunk in
-	// progress (#1730). The rows are a fixed count, so a chunk's statements
-	// keep one shape and stay prepared, and the cost of a row shows in the
-	// sweep instead of being hidden by a chunk that shrinks to fit a time.
+	// progress (#1730). On a slow disk a title takes seconds, so summaryPace
+	// makes the chunks there smaller.
 	backgroundSummaryRows = 16
 	detailWriteRows       = 2
 	seasonWriteRows       = 8
@@ -80,7 +80,7 @@ func (c *Catalog) retryCatalogWrite(ctx context.Context, write func(context.Cont
 	ctx, release := withoutProviderBudget(ctx)
 	defer release()
 	if store.DialectOf(c.db) != store.Postgres {
-		return write(ctx)
+		return store.GiveWayToSaves(ctx, c.db, write)
 	}
 	nested := ctx.Value(catalogWriteRunKey{}) != nil
 	persistent := ctx.Value(untilWrittenKey{}) != nil
@@ -182,10 +182,76 @@ func (c *Catalog) tryWriteChunk(ctx context.Context, opts *sql.TxOptions, write 
 		return err
 	}
 	defer tx.Rollback()
+	if held, ok := ctx.Value(writeHeldKey{}).(*time.Duration); ok {
+		began := time.Now()
+		defer func() { *held += time.Since(began) }()
+	}
 	if err := write(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// writeHeldKey holds the *time.Duration to which a chunk's transactions add how
+// long they held the writer, those that gave way included.
+type writeHeldKey struct{}
+
+// summaryPace is how many titles a chunk takes on this disk at most: 0 until
+// one held SQLite's writer for longer than syncWriteHold. Then the next chunks,
+// whoever writes them, are halves of it, down to one title, so that their few
+// statements stay prepared. They grow again when the disk keeps up.
+type summaryPace struct{ rows atomic.Int64 }
+
+func (p *summaryPace) limit(rows int) int {
+	if most := int(p.rows.Load()); most > 0 {
+		return min(most, rows)
+	}
+	return rows
+}
+
+func (p *summaryPace) note(titles int, held time.Duration) {
+	most := int(p.rows.Load())
+	switch {
+	case held > syncWriteHold:
+		most = titles
+		for most > 1 && held > syncWriteHold {
+			most, held = most/2, held/2
+		}
+	case most > 0 && held < syncWriteHold/4 && titles >= most:
+		if most *= 2; most > summaryWriteRows {
+			most = 0
+		}
+	default:
+		return
+	}
+	p.rows.Store(int64(most))
+}
+
+// writePaced writes count titles in chunks of at most rows. Before one it calls
+// next, if set.
+func (c *Catalog) writePaced(ctx context.Context, count, rows int, next func() error, write func(ctx context.Context, start, end int) error) error {
+	sqlite := store.DialectOf(c.db) == store.SQLite
+	for start, end := 0, 0; start < count; start = end {
+		if next != nil {
+			if err := next(); err != nil {
+				return err
+			}
+		}
+		if !sqlite {
+			end = min(start+rows, count)
+			if err := write(ctx, start, end); err != nil {
+				return err
+			}
+			continue
+		}
+		end = min(start+c.summaryPace.limit(rows), count)
+		var held time.Duration
+		if err := write(context.WithValue(ctx, writeHeldKey{}, &held), start, end); err != nil {
+			return err
+		}
+		c.summaryPace.note(end-start, held)
+	}
+	return nil
 }
 
 func (c *Catalog) writeSummaryChunks(ctx context.Context, count int, write func(ctx context.Context, start, end int) error) error {
@@ -195,18 +261,11 @@ func (c *Catalog) writeSummaryChunks(ctx context.Context, count int, write func(
 	if store.SQLiteBackgroundWriter(ctx) && store.DialectOf(c.db) == store.SQLite {
 		rows = backgroundSummaryRows
 	}
-	small := ctx.Value(chartWriteKey{}) != nil && count <= trendPoolSize
-	for start := 0; start < count; start += rows {
-		if count > 1 && !small {
-			if err := store.WaitWALBudget(ctx, c.db); err != nil {
-				return err
-			}
-		}
-		if err := write(ctx, start, min(start+rows, count)); err != nil {
-			return err
-		}
+	var next func() error
+	if small := ctx.Value(chartWriteKey{}) != nil && count <= trendPoolSize; count > 1 && !small {
+		next = func() error { return store.WaitWALBudget(ctx, c.db) }
 	}
-	return nil
+	return c.writePaced(ctx, count, rows, next, write)
 }
 
 // chartWriteKey marks the write of one trending chart: at most trendPoolSize

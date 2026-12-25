@@ -28,6 +28,9 @@ func holdPluginUnlistedIndex(t *testing.T, a *App) {
 	if _, err := a.db.ExecContext(t.Context(), `DELETE FROM schema_migrations WHERE component='pluginitems' AND version=92`); err != nil {
 		t.Fatal(err)
 	}
+	// Every connection reads the schema again now, all of them at the driver's one
+	// allocator. With the race detector that takes longer than a page waits.
+	store.UseTestConnections(t, a.db)
 }
 
 func TestLibrariesConsolePendingUnlistedIndex(t *testing.T) {

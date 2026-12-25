@@ -474,6 +474,43 @@ export const entries: Record<string, Explain> = {
     get default() {
       return t("On.");
     },
+    related: ["plexMediaDir"],
+  },
+  plexMediaDir: {
+    get label() {
+      return t("Plex thumbnail folder");
+    },
+    aliases: ["plex thumbnails", "bif", "trickplay", "media preview generator", "bundle"],
+    config: "transcode.plexMediaDir",
+    get summary() {
+      return t("Reuses seek thumbnails a Plex server already made.");
+    },
+    tier: "expert",
+    get what() {
+      return t(
+        "The Media folder inside a Plex Media Server's data folder. Ether shows the thumbnails stored there for the same local files. It only reads the folder, and the Plex server does not have to be running.",
+      );
+    },
+    get impact() {
+      return t(
+        "Local files get complete thumbnails right away. Files without a match and streamed titles keep using Ether's own. Seek previews must be on.",
+      );
+    },
+    get bestFor() {
+      return t("Running Ether beside a Plex server that uses the same files.");
+    },
+    get avoidWhen() {
+      return t("No Plex server has made thumbnails for these files.");
+    },
+    get suggestion() {
+      return t(
+        "In Docker, mount the folder read-only and enter its path inside Ether's container, for example /plex/Media.",
+      );
+    },
+    get default() {
+      return t("Empty (off).");
+    },
+    related: ["seekPreviews"],
   },
   videoTranscoding: {
     get label() {

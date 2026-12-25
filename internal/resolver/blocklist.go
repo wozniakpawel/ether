@@ -622,7 +622,7 @@ func (s *Service) ReleasesBlocked(ctx context.Context, ids []string) (map[string
 				return nil, err
 			}
 			addContent(id, content)
-			addContent(id, prefetch)
+			addContent(id, storedUploadID(prefetch))
 		}
 		err = rows.Err()
 		rows.Close()

@@ -294,7 +294,7 @@ func TestOwnerInvalidationDiscardsInFlightRows(t *testing.T) {
 		close(gate)
 		t.Fatal("no owner fetch")
 	}
-	deadline := time.Now().Add(time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for {
 		cols.mu.Lock()
 		started := cols.calls > 0

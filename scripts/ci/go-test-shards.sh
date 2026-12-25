@@ -21,26 +21,26 @@ run_go_test_shard() {
         if (( ${#fields[@]} == 0 )) || [[ ${fields[0]} == \#* ]]; then
             continue
         fi
-        if [[ ${fields[0]} != "$os" || ${fields[1]} != "$shard" || ${fields[2]} == custom ]]; then
+        if [[ ${fields[0]} != "$os" || ${fields[1]} != "$shard" || ${fields[5]:-} == custom ]]; then
             continue
         fi
-        if (( ${#fields[@]} != 6 )) && ! { (( ${#fields[@]} == 7 )) && [[ $os == linux && ${fields[6]} == no-race ]]; }; then
-            printf '::error::%s: expected six fields and an optional Linux no-race flag: %s\n' "$go_test_shards_table" "$line" >&2
+        if (( ${#fields[@]} != 5 )) && ! { (( ${#fields[@]} == 6 )) && [[ $os == linux && ${fields[5]} == no-race ]]; }; then
+            printf '::error::%s: expected five fields and an optional Linux no-race flag: %s\n' "$go_test_shards_table" "$line" >&2
             return 1
         fi
         found=1
         command=(go test)
-        if [[ $os == linux && ${fields[6]:-} != no-race ]]; then
+        if [[ $os == linux && ${fields[5]:-} != no-race ]]; then
             command+=(-race)
         fi
-        command+=(-timeout "${fields[2]}")
+        command+=(-timeout "${GO_TEST_LIMIT:?the one limit against hanging, set in ci.yml}")
+        if [[ ${fields[3]} != - ]]; then
+            command+=(-run "${fields[3]}")
+        fi
         if [[ ${fields[4]} != - ]]; then
-            command+=(-run "${fields[4]}")
+            command+=(-skip "${fields[4]}")
         fi
-        if [[ ${fields[5]} != - ]]; then
-            command+=(-skip "${fields[5]}")
-        fi
-        IFS=, read -ra packages <<< "${fields[3]}"
+        IFS=, read -ra packages <<< "${fields[2]}"
         run_ci_check "${command[@]}" "${packages[@]}"
     done
     if (( ! found )); then

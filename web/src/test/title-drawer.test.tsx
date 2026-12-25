@@ -208,7 +208,7 @@ describe("Catalog title drawer", () => {
     );
 
     const drawer = within(await screen.findByRole("dialog", { name: "Glass Orchard" }));
-    fireEvent.click(await drawer.findByRole("tab", { name: "Spending history" }));
+    fireEvent.click(await drawer.findByRole("tab", { name: "Release searches" }));
     expect(drawer.getByText(recent.release)).toBeInTheDocument();
     expect(calls(fake, "GET", `${path}?view=spending`)).toHaveLength(1);
 
@@ -224,8 +224,8 @@ describe("Catalog title drawer", () => {
   it("keeps both spending pages and removes Load more when history runs out", async () => {
     const { fake } = renderAppWith("/catalog?title=1000001", () => undefined);
     const drawer = within(await screen.findByRole("dialog", { name: "Midnight Verdict" }));
-    fireEvent.click(await drawer.findByRole("tab", { name: "Spending history" }));
-    const history = within(drawer.getByRole("region", { name: "Spending history" }));
+    fireEvent.click(await drawer.findByRole("tab", { name: "Release searches" }));
+    const history = within(drawer.getByRole("region", { name: "Release searches" }));
     const loadMore = await drawer.findByRole("button", { name: "Load more" });
     expect(history.getAllByRole("listitem")).toHaveLength(2);
     fireEvent.click(loadMore);

@@ -392,24 +392,54 @@ type wireResponse struct {
 	notModified bool
 }
 
-const negativeTTL = 6 * time.Hour
+const (
+	// negativeTTL is how long background work takes TMDB's "not found" for
+	// granted. A sync meets the same missing titles again and again.
+	negativeTTL = 6 * time.Hour
+	// openedNegativeTTL is the same for somebody who opens a title: TMDB can
+	// have added it a moment ago.
+	openedNegativeTTL = 2 * time.Minute
+)
+
+type freshRequestKey struct{}
+
+// asksAgain reports whether a request under ctx goes to TMDB although it
+// answered "not found" before; the answer is remembered until expires.
+// "Refresh metadata" always does.
+func asksAgain(ctx context.Context, now, expires time.Time) bool {
+	if ctx.Value(freshRequestKey{}) != nil || core.MetadataRefreshRequested(ctx) {
+		return true
+	}
+	return !IsBackground(ctx) && now.Sub(expires.Add(-negativeTTL)) >= openedNegativeTTL
+}
 
 // Share wire work across cached, fresh and sync reads when they use the same
 // representation and validator. Store misses in the bounded response cache.
 func (c *Client) doWithRetry(ctx context.Context, path, full, etag string, cfg clientSettings) ([]byte, string, bool, error) {
 	key := "wire:" + strconv.FormatUint(cfg.generation, 10) + ":" + fmt.Sprintf("%x", cacheDigest(full))
+	again := false
 	readMiss := func() error {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		if entry, ok := c.cache.get(key); ok && time.Now().Before(entry.expires) {
-			return entry.miss
+		now := time.Now()
+		entry, ok := c.cache.get(key)
+		if !ok || entry.miss == nil || !now.Before(entry.expires) {
+			return nil
 		}
-		return nil
+		if asksAgain(ctx, now, entry.expires) {
+			again = true
+			return nil
+		}
+		return entry.miss
 	}
 	if err := readMiss(); err != nil {
 		return nil, "", false, err
 	}
 	flightKey := key + ":" + etag
+	if again {
+		// Not together with a caller that takes the remembered answer.
+		flightKey += ":again"
+	}
 	if core.KeepWork(ctx) {
 		flightKey += ":keep"
 	}
@@ -657,6 +687,7 @@ func pageQ(q url.Values, page int) url.Values {
 
 // getFreshJSON contacts TMDB and replaces the ordinary cached response.
 func (c *Client) getFreshJSON(ctx context.Context, path string, q url.Values, out any) error {
+	ctx = context.WithValue(ctx, freshRequestKey{}, true)
 	cfg := c.settings()
 	if cfg.key == "" {
 		return ErrNoKey

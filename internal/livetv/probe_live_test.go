@@ -81,7 +81,7 @@ func TestLiveProbeSingleflight(t *testing.T) {
 	}
 	select {
 	case <-entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("probe did not start")
 	}
 	if p.calls != 1 {

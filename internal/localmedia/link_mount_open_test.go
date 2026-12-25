@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/localmedia/scan"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -172,7 +174,22 @@ func TestFilesBehindAnAllowedLinkFolderOpen(t *testing.T) {
 			t.Errorf("%s follows a link out of the allowed folder", name)
 		}
 	}
+	if why := OpenFailure(ways["play"]()); why != scan.ErrLinkOutside.Error() {
+		t.Errorf("reason for a link out of the allowed folder = %q", why)
+	}
+	if err := os.Remove(filepath.Join(elsewhere, film)); err != nil {
+		t.Fatal(err)
+	}
 	point(mount)
+	if err := os.Rename(filepath.Join(mount, film), filepath.Join(mount, "away")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ways["play"](); OpenFailure(err) != fs.ErrNotExist.Error() || err.Error() != core.ErrNotAvailable.Error() {
+		t.Errorf("a file that is gone: reason %q, text %q", OpenFailure(err), err)
+	}
+	if err := os.Rename(filepath.Join(mount, "away"), filepath.Join(mount, film)); err != nil {
+		t.Fatal(err)
+	}
 	if err := ways["play"](); err != nil {
 		t.Fatalf("play after the link is right again: %v", err)
 	}

@@ -34,7 +34,7 @@ func TestStopCancelsBlockedHLSStart(t *testing.T) {
 	go func() { _, err := s.Tune(context.Background(), u, c.ID, core.ClientCaps{}); done <- err }()
 	select {
 	case <-tc.entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("start not entered")
 	}
 	views := s.ViewingSessions()
@@ -104,7 +104,7 @@ func TestIPTVStopCancelsBlockedHLSStart(t *testing.T) {
 	go func() { _, err := s.Tune(context.Background(), u, channel.ID, core.ClientCaps{}); done <- err }()
 	select {
 	case <-tc.entered:
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("start not entered")
 	}
 	views := s.ViewingSessions()
@@ -119,7 +119,7 @@ func TestIPTVStopCancelsBlockedHLSStart(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatalf("tune: %v", err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("StartHLS did not observe Stop")
 	}
 	s.inputRelay.mu.Lock()

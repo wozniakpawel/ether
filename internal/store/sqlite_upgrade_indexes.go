@@ -32,15 +32,16 @@ type SQLiteIndex struct {
 //   - A table of at most analyzeCopyRows rows is built with its statistics
 //     in one ordinary background turn.
 //   - A larger table is read first, outside the writer, so the build finds
-//     its pages in memory and holds the writer for CPU work only. Its turn
-//     is admitted only while no foreground writer waits (withSQLiteIdleWriter):
+//     its pages in memory and holds the writer for CPU work only. The
+//     statistics of all indexes the table is to get are taken before too, in
+//     a private copy (indexStats). Its turn is admitted only while no foreground writer waits (withSQLiteIdleWriter):
 //     a waiting foreground writer always goes before the next index.
-//   - A table whose last build shows that the next would hold the writer
+//   - Only a table whose last build shows that the next would hold the writer
 //     longer than longestIndexHold is rebuilt beside itself instead, in
-//     short turns (sqlite_table_swap.go). That writes the whole table and
-//     every index on it again, and takes far longer: building an index in
-//     place holds the writer for about a second per million titles, while a
-//     swap of 460,000 titles and their indexes took six minutes.
+//     short turns (sqlite_table_swap.go). That enters every row in every
+//     index of the table again. Once these no longer fit in memory each entry
+//     reads the disk: on a server with four million titles it ran for more
+//     than twelve hours, to spare it a few waits of some seconds.
 //
 // One build is one turn, so the writer is never held for more than one
 // index. The index and its statistics commit together (CreateIndexAnalyzed
@@ -293,6 +294,7 @@ func buildIndexTurnIf(ctx context.Context, db *sql.DB, index SQLiteIndex, wanted
 		return false, false, fmt.Errorf("count %s: %w", table, err)
 	}
 	turn := ctx
+	var stats *statRows
 	if rows > analyzeCopyRows || (gate != nil && gate.swaps.everyTable.Load() && rows > 0) {
 		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+quoteIdent(table)).Scan(&rows); err != nil {
 			return false, false, fmt.Errorf("count %s: %w", table, err)
@@ -312,6 +314,12 @@ func buildIndexTurnIf(ctx context.Context, db *sql.DB, index SQLiteIndex, wanted
 				return done, false, nil
 			}
 			gate.warnInPlace(table, why)
+		}
+		if stats, err = gate.indexStats(ctx, db, table, index); err != nil {
+			return false, false, fmt.Errorf("statistics before building %s: %w", index.Name, err)
+		}
+		if gate.putOffForViewers(databaseFile(ctx, db), table, index.Name, rows, time.Now()) {
+			return false, false, errOnlinePutOff
 		}
 		if rows, err = preReadIndexTable(ctx, db, table, shape); err != nil {
 			return false, false, fmt.Errorf("read %s before building %s: %w", table, index.Name, err)
@@ -337,9 +345,9 @@ func buildIndexTurnIf(ctx context.Context, db *sql.DB, index SQLiteIndex, wanted
 		}
 		// Writers that queue behind the build wait for it rather than
 		// failing at the usual ten seconds.
-		gate.extendHeld(time.Now().Add(maintenanceHold))
+		gate.extendHeld(time.Now().Add(indexBuildQueue))
 		holdCensusIndexBuild(ctx, index.Name)
-		if err := createIndexAnalyzedTx(ctx, tx, index); err != nil {
+		if err := createIndexAnalyzedTx(ctx, tx, table, index, stats); err != nil {
 			return false, err
 		}
 		built = true
@@ -359,6 +367,13 @@ func buildIndexTurnIf(ctx context.Context, db *sql.DB, index SQLiteIndex, wanted
 	if built {
 		if gate != nil {
 			gate.noteIndexHold(table, rows, held)
+			gate.forgetIndexStats(ctx, db, index.Name)
+			gate.swaps.mu.Lock()
+			if gate.swaps.built == nil {
+				gate.swaps.built = map[string]bool{}
+			}
+			gate.swaps.built[index.Name] = true
+			gate.swaps.mu.Unlock()
 		}
 		storeLog().Info("store: built an index", "table", table, "index", index.Name, "rows", rows, "held", held.Round(time.Millisecond))
 		if gate != nil && gate.indexBuilds.promoted.Load() != promoted {
@@ -369,9 +384,84 @@ func buildIndexTurnIf(ctx context.Context, db *sql.DB, index SQLiteIndex, wanted
 	return true, built, nil
 }
 
-// longestIndexHold is how long one index build may hold the writer. A viewer
-// who saves something meanwhile waits that long.
-const longestIndexHold = 5 * time.Second
+// longestIndexHold is how long one index build may hold the writer before the
+// table's next one is built by a copy. The copy writes a library's table a hundred
+// times over and takes half a day where an index takes half a minute, so it is
+// only for tables that nothing else can index. A viewer who saves something
+// meanwhile waits, once per index at most; Play, watched and Home do not.
+const longestIndexHold = 10 * time.Minute
+
+// indexBuildQueue is how long writers queue behind a build that began. No build is
+// broken off, so none of them fails while one runs.
+const indexBuildQueue = 6 * longestIndexHold
+
+// A build that holds the writer for longer than viewersHold waits while somebody
+// is watching, since what they save would wait for it. It looks again every
+// viewersPoll, and stops waiting viewersWait after the first time: on a server
+// where somebody always watches it would never come.
+const (
+	viewersHold = 5 * time.Second
+	viewersPoll = 30 * time.Second
+	viewersWait = 6 * time.Hour
+	// unmeasuredHold is what a build is taken to hold per row until one on the
+	// table was measured.
+	unmeasuredHold = 2 * time.Microsecond
+)
+
+// SetViewers tells db's online work how to find out whether somebody is
+// watching something. PostgreSQL builds its indexes beside every writer.
+func SetViewers(ctx context.Context, db *sql.DB, watching func() bool) {
+	if g := gateOfDB(ctx, db); g != nil {
+		g.watching.Store(&watching)
+	}
+}
+
+// waitingForViewers is the index whose build waits until nobody is watching, and
+// when it stops waiting. It is "" when none does.
+func (g *writeGate) waitingForViewers(now time.Time) (index string, until time.Time) {
+	g.swaps.mu.Lock()
+	defer g.swaps.mu.Unlock()
+	if g.swaps.putOffIndex == "" || g.swaps.built[g.swaps.putOffIndex] || now.Sub(g.swaps.putOffSeen) > 3*viewersPoll {
+		return "", time.Time{}
+	}
+	return g.swaps.putOffIndex, g.swaps.putOff.Add(viewersWait)
+}
+
+// putOffForViewers reports whether a build on table, which has rows rows, waits
+// for people to finish watching.
+func (g *writeGate) putOffForViewers(path, table, index string, rows int64, now time.Time) bool {
+	if g == nil {
+		return false
+	}
+	watching := g.watching.Load()
+	if watching == nil || !(*watching)() {
+		return false
+	}
+	g.swaps.mu.Lock()
+	defer g.swaps.mu.Unlock()
+	hold := g.swaps.holds[table]
+	if hold == 0 {
+		hold = float64(unmeasuredHold)
+	}
+	if time.Duration(hold*float64(rows)) <= viewersHold {
+		return false
+	}
+	if g.swaps.putOff.IsZero() {
+		if g.swaps.putOff = g.swaps.kept.PutOff; g.swaps.putOff.IsZero() {
+			g.swaps.putOff = now
+		}
+		if path != "" {
+			g.swaps.kept.PutOff = g.swaps.putOff
+			writeKeptIndexStats(path, g.swaps.kept)
+		}
+		storeLog().Info("store: index builds wait until nobody is watching", "index", index, "table", table, "rows", rows, "at_most", viewersWait)
+	}
+	if now.Sub(g.swaps.putOff) >= viewersWait {
+		return false
+	}
+	g.swaps.putOffIndex, g.swaps.putOffSeen = index, now
+	return true
+}
 
 // noteIndexHold records how long a build on table held the writer per row, on
 // this server's disk and processor.
@@ -411,9 +501,19 @@ func (g *writeGate) mustSwap(table string) bool {
 }
 
 // createIndexAnalyzedTx is CreateIndexAnalyzed inside the caller's
-// transaction: the index and statistics from every one of its rows. The
-// connection's analysis limit is put back before the transaction ends.
-func createIndexAnalyzedTx(ctx context.Context, tx *sql.Tx, index SQLiteIndex) (err error) {
+// transaction: the index and statistics from every one of its rows, which are
+// taken here unless stats has them. The connection's analysis limit is put back
+// before the transaction ends.
+func createIndexAnalyzedTx(ctx context.Context, tx *sql.Tx, table string, index SQLiteIndex, stats *statRows) (err error) {
+	if stats != nil {
+		if _, err := tx.ExecContext(ctx, index.DDL); err != nil {
+			return err
+		}
+		if err := insertIndexStats(ctx, tx, table, *stats); err != nil {
+			return fmt.Errorf("statistics of %s: %w", index.Name, err)
+		}
+		return nil
+	}
 	var limit int
 	if err := tx.QueryRowContext(ctx, `PRAGMA analysis_limit`).Scan(&limit); err != nil {
 		return err
@@ -433,6 +533,61 @@ func createIndexAnalyzedTx(ctx context.Context, tx *sql.Tx, index SQLiteIndex) (
 		return fmt.Errorf("analyze %s: %w", index.Name, err)
 	}
 	return nil
+}
+
+// indexStats returns the statistics index will have on table, taken without the
+// writer. The first call takes them for every index the table is to get, in one
+// private copy. It returns nil when they cannot be taken there: then the build
+// takes them in its own turn.
+func (g *writeGate) indexStats(ctx context.Context, db *sql.DB, table string, index SQLiteIndex) (*statRows, error) {
+	if g == nil {
+		return nil, nil
+	}
+	name := strings.ToLower(index.Name)
+	path := databaseFile(ctx, db)
+	g.swaps.mu.Lock()
+	if !g.swaps.keptRead {
+		g.swaps.keptRead, g.swaps.kept = true, readKeptIndexStats(path)
+	}
+	stats, taken := g.swaps.indexStats[name]
+	if kept, ok := g.swaps.kept.Indexes[name]; !taken && ok && kept.DDL == index.DDL {
+		stats, taken = kept.rows(), true
+	}
+	g.swaps.mu.Unlock()
+	if taken {
+		return stats, nil
+	}
+	wanted, _, err := g.swapWants(ctx, db, table, index)
+	if err != nil {
+		return nil, err
+	}
+	began := time.Now()
+	all, err := scratchIndexStats(ctx, db, table, wanted)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		storeLog().Info("store: index statistics are taken with the writer held", "table", table, "err", err)
+	} else if len(all) != 0 {
+		storeLog().Info("store: took the statistics of the indexes to build", "table", table, "indexes", len(wanted), "took", time.Since(began).Round(time.Millisecond))
+	}
+	g.swaps.mu.Lock()
+	defer g.swaps.mu.Unlock()
+	if g.swaps.indexStats == nil {
+		g.swaps.indexStats = map[string]*statRows{}
+	}
+	if g.swaps.kept.Indexes == nil {
+		g.swaps.kept.Indexes = map[string]keptIndexStatRow{}
+	}
+	for _, w := range wanted {
+		of := strings.ToLower(w.Name)
+		g.swaps.indexStats[of] = all[of]
+		if all[of] != nil {
+			g.swaps.kept.Taken, g.swaps.kept.Indexes[of] = began, keepStatRows(w.DDL, all[of])
+		}
+	}
+	writeKeptIndexStats(path, g.swaps.kept)
+	return g.swaps.indexStats[name], nil
 }
 
 // preReadBatch is how many rows one read of preReadIndexTable covers. Each

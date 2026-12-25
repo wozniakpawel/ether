@@ -258,7 +258,13 @@ func Snapshot[T any](ctx context.Context, key string, load func() (T, error)) (T
 		}
 	}
 	m.mu.Unlock()
-	return once()
+	v, err := once()
+	if err != nil && ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		// The one who read it first had less time. That says nothing about the value.
+		Forget(ctx, key)
+		return Do(ctx, key, load)
+	}
+	return v, err
 }
 
 // snapshotSuffix keys a page render's shared load. Do and Snapshot each reuse

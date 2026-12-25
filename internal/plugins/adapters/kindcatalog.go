@@ -846,12 +846,12 @@ func (c *KindCatalog) BrowseBatch(ctx context.Context, lib core.Library, queries
 			PersonID:         q.Filter.Person,
 			Sort:             kindBrowseSort(rec, lib, q.Sort, q.Desc),
 			Facets:           mapFilterToFacets(rec.Decl, q.Filter),
-			ExcludeFacets:    mapExcludeGenresToFacets(rec.Decl, q.Filter.ExcludeGenres),
 			Watched:          q.Watched,
 			MaxContentRating: q.Filter.MaxContentRating,
 			ExcludeKeys:      q.Filter.ExcludeKeys,
 			Limit:            limit,
 		}
+		c.items.HideGenres(ctx, &bq, rec.Decl, q.Filter.ExcludeGenres)
 		if shelf {
 			shelfQuery := frontend.ItemQuery{Filter: core.Filter{SaferPlexRating: q.Filter.SaferPlexRating || core.PlexSaferRating(ctx)}}
 			rank := pluginTitleRankPolicy(rec, lib, shelfQuery, shelfPolicy, core.CatalogViewerID(ctx))
@@ -1132,7 +1132,6 @@ func (c *KindCatalog) browseQuery(ctx context.Context, lib core.Library, q front
 		PersonID:         q.Filter.Person,
 		Sort:             kindBrowseSort(rec, lib, q.Sort, q.Desc),
 		Facets:           mapFilterToFacets(rec.Decl, q.Filter),
-		ExcludeFacets:    mapExcludeGenresToFacets(rec.Decl, q.Filter.ExcludeGenres),
 		Watched:          q.Watched,
 		MaxContentRating: q.Filter.MaxContentRating,
 		ExcludeKeys:      q.Filter.ExcludeKeys,
@@ -1156,6 +1155,7 @@ func (c *KindCatalog) browseQuery(ctx context.Context, lib core.Library, q front
 	if bq.ProjectedVisibility == "1=1" {
 		bq.ProjectedVisibility = ""
 	}
+	c.items.HideGenres(ctx, &bq, rec.Decl, q.Filter.ExcludeGenres)
 	if filters := q.Filter.ReleasedFilters; len(filters) == 1 && filters[0].Op == ">=" {
 		bq.ReleaseFrom = &filters[0].Unix
 	}
@@ -1963,9 +1963,10 @@ func (c *KindCatalog) GrantedPlaylistChildren(ctx context.Context, parent core.R
 		return experience.PluginBrowsePage{TotalExact: true}, true, nil
 	}
 	query := pluginitems.BrowseQuery{LibraryID: libID, AnyLevel: true, Levels: levels, Policy: policy, ViewerID: core.CatalogViewerID(ctx),
-		MaxContentRating: q.Filter.MaxContentRating, Watched: q.Watched, ExcludeKeys: q.Filter.ExcludeKeys, ExcludeFacets: mapExcludeGenresToFacets(rec.Decl, q.Filter.ExcludeGenres)}
+		MaxContentRating: q.Filter.MaxContentRating, Watched: q.Watched, ExcludeKeys: q.Filter.ExcludeKeys}
 	rule := experience.PluginProjectedPredicate(ctx, libID)
 	query.ProjectedVisibility, query.ProjectedVisibilityArgs = rule.Where, rule.Args
+	c.items.HideGenres(ctx, &query, rec.Decl, q.Filter.ExcludeGenres)
 	query.Offset, query.TitleFilter = q.Offset, q.PluginTitleFilter
 	if q.Sort != "" {
 		query.Sort = mapBrowseSort(q.Sort, q.Desc)
@@ -2011,9 +2012,10 @@ func (c *KindCatalog) ChildrenQuery(ctx context.Context, parent core.RatingKey, 
 		LibraryID: libID, AnyLevel: true, ViewerID: core.CatalogViewerID(ctx), Watched: q.Watched,
 		TitleFilter: q.PluginTitleFilter, Offset: q.Offset, PersonID: q.Filter.Person,
 		MaxContentRating: q.Filter.MaxContentRating, ExcludeKeys: q.Filter.ExcludeKeys,
-		Facets: mapFilterToFacets(rec.Decl, q.Filter), ExcludeFacets: mapExcludeGenresToFacets(rec.Decl, q.Filter.ExcludeGenres),
+		Facets:              mapFilterToFacets(rec.Decl, q.Filter),
 		ProjectedVisibility: rule.Where, ProjectedVisibilityArgs: rule.Args,
 	}
+	c.items.HideGenres(ctx, &listing, rec.Decl, q.Filter.ExcludeGenres)
 	if parentLevelDecl.Members {
 		if q.ChildScanLimit > 0 {
 			return experience.PluginBrowsePage{}, nil
@@ -3986,27 +3988,13 @@ func resolveFacetFields(decl plugins.MediaKindMeta, facet string) []string {
 	return nil
 }
 
-// mapExcludeGenresToFacets turns viewer-blocked genres into ExcludeFacets
-// over the declared genre-bearing fields (the fields Project reads into
-// Title.Genres), so the store drops them in SQL before counting or paging.
-func mapExcludeGenresToFacets(decl plugins.MediaKindMeta, genres []string) map[string][]string {
-	if len(genres) == 0 {
-		return nil
+// GenreFacet reports whether a library's facet lists its titles' genres.
+func (c *KindCatalog) GenreFacet(ctx context.Context, lib core.Library, facet string) bool {
+	if facet == "genre" {
+		return true
 	}
-	declared := make(map[string]bool, len(decl.Fields))
-	for _, fd := range decl.Fields {
-		declared[fd.Key] = true
-	}
-	out := make(map[string][]string)
-	for _, key := range []string{"genre", "genres", "tags", "tag"} {
-		if declared[key] {
-			out[key] = append([]string(nil), genres...)
-		}
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return out
+	rec, err := c.kindForLibrary(ctx, lib)
+	return err != nil || slices.Contains(pluginitems.TitleGenreFields(rec.Decl), facet)
 }
 
 func mapFilterToFacets(decl plugins.MediaKindMeta, f core.Filter) map[string][]string {

@@ -127,16 +127,12 @@ func TestSearchCacheHintsNotReadyReadsNothing(t *testing.T) {
 	h.svc.SetCacheHinter(hinter)
 	h.svc.knownMu.Lock()
 	held := time.AfterFunc(time.Second, h.svc.knownMu.Unlock)
-	start := time.Now()
 	h.svc.AskSearchCacheHints(t.Context(), []core.Release{hintRelease("r1", 1)}, "movie:1")
 	h.svc.WaitSearchCacheHints()
-	took := time.Since(start)
-	if held.Stop() {
-		h.svc.knownMu.Unlock()
+	if !held.Stop() {
+		t.Fatal("waited for the held lock: read accounts with no source ready")
 	}
-	if took > 100*time.Millisecond {
-		t.Fatalf("took %v: read accounts with no source ready", took)
-	}
+	h.svc.knownMu.Unlock()
 	hinter.searchMu.Lock()
 	defer hinter.searchMu.Unlock()
 	if !slices.Equal(hinter.ready, []string{"movie:1"}) || len(hinter.searchAsked) != 0 {

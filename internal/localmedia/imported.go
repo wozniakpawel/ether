@@ -3,6 +3,9 @@ package localmedia
 import (
 	"context"
 	"fmt"
+	"strconv"
+	"time"
+
 	"github.com/braedonsaunders/ether/internal/localmedia/identify"
 )
 
@@ -213,4 +216,28 @@ func (s *Service) reviewImportedEpisode(ctx context.Context, f File) error {
 		s.notifyMembershipChanged(root.LibraryID)
 	}
 	return nil
+}
+
+func (s *Service) fullWalkName(rootID int64) string {
+	name := "full-walk:" + strconv.FormatInt(rootID, 10)
+	if s.nodeID != "" {
+		name += ":" + s.nodeID
+	}
+	return name
+}
+
+// lastFullWalk is when this node last read a whole folder, or zero.
+func (s *Service) lastFullWalk(ctx context.Context, rootID int64) (time.Time, error) {
+	var at int64
+	err := s.db.QueryRowContext(ctx, `SELECT done_at FROM local_import_state WHERE name=?`, s.fullWalkName(rootID)).Scan(&at)
+	if err != nil {
+		return time.Time{}, ignoreNoRows(err)
+	}
+	return time.Unix(at, 0), nil
+}
+
+func (s *Service) markFullWalk(ctx context.Context, rootID int64) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO local_import_state(name, done_at) VALUES(?,?)
+		ON CONFLICT(name) DO UPDATE SET done_at=excluded.done_at`, s.fullWalkName(rootID), s.now().Unix())
+	return err
 }

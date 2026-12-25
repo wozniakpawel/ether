@@ -275,3 +275,27 @@ func TestEnvAIDefaultHonorsEnabledLock(t *testing.T) {
 		}
 	})
 }
+
+// The answer limit holds for the built-in model too and does not make the owner
+// its chooser.
+func TestAnswerTokensFromEnvironment(t *testing.T) {
+	t.Setenv(AIBaseURLEnv, "http://ai-gateway.internal/v1")
+	t.Setenv(AIModelEnv, "default-model")
+	t.Setenv(AIAnswerTokensEnv, "8000")
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Get().LLM; !got.UsingBuiltIn() || got.Effective().AnswerTokens != 8000 {
+		t.Errorf("built in %v, limit %d", got.UsingBuiltIn(), got.Effective().AnswerTokens)
+	}
+	if lock := s.EnvironmentLock("llm.answerTokens"); lock != AIAnswerTokensEnv {
+		t.Errorf("locked by %q", lock)
+	}
+	for _, bad := range []string{"100", "-1", "many"} {
+		t.Setenv(AIAnswerTokensEnv, bad)
+		if _, err := Open(t.TempDir()); err == nil || !strings.Contains(err.Error(), AIAnswerTokensEnv) {
+			t.Errorf("%q: %v", bad, err)
+		}
+	}
+}

@@ -39,7 +39,7 @@ func (m *Manager) AddonFetch(ctx context.Context, id, route string) (Response, e
 		return Response{}, ErrDisabled
 	}
 	if u, err := url.Parse(rec.SourceURL); err == nil {
-		if err := m.CheckIndexerNetwork(u.Hostname()); err != nil {
+		if err := m.CheckIndexerURL(u); err != nil {
 			return Response{}, err
 		}
 	}

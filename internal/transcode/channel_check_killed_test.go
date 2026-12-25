@@ -2,6 +2,8 @@ package transcode
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -11,8 +13,9 @@ import (
 )
 
 // A server that is killed during its channel check must not start the same check
-// again after every restart. The owner's Re-test and a new release still do.
-func TestKilledChannelCheckIsNotRepeated(t *testing.T) {
+// again after every restart. It tries again later, more rarely each time. The
+// owner's Re-test and a new release do not wait.
+func TestKilledChannelCheckIsRepeatedRarely(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "channel-capability.json")
 		start := func(id channelIdentity, measure func(context.Context) (ChannelCapability, error)) (*Manager, func(channelIdentity), func()) {
@@ -22,7 +25,7 @@ func TestKilledChannelCheckIsNotRepeated(t *testing.T) {
 			m.channelCheck.measure = measure
 			ctx, cancel := context.WithCancel(t.Context())
 			m.StartChannelCheck(ctx, path)
-			time.Sleep(time.Hour)
+			time.Sleep(5 * time.Minute)
 			synctest.Wait()
 			return m, set, func() { cancel(); synctest.Wait() }
 		}
@@ -59,6 +62,32 @@ func TestKilledChannelCheckIsNotRepeated(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+		// It is tried again ten minutes after the start that was killed, then a
+		// day after, then a week, and each kill leaves its own mark.
+		for kills, gap := range []time.Duration{10 * time.Minute, 24 * time.Hour, 7 * 24 * time.Hour} {
+			if err := WriteCapabilityCache(path+channelCheckMark, channelCheckFormat, "release 1", channelCheckRun{"release 1", kills + 1, time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			tries, again := 0, errors.New("no answer")
+			m, _, stop := start(id, func(context.Context) (ChannelCapability, error) {
+				first := tries == 0
+				tries++
+				if run, _ := readChannelCheckRun(path, "release 1"); first && run.Times != kills+2 {
+					t.Errorf("the mark counts %d tries, want %d", run.Times, kills+2)
+				}
+				return ChannelCapability{}, again
+			})
+			time.Sleep(gap - 6*time.Minute)
+			if m.channelCheck.runs.Load() != 0 {
+				t.Fatalf("after %d kills the check ran before %v", kills+1, gap)
+			}
+			time.Sleep(2 * time.Minute)
+			if m.channelCheck.runs.Load() == 0 {
+				t.Fatalf("after %d kills the check was given up", kills+1)
+			}
+			stop()
+		}
+		running, _ = json.Marshal(map[string]any{"version": channelCheckFormat, "key": "release 1", "result": channelCheckRun{"release 1", 1, time.Now()}})
 		killed()
 		var set func(channelIdentity)
 		m, set, stop = start(id, pass)

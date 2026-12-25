@@ -9,8 +9,9 @@ import {
   Info,
   XCircle,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState, type ComponentProps } from "react";
 import { Link, useSearchParams } from "react-router-dom";
+import { useAppOptional } from "../../app-context";
 import { ActionMenu } from "../../components/ActionMenu";
 import { Artwork } from "../../components/Artwork";
 import { Meter } from "../../components/charts";
@@ -21,6 +22,7 @@ import { Kpi } from "../../components/Kpi";
 import { SubtabNav } from "../../components/layout";
 import { LiveChannelArtwork, SessionArtwork } from "../../components/SessionArtwork";
 import { getLocale, t, tn } from "../../i18n";
+import { ADMIN_ROUTES, adminsCanOpen } from "../../lib/admins";
 import { api, apiFetch } from "../../lib/api";
 import {
   fixed,
@@ -30,6 +32,7 @@ import {
   formatPercent,
   relativeTime,
 } from "../../lib/format";
+import type { TitleDetail } from "../../lib/contract";
 import {
   channelLabel,
   playbackSourceLabel,
@@ -37,11 +40,12 @@ import {
   type NowPlaying as Stream,
 } from "../../lib/health";
 import { useAsync, useInterval } from "../../lib/hooks";
+import { lazyComponent } from "../../lib/lazy";
 import { qualityFallback } from "../../lib/quality-fallback";
 import { releaseReasonLabel } from "../../lib/releases";
 import { releaseTitleHref } from "../libraries/browser/releaseTitleHref";
 import { itemGUID, openWebPlayer, preferredWebPlayer } from "../../lib/webPlayer";
-import { PosterLink, TitleLink } from "../../components/TitleLink";
+import { TitleLink } from "../../components/TitleLink";
 import { useAvailableWebPlayers } from "../../components/WatchButton";
 import { trackLanguageName } from "../viewers/shared";
 import { ToneValue } from "./ExperienceDrawer";
@@ -60,6 +64,22 @@ import { LiveProvider } from "./LiveProvider";
 import { BadRelease, useCanBlockRelease } from "./BadRelease";
 import { PlayerMessageDrawer, sendPlayerMessage } from "./PlayerMessage";
 import type { PlayDetail, PlayTimeline, TimelineEntry, TimelineLevel } from "./types";
+
+const ItemDrawer = lazyComponent(async () => ({
+  default: (await import("../collections/CollectionItemDrawer")).CollectionItemDrawer,
+}));
+
+type OpenTitle = Pick<ComponentProps<typeof ItemDrawer>, "item" | "episode">;
+
+/** What a play's title opens: a film itself, an episode its show at that episode. */
+function titleTarget(media: TitleDetail): OpenTitle {
+  if (media.type !== "episode" || media.itemRef || !media.showKey || media.season == null)
+    return { item: media };
+  return {
+    item: { key: media.showKey, type: "show", title: media.showTitle || media.title },
+    episode: { season: media.season, key: media.key },
+  };
+}
 
 type PlayDrawerTab = "overview" | "timeline";
 
@@ -520,6 +540,9 @@ export function PlayDrawer({
   showReleaseAvailability?: boolean;
   onClose: () => void;
 }) {
+  const canOpenTitles = adminsCanOpen(useAppOptional()?.boot.admins, ADMIN_ROUTES, "/libraries");
+  // Kept from the click on: a session can move to its next episode meanwhile.
+  const [openTitle, setOpenTitle] = useState<OpenTitle | null>(null);
   const [messageOpen, setMessageOpen] = useState(false);
   const [tab, setTab] = useState<PlayDrawerTab>("overview");
   const [showAll, setShowAll] = useState(false);
@@ -531,6 +554,7 @@ export function PlayDrawer({
     setTab("overview");
     setShowAll(false);
     setMessageOpen(false);
+    setOpenTitle(null);
   }, [id]);
 
   const timelineId = tab === "timeline" ? id : null;
@@ -596,6 +620,10 @@ export function PlayDrawer({
     (media.type === "movie" || media.type === "show" || media.type === "episode")
       ? releaseTitleHref(media.key)
       : null;
+  const onOpenTitle =
+    media && canOpenTitles && (media.itemRef || ["movie", "show", "episode"].includes(media.type))
+      ? () => setOpenTitle(titleTarget(media))
+      : undefined;
   const item = !isLivePlay && media ? itemGUID(media.key) : undefined;
   const chosenPlayer = () =>
     players?.find((option) => option.id === preferredWebPlayer()) ?? players?.[0];
@@ -708,15 +736,7 @@ export function PlayDrawer({
       open={id != null}
       onClose={onClose}
       size="md"
-      title={
-        onOpenPlayer ? (
-          <TitleLink onOpen={onOpenPlayer} disabled={openingPlayer}>
-            {displayTitle}
-          </TitleLink>
-        ) : (
-          displayTitle
-        )
-      }
+      title={<TitleLink onOpen={onOpenTitle}>{displayTitle}</TitleLink>}
       documentTitle={displayTitle}
       description={
         availabilityHref ? (
@@ -815,6 +835,11 @@ export function PlayDrawer({
         ) : undefined
       }
     >
+      {openTitle ? (
+        <Suspense fallback={null}>
+          <ItemDrawer {...openTitle} onClose={() => setOpenTitle(null)} />
+        </Suspense>
+      ) : null}
       {tab === "timeline" && id ? (
         <TimelinePanel
           timeline={timeline}
@@ -831,7 +856,7 @@ export function PlayDrawer({
       ) : (
         <div className="space-y-5">
           <div className="flex items-center gap-3">
-            <PosterLink onOpen={onOpenPlayer} disabled={openingPlayer}>
+            <TitleLink onOpen={onOpenTitle} label={displayTitle}>
               {live ? (
                 <SessionArtwork
                   s={live}
@@ -853,7 +878,7 @@ export function PlayDrawer({
                   className="aspect-[2/3] w-14 shrink-0 rounded-md"
                 />
               )}
-            </PosterLink>
+            </TitleLink>
             <div className="min-w-0 flex-1 space-y-1.5">
               <div className="flex flex-wrap gap-1">
                 {live ? (
@@ -903,13 +928,7 @@ export function PlayDrawer({
               />
               {subtitle ? (
                 <p className="truncate text-xs text-fg-muted">
-                  {onOpenPlayer ? (
-                    <TitleLink onOpen={onOpenPlayer} disabled={openingPlayer}>
-                      {subtitle}
-                    </TitleLink>
-                  ) : (
-                    subtitle
-                  )}
+                  <TitleLink onOpen={onOpenTitle}>{subtitle}</TitleLink>
                 </p>
               ) : null}
               <p className="text-sm text-fg-muted">

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -35,11 +36,6 @@ func TestGuideIndexedScale(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ch.Close()
-	pr, err := tx.Prepare(`INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pr.Close()
 	payloads := make([][]byte, slots)
 	for j := range payloads {
 		start := now.Add(time.Duration(j-24) * time.Hour)
@@ -56,7 +52,7 @@ func TestGuideIndexedScale(t *testing.T) {
 		}
 		for j, b := range payloads {
 			start := now.Add(time.Duration(j-24) * time.Hour)
-			if _, err = pr.Exec("scale", id, start.UnixMilli(), start.Add(time.Hour).UnixMilli(), b); err != nil {
+			if _, err = livetvtest.InsertAiring(ctx, tx, "scale", id, start.UnixMilli(), start.Add(time.Hour).UnixMilli(), b); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -90,9 +86,10 @@ func TestGuideIndexedScale(t *testing.T) {
 		t.Fatalf("scoped guide read %d rows", stats.Rows())
 	}
 	t.Logf("401-channel guide database_rows=%d queries=%d elapsed=%s", stats.Rows(), stats.Queries(), time.Since(start))
+	form := guideForm{lean: true}
 	plans := []string{
-		`SELECT data FROM livetv_programmes WHERE source_id='scale' AND channel_id='scale-00000' AND start_ms<=0 ORDER BY start_ms DESC LIMIT 1`,
-		`SELECT source_id,channel_id,data FROM livetv_programmes WHERE (source_id,channel_id) IN (('scale','scale-00000'),('scale','scale-00001')) AND end_ms>0 AND start_ms<1`,
+		`SELECT ` + form.data() + ` FROM ` + form.rows("'scale'", "'scale-00000'") + ` AND p.start_ms<=0 AND ` + form.endsAfter("0") + ` ORDER BY p.start_ms DESC LIMIT 1`,
+		`WITH ch(source,guide) AS (VALUES('scale','scale-00000'),('scale','scale-00001')) SELECT ` + form.data() + ` FROM ch CROSS JOIN ` + form.rows("ch.source", "ch.guide") + ` AND ` + form.endsAfter("0") + ` AND p.start_ms<1`,
 	}
 	// The row and query bounds above hold on every dialect; the plan check
 	// reads SQLite's EXPLAIN QUERY PLAN format.
@@ -111,10 +108,10 @@ func TestGuideIndexedScale(t *testing.T) {
 			if err = rows.Scan(&a, &b, &c, &detail); err != nil {
 				t.Fatal(err)
 			}
-			if strings.Contains(detail, "SCAN livetv_programmes") {
+			if strings.Contains(detail, "SCAN p") {
 				t.Fatal("unbounded scan:", detail)
 			}
-			if strings.Contains(detail, "SEARCH livetv_programmes") {
+			if strings.Contains(detail, "SEARCH p USING INDEX livetv_airings_channel (channel=? AND start_ms") {
 				found = true
 			}
 			t.Log(detail)

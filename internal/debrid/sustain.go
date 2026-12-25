@@ -61,14 +61,6 @@ func (s *httpSource) aheadBudget() int64 {
 	return max(memory, budget/2) // reserve cache space for demand and other viewers
 }
 
-// refillLowWater is 2.5 seconds of media at rate bytes per second.
-func refillLowWater(rate float64) int64 {
-	if rate <= 0 {
-		return minReadAheadBytes
-	}
-	return int64(min(float64(maxReadAheadBytes*defaultHostConnections), rate*2.5))
-}
-
 // readAheadDialUrgent exempts refill from spacing below 2.5 seconds of
 // contiguous downloaded media. In-flight bytes are not a playback reserve.
 // Startup remains urgent until the first consumption measurement.
@@ -87,11 +79,16 @@ func (s *httpSource) readAheadDialUrgent(epoch context.Context) bool {
 	}
 	f := s.f
 	rate = max(rate, float64(f.bitrateFloor.Load()))
-	end := min(f.size, playhead+refillLowWater(rate))
-	f.bmu.Lock()
-	defer f.bmu.Unlock()
+	lowWater := int64(min(float64(maxReadAheadBytes*defaultHostConnections), rate*2.5))
+	if rate <= 0 {
+		lowWater = minReadAheadBytes
+	}
+	end := min(f.size, playhead+lowWater)
 	for idx := playhead / f.e.block; idx*f.e.block < end; idx++ {
-		if f.edges[idx] == nil && !f.mem.Contains(idx) && !f.presentOnDiskLocked(idx) {
+		f.bmu.Lock()
+		held := f.edges[idx] != nil || f.mem.Contains(idx)
+		f.bmu.Unlock()
+		if !held && !f.onDisk(idx) {
 			return true
 		}
 	}
@@ -166,19 +163,21 @@ func (s *httpSource) recordConsumption(n int, off int64, epoch context.Context) 
 	last := (end - 1) / f.e.block
 	var inFlight, buffered int64
 	contiguous := true
-	f.bmu.Lock()
 	for idx := playhead / f.e.block; idx <= last; idx++ {
 		bytes := min(end, idx*f.e.block+f.blockLen(idx)) - max(playhead, idx*f.e.block)
-		ready := f.edges[idx] != nil || f.mem.Contains(idx) || f.presentOnDiskLocked(idx)
-		if fl := f.flights[idx]; fl != nil {
+		f.bmu.Lock()
+		ready, flying := f.edges[idx] != nil || f.mem.Contains(idx), f.flights[idx] != nil
+		f.bmu.Unlock()
+		if flying {
 			inFlight += bytes
 		}
-		if contiguous && ready {
+		if contiguous && (ready || f.onDisk(idx)) {
 			buffered += bytes
 		} else {
 			contiguous = false
 		}
 	}
+	f.bmu.Lock()
 	runs, tput := f.runCount, f.tput
 	var samples [32]time.Duration
 	count := int(min(f.ttfbNext, uint64(len(samples))))

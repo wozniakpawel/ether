@@ -71,7 +71,7 @@ const decodeProbeVersion = 4
 const capabilityKeyFormat = "hardware"
 
 func (c *decodeProbeCache) storeKey(k decodeKey) string {
-	if k.accel == AccelVAAPI && k.codec == "av1" && !c.encoders["libaom-av1"] && c.encoders["libsvtav1"] {
+	if k.codec == "av1" && !c.encoders["libaom-av1"] && c.encoders["libsvtav1"] {
 		return capabilityStoreKey(c.node, c.deviceIdentity, k, "libsvtav1")
 	}
 	return capabilityStoreKey(c.node, c.deviceIdentity, k)

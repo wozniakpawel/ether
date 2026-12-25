@@ -64,7 +64,7 @@ export default function Problems() {
   const checksOpen = owner && params.get("checks") === "1";
   const recordOpen = canReadLogs && params.get("record") === "1";
   const verdict = useServerVerdict();
-  const [healthOpen, setHealthOpen] = useState(false);
+  const healthOpen = owner && params.get("health") === "1";
   const [listRevision, setListRevision] = useState(0);
   const [resolveRevision, setResolveRevision] = useState(0);
   const [filters, setFilters] = useState<ProblemFilters>({});
@@ -92,7 +92,7 @@ export default function Problems() {
       setResolvingAll(false);
     }
   };
-  const setFlag = (key: "checks" | "record", on: boolean) =>
+  const setFlag = (key: "checks" | "record" | "health", on: boolean) =>
     setParams(
       (prev) => {
         const next = new URLSearchParams(prev);
@@ -153,7 +153,7 @@ export default function Problems() {
                           key: "health",
                           label: t("Server health"),
                           icon: HeartPulse,
-                          onSelect: () => setHealthOpen(true),
+                          onSelect: () => setFlag("health", true),
                         },
                         {
                           key: "checks",
@@ -195,7 +195,7 @@ export default function Problems() {
       {tab === "audit-log" ? <AuditLog /> : null}
       <HealthDrawer
         open={healthOpen}
-        onClose={() => setHealthOpen(false)}
+        onClose={() => setFlag("health", false)}
         items={health}
         verdict={verdict}
       />

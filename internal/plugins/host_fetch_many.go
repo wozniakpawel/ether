@@ -41,7 +41,8 @@ const (
 
 // fetchHostLimiter bounds in-flight HTTP fetch requests per normalized origin
 // (scheme://host:port). Idle origin entries are dropped once their last holder
-// or waiter leaves.
+// or waiter leaves. Keep's work and a plugin's jobs and syncs leave one slot free
+// and never queue ahead of a viewer.
 type fetchHostLimiter struct {
 	limit int
 	mu    sync.Mutex
@@ -90,7 +91,9 @@ func (l *fetchHostLimiter) acquireKey(ctx context.Context, key string) (func(), 
 	}
 	g.refs++
 	keep := core.KeepWork(ctx)
-	if !keep {
+	// With a single slot a job has none to leave free and takes its turn.
+	yields := keep || l.limit > 1 && wasm.IsBackgroundCall(ctx)
+	if !yields {
 		g.viewers++
 	}
 	l.mu.Unlock()
@@ -114,7 +117,7 @@ func (l *fetchHostLimiter) acquireKey(ctx context.Context, key string) (func(), 
 		notify()
 		l.mu.Unlock()
 	})
-	if !keep {
+	if !yields {
 		select {
 		case g.sem <- struct{}{}:
 		case <-ctx.Done():

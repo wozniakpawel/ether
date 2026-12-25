@@ -294,7 +294,7 @@ function closeMobileDrawer(el: HTMLElement | null) {
 /**
  * The server's health pill on every page. It opens Problems; with problems
  * open it turns amber and counts them, otherwise it shows the same health
- * verdict as the Overview.
+ * verdict as the Overview and opens the items that verdict counts.
  */
 function HealthIndicator({ mobile = false }: { mobile?: boolean } = {}) {
   const verdict = useServerVerdict({ prioritizeOpenProblems: true });
@@ -307,7 +307,7 @@ function HealthIndicator({ mobile = false }: { mobile?: boolean } = {}) {
       }
     >
       <Link
-        to="/problems"
+        to={verdict.countsItems ? "/problems?health=1" : "/problems"}
         aria-label={t("Server health: {status}", { status: verdict.label })}
         data-problems-open={verdict.openProblems}
         onClick={mobile ? () => closeMobileDrawer(ref.current) : undefined}

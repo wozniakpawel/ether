@@ -60,7 +60,7 @@ func TitleSearchScore(title, sortTitle, query string, popularity float64) (score
 // StoredSearchRanks shares the FTS match and visibility policies with the
 // regular plugin reader. It supplies only keys and ordering facts.
 func (s *Service) StoredSearchRanks(ctx context.Context, q SearchQuery, policy TitleRankPolicy, resumable, global bool) (core.StoredPluginSearchRank, bool, error) {
-	policy.TitleGenresIndexed = s.titleGenresIndexed(ctx)
+	policy.TitleGenresIndexed, policy.GenresUnknown = s.titleGenresIndexed(ctx), s.genresUnknownIn(ctx, policy.Decl.Key)
 	if q.CollectionID != 0 {
 		return core.StoredPluginSearchRank{}, false, nil
 	}

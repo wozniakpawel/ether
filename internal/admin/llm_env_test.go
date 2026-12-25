@@ -82,14 +82,14 @@ func TestAdminDefaultAIProviderFlowAndStickiness(t *testing.T) {
 		t.Fatalf("test/llm did not use effective built-in config: %+v", tested)
 	}
 
-	// 3. Editing speech-to-text alone preserves the built-in default.
-	rec = serve(h, ownerReq(http.MethodPut, "/ether/api/config/llm", `{"enabled":true,"builtIn":true,"provider":"","baseUrl":"","apiKey":"","model":"","speechBaseUrl":"http://whisper.lan:1234/v1","speechModel":"whisper-1"}`))
+	// 3. Editing speech-to-text and the answer limit alone preserves the built-in default.
+	rec = serve(h, ownerReq(http.MethodPut, "/ether/api/config/llm", `{"enabled":true,"builtIn":true,"provider":"","baseUrl":"","apiKey":"","model":"","speechBaseUrl":"http://whisper.lan:1234/v1","speechModel":"whisper-1","answerTokens":4000}`))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT llm speech-only: %d %s", rec.Code, rec.Body)
 	}
 	sec = llmSection{}
 	decode(t, rec, &sec)
-	if !sec.Value.Enabled || !sec.Value.BuiltIn || sec.Value.SpeechModel != "whisper-1" {
+	if !sec.Value.Enabled || !sec.Value.BuiltIn || sec.Value.SpeechModel != "whisper-1" || sec.Value.AnswerTokens != 4000 {
 		t.Fatalf("speech-only edit broke built-in: %+v", sec.Value)
 	}
 	if !store.Get().LLM.UsingBuiltIn() {

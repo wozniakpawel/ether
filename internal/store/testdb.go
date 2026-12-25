@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	"github.com/braedonsaunders/ether/internal/dburl"
 	"github.com/jackc/pgx/v5"
@@ -207,6 +208,11 @@ func SQLiteStatementRetentionCheck(ctx context.Context, t TB, db *sql.DB, query 
 
 var sweepOnce sync.Once
 
+// testProcessStart dates the throwaway schemas and databases. A synctest bubble
+// has a clock of its own that begins in the year 2000: a schema named by it
+// looked stale to every other test program, which dropped it while it was used.
+var testProcessStart = time.Now()
+
 // testTrigramInstall installs pg_trgm for every test schema of a database.
 // Its owning schema must outlive each fixture, including fixtures running in
 // other package processes: an extension belongs to the database, so whichever
@@ -251,7 +257,7 @@ func OpenMemoryOwnDatabase(ctx context.Context) (*sql.DB, error) {
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return nil, err
 	}
-	name := testDatabasePrefix + strconv.FormatInt(time.Now().Unix(), 10) + "_" + hex.EncodeToString(rnd[:])
+	name := testDatabasePrefix + strconv.FormatInt(testProcessStart.Unix(), 10) + "_" + hex.EncodeToString(rnd[:])
 	if err := adminExec(ctx, cfg, `CREATE DATABASE `+name); err != nil {
 		return nil, fmt.Errorf("store: create test database: %w", err)
 	}
@@ -289,7 +295,7 @@ func sweepTestDatabases(ctx context.Context, cfg *pgx.ConnConfig) {
 		return
 	}
 	var stale []string
-	cutoff := time.Now().Add(-2 * time.Hour).Unix()
+	cutoff := testProcessStart.Add(-2 * time.Hour).Unix()
 	for rows.Next() {
 		var name string
 		if rows.Scan(&name) != nil {
@@ -327,7 +333,7 @@ func openTestPostgres(ctx context.Context, cfg *pgx.ConnConfig, dropped func() e
 	if _, err := rand.Read(rnd[:]); err != nil {
 		return nil, err
 	}
-	schema := testSchemaPrefix + strconv.FormatInt(time.Now().Unix(), 10) + "_" + hex.EncodeToString(rnd[:])
+	schema := testSchemaPrefix + strconv.FormatInt(testProcessStart.Unix(), 10) + "_" + hex.EncodeToString(rnd[:])
 	if err := adminExec(ctx, cfg, testTrigramInstall+`CREATE SCHEMA `+schema); err != nil {
 		return nil, fmt.Errorf("store: create test schema: %w", err)
 	}
@@ -443,7 +449,7 @@ func sweepTestSchemas(ctx context.Context, cfg *pgx.ConnConfig) {
 		return
 	}
 	var stale []string
-	cutoff := time.Now().Add(-2 * time.Hour).Unix()
+	cutoff := testProcessStart.Add(-2 * time.Hour).Unix()
 	for rows.Next() {
 		var name string
 		if rows.Scan(&name) != nil {
@@ -482,7 +488,7 @@ func NewTestPostgresTarget(t TB) (string, bool) {
 	}
 	var rnd [6]byte
 	_, _ = rand.Read(rnd[:])
-	schema := testSchemaPrefix + strconv.FormatInt(time.Now().Unix(), 10) + "_" + hex.EncodeToString(rnd[:])
+	schema := testSchemaPrefix + strconv.FormatInt(testProcessStart.Unix(), 10) + "_" + hex.EncodeToString(rnd[:])
 	if err := adminExec(ctx, cfg, testTrigramInstall+`CREATE SCHEMA `+schema); err != nil {
 		t.Fatalf("store: create test schema: %v", err)
 	}
@@ -495,4 +501,49 @@ func NewTestPostgresTarget(t TB) (string, bool) {
 	q.Set("search_path", schema)
 	u.RawQuery = q.Encode()
 	return u.String(), true
+}
+
+// UseTestConnections runs a statement on every open connection to db's SQLite file, in
+// all its pools. After a change of the schema that is when each reads the whole schema
+// again, and a test that asks for pages doesn't want to wait for it there.
+func UseTestConnections(t TB, db *sql.DB) {
+	t.Helper()
+	ctx := context.Background()
+	gate := gateOfDB(ctx, db)
+	if gate == nil {
+		return
+	}
+	var held []*sql.Conn
+	defer func() {
+		for _, conn := range held {
+			_ = conn.Close()
+		}
+	}()
+	sqlitePools.Range(func(key, value any) bool {
+		conns, pool := value.(*sqliteConns), key.(weak.Pointer[sql.DB]).Value()
+		if conns.gate != gate || pool == nil || conns.isClosed() {
+			return true
+		}
+		// One that is just being opened is not idle yet, and may have read the old schema.
+		conns.mu.Lock()
+		for len(conns.opening) > 0 {
+			conns.mu.Unlock()
+			time.Sleep(time.Millisecond)
+			conns.mu.Lock()
+		}
+		idle := len(conns.idle)
+		conns.mu.Unlock()
+		for range idle {
+			conn, err := pool.Conn(ctx)
+			if err != nil {
+				t.Fatalf("use every connection: %v", err)
+			}
+			held = append(held, conn)
+			var n int
+			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema`).Scan(&n); err != nil {
+				t.Fatalf("use every connection: %v", err)
+			}
+		}
+		return true
+	})
 }

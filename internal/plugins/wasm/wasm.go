@@ -1343,6 +1343,8 @@ type Plugin struct {
 	keepSvc, keepHot *pool
 	sourceSvc        *pool
 	sourceVersion    uint64 // Owned by the single source search lease.
+	jobSvc           *pool  // PoolSize==2: background calls run on an instance of their own
+	jobVersion       uint64 // Owned by the single background lease.
 	keepSettings     func(context.Context, bool) (Request, error)
 	keepAccept       func(Response) error
 	settingsVersion  atomic.Uint64
@@ -1350,7 +1352,7 @@ type Plugin struct {
 	hot              *pool
 	jobSlots         chan struct{} // PoolSize>=3: sized PoolSize-2 so background jobs leave interactive + resolve slots
 	nonResolveSlots  chan struct{} // PoolSize>=3: sized PoolSize-1 so playback resolves always keep >= 1 reserved instance
-	sharedWorkSlots  chan struct{} // PoolSize==2: sized 1 for background jobs + frontend adapters so resolves/health keep 1 instance
+	adapterSlots     chan struct{} // PoolSize==2: sized 1 for frontend adapters so resolves/health keep 1 instance
 	closeCh          chan struct{}
 	stats            counters
 	memo             *memo
@@ -1365,7 +1367,13 @@ func (p *Plugin) initPools(makeSvc, makeHot func(context.Context) (instance, err
 		p.nonResolveSlots = make(chan struct{}, p.lim.PoolSize-1)
 		p.jobSlots = make(chan struct{}, p.lim.PoolSize-2)
 	case p.lim.PoolSize == 2:
-		p.sharedWorkSlots = make(chan struct{}, 1)
+		// Neither an app's request nor a resolve can wait for a job, which may
+		// run for hours, and two instances have none to spare for it.
+		p.adapterSlots = make(chan struct{}, 1)
+		p.jobSvc = newPool(1, func(ctx context.Context) (instance, error) {
+			p.jobVersion = 0
+			return makeSvc(ctx)
+		})
 	}
 	// One lazy instance per path keeps background work out of the
 	// foreground admission queues and the prewarmed ranking pool.
@@ -1508,6 +1516,9 @@ func (p *Plugin) Close() error {
 	if p.sourceSvc != nil {
 		p.sourceSvc.close()
 	}
+	if p.jobSvc != nil {
+		p.jobSvc.close()
+	}
 	if p.svc != nil {
 		p.svc.close()
 	}
@@ -1554,12 +1565,18 @@ func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, noWait boo
 // CallDetailed is Call plus the Outcome (units, duration, trap flag).
 func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, out Outcome, callRetErr error) {
 	keep := core.KeepWork(ctx)
+	route, _, _ := strings.Cut(req.Path, "?")
+	backgroundExpand := IsBackgroundCall(ctx) && strings.HasPrefix(route, "/ether/v1/kinds/") && strings.HasSuffix(route, "/expand")
+	viewerExpansion := ctx.Value(viewerExpansionKey{}) == true
+	backgroundLane := (BackgroundPoolPath(req.Path) && !viewerExpansion) || backgroundExpand
 	svc := p.svc
 	var configVersion *uint64
 	if keep {
 		svc, configVersion = p.keepSvc, &p.keepVersion
 	} else if p.sourceSvc != nil && IsSourceSearchPath(req.Path) {
 		svc, configVersion = p.sourceSvc, &p.sourceVersion
+	} else if p.jobSvc != nil && backgroundLane {
+		svc, configVersion = p.jobSvc, &p.jobVersion
 	}
 	start := time.Now()
 	out = Outcome{Status: StatusOK}
@@ -1595,10 +1612,6 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 
 	isResolve := ResolvePoolPath(req.Path)
 	background := strings.HasPrefix(req.Path, "/ether/job/") && !req.Foreground
-	route, _, _ := strings.Cut(req.Path, "?")
-	backgroundExpand := IsBackgroundCall(ctx) && strings.HasPrefix(route, "/ether/v1/kinds/") && strings.HasSuffix(route, "/expand")
-	viewerExpansion := ctx.Value(viewerExpansionKey{}) == true
-	backgroundLane := (BackgroundPoolPath(req.Path) && !viewerExpansion) || backgroundExpand
 
 	var (
 		callCtx context.Context
@@ -1661,7 +1674,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 				return Response{}, out, &Error{Status: StatusTimeout, Message: err.Error(), Err: err}
 			}
 		}
-		// Strict semaphore order (jobSlots -> nonResolveSlots, or sharedWorkSlots -> svc)
+		// Strict semaphore order (jobSlots -> nonResolveSlots, or adapterSlots -> svc)
 		// with LIFO defer release guarantees putLease returns the instance before
 		// freeing lane slots and prevents deadlocks.
 		if !keep && backgroundLane && p.jobSlots != nil {
@@ -1678,12 +1691,12 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 			}
 			defer func() { <-p.nonResolveSlots }()
 		}
-		if !keep && p.sharedWorkSlots != nil && (backgroundLane || FrontendAdapterPath(req.Path)) {
-			if laneErr := p.acquireLane(callCtx, p.sharedWorkSlots, hintSearch); laneErr != nil {
+		if !keep && p.adapterSlots != nil && FrontendAdapterPath(req.Path) {
+			if laneErr := p.acquireLane(callCtx, p.adapterSlots, hintSearch); laneErr != nil {
 				out.Status = laneErr.Status
 				return Response{}, out, laneErr
 			}
-			defer func() { <-p.sharedWorkSlots }()
+			defer func() { <-p.adapterSlots }()
 		}
 		cs = &callState{
 			ctx:            callCtx,

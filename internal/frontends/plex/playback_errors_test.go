@@ -156,8 +156,8 @@ func TestPlaybackMessageKeepsTheCausePrivate(t *testing.T) {
 		err  error
 		want string
 	}{
-		{"no indexers", fmt.Errorf("resolve: %w", core.ErrNoSources), msgPlayFailed},
-		{"debrid without torrent indexer", core.ErrNoTorrentSources, msgPlayFailed},
+		{"no indexers", fmt.Errorf("resolve: %w", core.ErrNoSources), core.ErrNoCopyFound.Error()},
+		{"debrid without torrent indexer", core.ErrNoTorrentSources, core.ErrNoCopyFound.Error()},
 		{"debrid key rejected through failover",
 			fmt.Errorf("%w: 3 releases failed (last: real-debrid: bad_token): %w", core.ErrNotAvailable, core.ErrDebridAuth), msgPlayFailed},
 		{"debrid key rejected in validation", errors.Join(fmt.Errorf("Real-Debrid: %w", core.ErrDebridAuth)), msgPlayFailed},
@@ -207,7 +207,7 @@ func TestDecisionExplainsMissingSources(t *testing.T) {
 	defer f.srv.Close()
 	f.playback.failures[fightClub.Key] = fmt.Errorf("resolve: %w", core.ErrNoTorrentSources)
 	mc := decodeJSON(t, f.get(t, "/video/:/transcode/universal/decision?path=/library/metadata/1000000000000550", jsonAccept...))
-	if mc["generalDecisionText"] != msgPlayFailed || mc["transcodeDecisionText"] != msgPlayFailed {
+	if want := core.ErrNoCopyFound.Error(); mc["generalDecisionText"] != want || mc["transcodeDecisionText"] != want {
 		t.Fatalf("decision: %v", mc)
 	}
 }

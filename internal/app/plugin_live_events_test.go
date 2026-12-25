@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/screens"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -197,8 +198,7 @@ func TestPluginLiveEventsConsoleEndpoint(t *testing.T) {
 		Item:      livetv.Item{Title: "North vs South"},
 	}
 	progBytes, _ := json.Marshal(prog)
-	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id, channel_id, start_ms, end_ms, data) VALUES(?, ?, ?, ?, ?)`,
-		"src-1", prog.ChannelID, prog.Start.UnixMilli(), prog.End.UnixMilli(), string(progBytes)); err != nil {
+	if _, err := livetvtest.InsertAiring(ctx, db, "src-1", prog.ChannelID, prog.Start.UnixMilli(), prog.End.UnixMilli(), string(progBytes)); err != nil {
 		t.Fatalf("insert programme: %v", err)
 	}
 

@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -142,6 +143,8 @@ func TestPlayOfUnfilledPlexResolution(t *testing.T) {
 	uhd := usenetRel("uhd", "The.Signal.1999.2160p.WEB-DL.H.265.DDP5.1-GRP", 20000)
 	hd := usenetRel("hd", "The.Signal.1999.1080p.WEB-DL.H.264.DDP5.1-GRP", 7000)
 	sd := usenetRel("sd", "The.Signal.1999.720p.WEB-DL.H.264.DDP5.1-GRP", 3000)
+	onePer := fixedRowConfig()
+	onePer.Resolver.OneVersionPerResolution, onePer.Resolver.AlternativesPerResolution, onePer.Resolver.SameQualityAlternatives = true, false, 0
 	for _, c := range []struct {
 		name     string
 		releases []core.Release
@@ -154,27 +157,33 @@ func TestPlayOfUnfilledPlexResolution(t *testing.T) {
 		{"no copy at all", nil, 2160, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			indexer := &fakeIndexer{releases: c.releases}
-			svc := New(indexer, fakeHealth{}, store.OpenTest(t), fixedRowConfig(), Options{})
-			defer svc.Close()
-			req := fixedRowRequest()
-			versions, err := svc.VersionSlots(core.WithLocalResponse(t.Context()), req, core.MaxVariants, true)
-			if err != nil || !slices.ContainsFunc(versions, func(v core.ReleaseVariant) bool { return v.ID == tierRow(c.height) }) {
-				t.Fatalf("row not listed: %v, %v", plexRows(versions), err)
-			}
-			if indexer.searches.Load() != 0 {
-				t.Fatal("listing the versions searched")
-			}
-			req.Prefer = tierRow(c.height)
-			res, err := svc.Resolve(core.WithIndexerPurpose(core.WithExplicitPlay(t.Context()), core.IndexerPurposePlayback), req)
-			if c.want == "" {
-				if err == nil {
-					t.Fatalf("played %s without a copy", res.Release.ID)
+			for row, cfg := range map[string]config.Config{
+				tierRow(c.height): fixedRowConfig(),
+				versionSlot{Kind: "resolution", Height: c.height}.id(): onePer,
+			} {
+				indexer := &fakeIndexer{releases: c.releases}
+				svc := New(indexer, fakeHealth{}, store.OpenTest(t), cfg, Options{})
+				defer svc.Close()
+				req := fixedRowRequest()
+				versions, err := svc.VersionSlots(core.WithLocalResponse(t.Context()), req, core.MaxVariants, true)
+				if err != nil || !slices.ContainsFunc(versions, func(v core.ReleaseVariant) bool { return v.ID == row }) {
+					t.Fatalf("row not listed: %v, %v", plexRows(versions), err)
 				}
-				return
-			}
-			if err != nil || res.Release.ID != c.want {
-				t.Fatalf("Play = %+v, %v; want %s", res, err, c.want)
+				if indexer.searches.Load() != 0 {
+					t.Fatal("listing the versions searched")
+				}
+				// Playback asks for this row and nothing else.
+				req.Prefer, req.PreferredOnly = row, true
+				res, err := svc.Resolve(core.WithIndexerPurpose(core.WithExplicitPlay(t.Context()), core.IndexerPurposePlayback), req)
+				if c.want == "" {
+					if err == nil {
+						t.Fatalf("played %s without a copy", res.Release.ID)
+					}
+					continue
+				}
+				if err != nil || res.Release.ID != c.want || !res.AcceptsVersion(row) {
+					t.Fatalf("Play = %+v, %v; want %s as the picked row", res, err, c.want)
+				}
 			}
 		})
 	}
@@ -201,4 +210,74 @@ func TestVelaListsOnlyFilledResolutions(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkSameRows(t, "nothing searched", plexRows(versions), nil)
+}
+
+// A server that has just started, or another one of a cluster, is asked to play
+// a row by its place in a list that it did not give out. Its plan starts with
+// the same rows as the list did.
+func TestFreshServerPlansTheListedPlexResolutions(t *testing.T) {
+	uhd := usenetRel("uhd", "The.Signal.1999.2160p.UHD.BluRay.x265.DTS-HD.MA.5.1-GRP", 40000)
+	onePer := fixedRowConfig()
+	onePer.Resolver.OneVersionPerResolution, onePer.Resolver.AlternativesPerResolution, onePer.Resolver.SameQualityAlternatives = true, false, 0
+	for name, cfg := range map[string]config.Config{"alternatives per resolution": fixedRowConfig(), "one version per resolution": onePer} {
+		for _, searched := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, searched %v", name, searched), func(t *testing.T) {
+				db := store.OpenTest(t)
+				open := func() *Service {
+					return New(&fakeIndexer{releases: []core.Release{uhd}}, fakeHealth{}, db, cfg, Options{})
+				}
+				ids := func(svc *Service, labels bool) (ids []string) {
+					versions, err := svc.VersionSlots(core.WithLocalResponse(t.Context()), fixedRowRequest(), core.MaxVariants, labels)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, v := range versions {
+						if v.Auto || fixedPositionalRow(v) {
+							ids = append(ids, v.ID)
+						}
+					}
+					return ids
+				}
+				svc := open()
+				if searched {
+					if done := svc.RefillSearchCache(fixedRowRequest().Title); done != nil {
+						<-done
+					}
+					if err := svc.flushBookkeeping(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				listed := ids(svc, true)
+				svc.Close()
+				svc = open()
+				defer svc.Close()
+				if planned := ids(svc, false); len(listed) < 4 || !slices.Equal(planned, listed) {
+					t.Fatalf("listed %q, planned after the start %q", listed, planned)
+				}
+			})
+		}
+	}
+}
+
+// The first Play of a resolution nobody searched plays what its own search
+// finds, also while the list's rows have no file yet: an indexer has not answered,
+// so what was found does not fill them.
+func TestFirstPlayOfAResolutionWhileItsRowIsEmpty(t *testing.T) {
+	uhd := usenetRel("uhd", "The.Signal.1999.2160p.WEB-DL.H.265.DDP5.1-GRP", 20000)
+	hd := usenetRel("hd", "The.Signal.1999.1080p.WEB-DL.H.264.DDP5.1-GRP", 7000)
+	onePer := fixedRowConfig()
+	onePer.Resolver.OneVersionPerResolution, onePer.Resolver.AlternativesPerResolution, onePer.Resolver.SameQualityAlternatives = true, false, 0
+	for row, cfg := range map[string]config.Config{
+		tierRow(1080): fixedRowConfig(),
+		versionSlot{Kind: "resolution", Height: 1080}.id(): onePer,
+	} {
+		svc := New(&partialIndexer{fakeIndexer: &fakeIndexer{releases: []core.Release{uhd, hd}}}, fakeHealth{}, store.OpenTest(t), cfg, Options{})
+		defer svc.Close()
+		req := fixedRowRequest()
+		req.Prefer, req.PreferredOnly = row, true
+		res, err := svc.Resolve(core.WithIndexerPurpose(core.WithExplicitPlay(t.Context()), core.IndexerPurposePlayback), req)
+		if err != nil || res.Release.ID != "hd" || !res.AcceptsVersion(row) {
+			t.Errorf("%s: %+v, %v; want hd as the picked row", row, res, err)
+		}
+	}
 }

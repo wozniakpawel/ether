@@ -5,9 +5,12 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 const (
@@ -47,7 +50,8 @@ func CommandContext(parent context.Context, timeout time.Duration, name string, 
 }
 func (c *Cmd) Start() error {
 	c.mu.Lock()
-	if err := c.Cmd.Start(); err != nil {
+	waitCmd, err := encguard.Start(c.ctx, encguard.Guard(c.Cmd))
+	if err != nil {
 		c.mu.Unlock()
 		c.cancel()
 		return err
@@ -56,12 +60,12 @@ func (c *Cmd) Start() error {
 	if err != nil {
 		Stop(c.Cmd)
 		c.mu.Unlock()
-		_ = c.Cmd.Wait()
+		_, _ = waitCmd()
 		c.cancel()
 		return err
 	}
 	c.cleanup = cleanup
-	c.wait = sync.OnceValue(c.waitProcess)
+	c.wait = sync.OnceValue(func() error { return c.waitProcess(waitCmd) })
 	c.mu.Unlock()
 	return nil
 }
@@ -84,8 +88,8 @@ func (c *Cmd) Abort() {
 	_ = c.Wait()
 }
 
-func (c *Cmd) waitProcess() error {
-	err := c.Cmd.Wait()
+func (c *Cmd) waitProcess(waitCmd func() (*os.ProcessState, error)) error {
+	_, err := waitCmd()
 	c.mu.Lock()
 	Stop(c.Cmd)
 	if c.cleanup != nil {

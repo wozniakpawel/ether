@@ -565,7 +565,7 @@ func CompactVersionMenuLabels(rows []VersionMenuRow, language string) []string {
 		key := func(l string) string { return row.ResolutionSuffix + "\x00" + l }
 		for n := 2; used[key(label)]; n++ {
 			if join(parts, separator) == "" {
-				label = strconv.Itoa(n)
+				label = versionWord + " " + strconv.Itoa(n)
 				continue
 			}
 			suffix := " · " + strconv.Itoa(n)

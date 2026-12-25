@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -61,11 +62,6 @@ func TestGuideWindowDense128x3h(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer gcStmt.Close()
-	prStmt, err := tx.Prepare(`INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer prStmt.Close()
 
 	// Shift slot boundaries by 5 minutes so every channel also has programmes crossing both window edges.
 	origin := now.Add(-12*time.Hour - 5*time.Minute)
@@ -112,7 +108,7 @@ func TestGuideWindowDense128x3h(t *testing.T) {
 		}
 		for j, b := range payloads {
 			st := starts[j]
-			if _, err = prStmt.Exec(src.ID, id, st.UnixMilli(), st.Add(slotDur).UnixMilli(), b); err != nil {
+			if _, err = livetvtest.InsertAiring(ctx, tx, src.ID, id, st.UnixMilli(), st.Add(slotDur).UnixMilli(), b); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -131,6 +127,10 @@ func TestGuideWindowDense128x3h(t *testing.T) {
 	from := now
 	until := now.Add(3 * time.Hour)
 
+	// A server asks once in its life whether the guide is in its lean form.
+	if _, err := s.guideForm(ctx); err != nil {
+		t.Fatal(err)
+	}
 	statsCtx, stats := store.WithQueryStats(ctx)
 	started := time.Now()
 	got, err := s.GuideWindowForChannels(statsCtx, ownerUser(), from, until, reqIDs)
@@ -172,13 +172,14 @@ func TestGuideWindowDense128x3h(t *testing.T) {
 	if store.DialectOf(s.o.DB) != store.SQLite {
 		return
 	}
+	form := guideForm{lean: true}
 	plans := []string{
 		`WITH ch(source_id, channel_id) AS (VALUES ('dense-src','dense-0000'),('dense-src','dense-0001'))
 SELECT ch.source_id, ch.channel_id,
 	EXISTS(SELECT 1 FROM livetv_guide_channels g WHERE g.source_id=ch.source_id AND g.guide_id=ch.channel_id),
-	(SELECT MAX(p.end_ms) FROM livetv_programmes p WHERE p.source_id=ch.source_id AND p.channel_id=ch.channel_id)
+	` + form.lastEnd("ch.source_id", "ch.channel_id") + `
 FROM ch`,
-		`SELECT source_id, channel_id, data FROM livetv_programmes WHERE (source_id,channel_id) IN (('dense-src','dense-0000'),('dense-src','dense-0001')) AND end_ms>0 AND start_ms<1`,
+		`WITH ch(source,guide) AS (VALUES('dense-src','dense-0000'),('dense-src','dense-0001')) SELECT ` + form.data() + ` FROM ch CROSS JOIN ` + form.rows("ch.source", "ch.guide") + ` AND ` + form.endsAfter("0") + ` AND p.start_ms<1`,
 	}
 	for _, q := range plans {
 		rows, err := s.o.DB.QueryContext(ctx, "EXPLAIN QUERY PLAN "+q)
@@ -193,17 +194,17 @@ FROM ch`,
 				rows.Close()
 				t.Fatal(err)
 			}
-			if strings.Contains(detail, "SCAN livetv_programmes") {
+			if strings.Contains(detail, "SCAN p") {
 				rows.Close()
-				t.Fatalf("unbounded table scan on livetv_programmes: %s", detail)
+				t.Fatalf("unbounded table scan on livetv_airings: %s", detail)
 			}
-			if strings.Contains(detail, "SEARCH") && strings.Contains(detail, "livetv_programmes") {
+			if strings.Contains(detail, "SEARCH p USING INDEX livetv_airings_channel (channel=? AND start_ms") {
 				foundSearch = true
 			}
 		}
 		rows.Close()
 		if !foundSearch {
-			t.Fatalf("missing indexed search on livetv_programmes for query: %s", q)
+			t.Fatalf("missing indexed search on livetv_airings for query: %s", q)
 		}
 	}
 }
@@ -373,11 +374,6 @@ func TestGuideWindowTooDense(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer chStmt.Close()
-	prStmt, err := tx.Prepare(`INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer prStmt.Close()
 
 	step := (3 * time.Hour) / slots
 	ids := make([]string, channels)
@@ -395,7 +391,7 @@ func TestGuideWindowTooDense(t *testing.T) {
 		}
 		for j, pb := range payloads {
 			st := now.Add(time.Duration(j) * step)
-			if _, err = prStmt.Exec("over", id, st.UnixMilli(), st.Add(step).UnixMilli(), pb); err != nil {
+			if _, err = livetvtest.InsertAiring(ctx, tx, "over", id, st.UnixMilli(), st.Add(step).UnixMilli(), pb); err != nil {
 				t.Fatal(err)
 			}
 		}

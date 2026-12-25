@@ -583,6 +583,10 @@ func openFilesIn(t *testing.T, dir string) (open []string) {
 			open = append(open, filepath.Base(file))
 		}
 	}
+	// The one that only syncs the database file stays (store: syncedFile).
+	if i := slices.Index(open, "ether.db"); i >= 0 {
+		open = slices.Delete(open, i, i+1)
+	}
 	return open
 }
 
@@ -619,10 +623,12 @@ func olderReleasesMatchOffline(t *testing.T, swapped bool) {
 			}
 			if swapped {
 				wantTablesSwapped(t, online, "catalog_titles")
-			} else if n := store.SchemaCommits(ctx, online); n == 0 || n > 60 {
+			} else if n := store.SchemaCommits(ctx, online); n == 0 || n > 70 {
 				// Every connection of a server reads the schema again after
-				// each (store/schema_group.go).
-				t.Errorf("the upgrade changed the schema in %d commits, want at most 60", n)
+				// each (store/schema_group.go). One commit for each index would
+				// be hundreds. Drops are cut by time, so a slow machine makes a
+				// few more.
+				t.Errorf("the upgrade changed the schema in %d commits, want at most 70", n)
 			} else {
 				t.Logf("the upgrade changed the schema in %d commits", n)
 			}

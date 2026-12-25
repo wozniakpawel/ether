@@ -159,6 +159,9 @@ func (p ownerPlayback) localSessionsWhere(keep func(*core.PlaySession) bool) []*
 				}
 				continue
 			}
+			if s != nil && liveProgrammeSource(s) {
+				continue // Ether reads for a channel: nobody pressed this
+			}
 			add(s)
 		}
 	}
@@ -221,10 +224,10 @@ func (p ownerPlayback) localSessionsWhere(keep func(*core.PlaySession) bool) []*
 	return out
 }
 
-// The programme's input is visible when it holds a slot of its own, but
-// restart gating tracks viewers rather than the broadcast decoder.
+// liveProgrammeSource reports Ether's own reading of a film for a channel. The
+// channel's viewers are listed; this is not one of them.
 func liveProgrammeSource(s *core.PlaySession) bool {
-	return strings.HasPrefix(s.ClientID, "channel-input/") || strings.HasPrefix(s.Client.ClientID, "channel-input/")
+	return core.IsChannelInput(s.ClientID) || core.IsChannelInput(s.Client.ClientID)
 }
 
 func (p ownerPlayback) Session(ctx context.Context, id string) (*core.PlaySession, bool) {

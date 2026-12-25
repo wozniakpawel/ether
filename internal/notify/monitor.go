@@ -8,6 +8,8 @@ import (
 	"os/exec"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 // Monitor frames travel only over an anonymous pipe, never argv, a file, or logs.
@@ -24,7 +26,7 @@ type monitorFrame struct {
 // must be called on normal exit, with clean=false for a fatal run error. A panic
 // must be allowed to terminate the parent so that EOF reaches the watcher.
 func (s *Service) WatchProcess(executable string) (func(bool) error, error) {
-	cmd := exec.Command(executable, "notification-monitor")
+	cmd := encguard.Guard(exec.Command(executable, "notification-monitor"))
 	pipe, err := cmd.StdinPipe()
 	if err != nil {
 		return nil, err

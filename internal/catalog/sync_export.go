@@ -308,7 +308,7 @@ type popUpdate struct {
 func (w *popWriter) add(ctx context.Context, key core.RatingKey, pop float64) error {
 	w.pending = append(w.pending, popUpdate{key, pop})
 	if w.limit <= 0 {
-		w.limit = popWriteBatch
+		w.limit = popWriteStart
 	}
 	if len(w.pending) >= w.limit {
 		return w.flush(ctx)
@@ -318,8 +318,12 @@ func (w *popWriter) add(ctx context.Context, key core.RatingKey, pop float64) er
 
 // popWriteBatch: a popularity update rewrites one row and the entries of
 // the indexes holding popularity, so batches are larger than a full
-// upsert's; the hold-time rule below still shrinks them on a slow disk.
-const popWriteBatch = 1000
+// upsert's. The first is small and the hold-time rule below grows them, because
+// on a slow disk a large one would hold the writer for a minute.
+const (
+	popWriteStart = 64
+	popWriteBatch = 1000
+)
 
 func (w *popWriter) flush(ctx context.Context) error {
 	if len(w.pending) == 0 {
@@ -339,7 +343,9 @@ func (w *popWriter) flush(ctx context.Context) error {
 	})
 	var started time.Time
 	err := w.c.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		started = time.Now()
+		if started.IsZero() {
+			started = time.Now() // a run that gave way counts too
+		}
 		stmt, err := tx.PrepareContext(ctx, `UPDATE catalog_titles SET popularity=? WHERE key=? AND popularity<>?`)
 		if err != nil {
 			return err

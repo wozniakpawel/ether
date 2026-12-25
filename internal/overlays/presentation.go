@@ -89,7 +89,7 @@ func (s *Service) logoLayerReport(ctx context.Context, u *core.User, t *core.Tit
 		l.Reason = "Clearlogo is not added to episode stills"
 		return l
 	}
-	if t.LogoPath == "" {
+	if t.LogoPath == "" || ctx.Value(studioExplainKey{}) == true && len(s.loadClearlogo(ctx, t)) == 0 {
 		l.State = "unavailable"
 		l.Reason = "No clearlogo available for this title"
 		return l

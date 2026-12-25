@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/hoststat"
+	"github.com/braedonsaunders/ether/internal/logfile"
 	"github.com/braedonsaunders/ether/internal/service"
 	"github.com/braedonsaunders/ether/internal/startup"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -156,7 +157,7 @@ func serveWithConstructor(ctx context.Context, opts Options, construct func(cont
 			reportProgress:   func() { service.ReportShutdownProgress(ctx) },
 			restarting:       a.restartRequested,
 			terminate: func(restart bool) {
-				terminateShutdown(restart, service.WindowsService(), service.RestartProcess, cleanServiceStop, os.Exit)
+				terminateShutdown(restart, service.WindowsService(), service.RestartProcess, cleanServiceStop, func(code int) { logfile.Flush(); os.Exit(code) })
 			},
 		}
 		stopSignal := context.AfterFunc(ctx, func() { a.startWatchShutdown(true) })

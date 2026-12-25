@@ -1405,7 +1405,7 @@ func parseLibraryParentView(r *http.Request) (viewID string, scoped bool, valid 
 		return "", false, true
 	}
 	n, err := ids.ParseGUID(ids.View, raw)
-	if err != nil || n <= 0 || ids.PersonalView(n) || n == collectionsViewNumber || n == liveTVViewNumber {
+	if err != nil || n <= 0 || ids.PersonalView(n) || n == collectionsViewNumber || n == liveTVViewNumber || n == catchUpViewNumber {
 		return "", true, true
 	}
 	return ids.Decimal(n), true, true

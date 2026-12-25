@@ -52,7 +52,7 @@ type ChannelSummary struct {
 
 	rawHiddenApps []string
 	numberKey     numberKey
-	sweepKey      string
+	inputsKey     string
 	styleID       string
 	reelID        string
 }
@@ -109,7 +109,7 @@ func (s *Service) ChannelSummaries(ctx context.Context) ([]ChannelSummary, error
 	out := make([]ChannelSummary, 0, len(all))
 	for _, c := range all {
 		if c.MergedInto == "" {
-			c.Health = s.sweepState(Channel{ID: c.ID, Kind: c.Kind, sweepKey: c.sweepKey})
+			c.Health = s.channelHealth(Channel{ID: c.ID, Kind: c.Kind, inputsKey: c.inputsKey})
 			out = append(out, c)
 		}
 	}
@@ -172,7 +172,7 @@ func (s *Service) channelSummaries(ctx context.Context) ([]ChannelSummary, error
 			c.reelID = stream.Look.ReelID
 		}
 		c.ArchiveDays = (Channel{ID: c.ID, StreamSources: stream.StreamSources, Archive: stream.Archive}).ArchiveDays()
-		c.sweepKey = sweepSignature(Channel{StreamURL: stream.StreamURL, StreamSources: stream.StreamSources})
+		c.inputsKey = inputsSignature(Channel{StreamURL: stream.StreamURL, StreamSources: stream.StreamSources})
 		c.numberKey = parseNumberKey(c.Number)
 		out = append(out, c)
 	}
@@ -259,25 +259,6 @@ func (s *Service) channelSummaries(ctx context.Context) ([]ChannelSummary, error
 	return out, nil
 }
 
-func (s *Service) guideCoverageStats(ctx context.Context) (map[guideKey]guideStat, error) {
-	now := s.o.Now()
-	var rev int64
-	if err := s.o.DB.QueryRowContext(ctx, `SELECT generation FROM livetv_channel_epoch WHERE id=1`).Scan(&rev); err != nil {
-		return nil, err
-	}
-	s.coverageMu.Lock()
-	defer s.coverageMu.Unlock()
-	if s.coverageStats != nil && s.coverageRev == rev && now.Sub(s.coverageAt) < 30*time.Second {
-		return s.coverageStats, nil
-	}
-	stats, err := s.guideStats(ctx, now, now.Add(coverageWindow))
-	if err != nil {
-		return nil, err
-	}
-	s.coverageStats, s.coverageAt, s.coverageRev = stats, now, rev
-	return stats, nil
-}
-
 func summaryGuideSource(c ChannelSummary) string {
 	if c.GuideSourceID != "" {
 		return c.GuideSourceID
@@ -285,18 +266,20 @@ func summaryGuideSource(c ChannelSummary) string {
 	return c.SourceID
 }
 
-func summaryCovered(c ChannelSummary, stats map[guideKey]guideStat) bool {
+// summaryCovered reports a channel whose guide has something to come. One that
+// isn't in ends has not been looked at, and only a mapping is known.
+func summaryCovered(c ChannelSummary, ends map[guideKey]int64, now time.Time) bool {
 	if c.Kind == "virtual" {
 		return true
 	}
 	if c.GuideID == "" {
 		return false
 	}
-	st, ok := stats[guideKey{summaryGuideSource(c), c.GuideID}]
-	return ok && st.window > 0
+	end, looked := ends[guideKey{summaryGuideSource(c), c.GuideID}]
+	return !looked || end > now.UnixMilli()
 }
 
-func channelCounts(all []ChannelSummary, stats map[guideKey]guideStat) ChannelCounts {
+func channelCounts(all []ChannelSummary, ends map[guideKey]int64, now time.Time) ChannelCounts {
 	var n ChannelCounts
 	for _, c := range all {
 		if c.MergedInto != "" {
@@ -316,7 +299,7 @@ func channelCounts(all []ChannelSummary, stats map[guideKey]guideStat) ChannelCo
 			n.Virtual++
 		case "iptv":
 			n.IPTV++
-			if c.Enabled && !summaryCovered(c, stats) {
+			if c.Enabled && !summaryCovered(c, ends, now) {
 				n.Missing++
 			}
 		}
@@ -324,7 +307,7 @@ func channelCounts(all []ChannelSummary, stats map[guideKey]guideStat) ChannelCo
 	return n
 }
 
-func channelMatches(c ChannelSummary, q ChannelPageQuery, stats map[guideKey]guideStat, groupIdx *ownerGroupIndex) bool {
+func channelMatches(c ChannelSummary, q ChannelPageQuery, ends map[guideKey]int64, now time.Time, groupIdx *ownerGroupIndex) bool {
 	if c.MergedInto != "" {
 		return false
 	}
@@ -370,7 +353,7 @@ func channelMatches(c ChannelSummary, q ChannelPageQuery, stats map[guideKey]gui
 			return false
 		}
 	case "missing":
-		if !c.Enabled || c.Kind != "iptv" || summaryCovered(c, stats) {
+		if !c.Enabled || c.Kind != "iptv" || summaryCovered(c, ends, now) {
 			return false
 		}
 	case "off":
@@ -425,10 +408,11 @@ func (s *Service) ChannelPage(ctx context.Context, q ChannelPageQuery) (ChannelP
 		return ChannelPage{}, err
 	}
 	_, groupIdx := s.getOwnerGroupCacheState()
-	stats, err := s.guideCoverageStats(ctx)
+	ends, err := s.knownGuideEnds(ctx)
 	if err != nil {
 		return ChannelPage{}, err
 	}
+	now := s.o.Now()
 	if q.Limit <= 0 {
 		q.Limit = channelPageDefault
 	}
@@ -453,7 +437,7 @@ func (s *Service) ChannelPage(ctx context.Context, q ChannelPageQuery) (ChannelP
 	s.lineupMu.Unlock()
 	order := make([]int, 0, len(candidates))
 	for _, i := range candidates {
-		if channelMatches(all[i], q, stats, groupIdx) {
+		if channelMatches(all[i], q, ends, now, groupIdx) {
 			order = append(order, i)
 		}
 	}
@@ -462,7 +446,7 @@ func (s *Service) ChannelPage(ctx context.Context, q ChannelPageQuery) (ChannelP
 	page := ChannelPage{
 		Channels:   []Channel{},
 		Total:      len(order),
-		Counts:     channelCounts(all, stats),
+		Counts:     channelCounts(all, ends, now),
 		Groups:     channelGroups(all, order),
 		Coverage:   map[string]bool{},
 		NextNumber: nextChannelNumber(all),
@@ -471,7 +455,7 @@ func (s *Service) ChannelPage(ctx context.Context, q ChannelPageQuery) (ChannelP
 	for _, at := range order[start:end] {
 		c := all[at]
 		ids = append(ids, c.ID)
-		page.Coverage[c.ID] = c.Kind == "virtual" || summaryCovered(c, stats)
+		page.Coverage[c.ID] = c.Kind == "virtual" || summaryCovered(c, ends, now)
 	}
 	full, err := s.channelsByIDs(ctx, ids)
 	if err != nil {
@@ -486,7 +470,7 @@ func (s *Service) ChannelPage(ctx context.Context, q ChannelPageQuery) (ChannelP
 			v = channelFromSummary(c)
 		}
 		v.HiddenApps = groupIdx.effectiveHiddenApps(v)
-		v.Health = s.sweepState(v)
+		v.Health = s.channelHealth(v)
 		page.Channels = append(page.Channels, v)
 	}
 	return page, nil

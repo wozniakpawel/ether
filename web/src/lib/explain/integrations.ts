@@ -401,6 +401,37 @@ export const entries: Record<string, Explain> = {
     },
     related: ["llm-provider"],
   },
+  answerTokens: {
+    get label() {
+      return t("Token limit per answer");
+    },
+    config: "llm.answerTokens",
+    get summary() {
+      return t("Ends an answer at this many tokens, thinking included.");
+    },
+    tier: "more",
+    aliases: ["cost", "budget", "max tokens", "ai limit"],
+    get what() {
+      return t(
+        "The most tokens the language model may write for one answer. Its thinking counts too. Empty sets no limit, so an answer can be as long as the model allows.",
+      );
+    },
+    get impact() {
+      return t(
+        "A low limit saves money on a paid service, but can end an answer before it is complete.",
+      );
+    },
+    get bestFor() {
+      return t("A paid service with a model that thinks for long.");
+    },
+    get avoidWhen() {
+      return t("The model runs at home and costs nothing per answer.");
+    },
+    get default() {
+      return t("Empty, no limit.");
+    },
+    related: ["llm-model"],
+  },
   "llm-speech-endpoint": {
     get label() {
       return t("Speech-to-text endpoint");
@@ -629,7 +660,7 @@ export const entries: Record<string, Explain> = {
     config: "openSubtitles.automaticPreferred",
     get summary() {
       return t(
-        "Looks up each missing preferred subtitle language after playback starts. Counts toward the daily quota.",
+        "Looks up each missing preferred subtitle language when playback starts. Counts toward the daily quota.",
       );
     },
     tier: "more",

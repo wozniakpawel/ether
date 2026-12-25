@@ -421,8 +421,7 @@ func isNoneRating(v string) bool {
 func labelClausePasses(t *core.Title, c shareClause) bool {
 	have := strings.TrimSpace(t.CollectionName)
 	if have == "" {
-		// Unmappable: no TMDB collection name. Do not hide the title.
-		return true
+		return c.negate // it can't be shown to carry the label
 	}
 	match := false
 	for _, want := range c.values {

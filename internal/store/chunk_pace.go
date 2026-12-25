@@ -58,6 +58,14 @@ func withChunkPace(ctx context.Context, pace *chunkPace) context.Context {
 	return context.WithValue(ctx, chunkPaceKey{}, pace)
 }
 
+// PaceChunks paces a loop of chunks that is no step of an online upgrade. A
+// chunk run under the returned context asks ChunkRows as those do, and held
+// takes how long it held on.
+func PaceChunks(ctx context.Context) (paced context.Context, held func(time.Duration)) {
+	pace := &chunkPace{}
+	return withChunkPace(ctx, pace), pace.observe
+}
+
 // ChunkRows is how many rows the chunk running under ctx may read or write,
 // at most ceiling.
 func ChunkRows(ctx context.Context, ceiling int) int {

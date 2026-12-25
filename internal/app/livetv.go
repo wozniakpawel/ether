@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -49,7 +50,7 @@ func (a *App) buildLiveTV() error {
 	if a.opts.liveTVGuide != nil {
 		workAllowed, placedGuide = func() bool { return false }, a.opts.liveTVGuide
 	}
-	svc, err := livetv.New(livetv.Options{Settled: a.settled, CatchUpTitleAdmission: a.catchUpTitleAdmission, WorkAllowed: workAllowed, AdmitWork: a.admitLiveTVWork, PlacedVODSearch: a.searchPlacedVOD, PlacedGuide: placedGuide, CheckProfilePIN: func(ctx context.Context, viewer int64, pin core.LivePIN) error {
+	svc, err := livetv.New(livetv.Options{Offers: liveOffers{a.personalHomeDisk()}, Settled: a.settled, CatchUpTitleAdmission: a.catchUpTitleAdmission, WorkAllowed: workAllowed, AdmitWork: a.admitLiveTVWork, PlacedVODSearch: a.searchPlacedVOD, PlacedGuide: placedGuide, CheckProfilePIN: func(ctx context.Context, viewer int64, pin core.LivePIN) error {
 		return identity.CheckLivePIN(ctx, a.db, viewer, pin)
 	}, OperatorPolicy: a.cfg.OperatorPolicy(), ActivityChanged: a.onair.SetEnabled, SessionsChanged: a.notifySessionsChanged, UHDPaused: a.reportUHDPaused, UHDWorks: a.resolveUHDPaused, SessionExpired: a.liveTVSessionExpired, VelaPlaybackEvent: a.publishVelaDirectLiveEvent, ObserveSession: func(p *core.PlaySession, ended bool, problem string) {
 		if a.stats == nil || p == nil {
@@ -93,7 +94,7 @@ func (a *App) buildLiveTV() error {
 			ctx = a.availability.ChannelCheckContext(ctx)
 		}
 		return a.resolver.CheckChannelAvailability(ctx, title)
-	}, Allowed: a.safety.ScheduledAllowedInContext, TitlesRestricted: a.liveTitlesRestricted, CanPlay: a.safety.CanPlay, ConfirmAdmission: a.safety.ConfirmAdmission, LogoIndexURL: func() string { return a.cfg.Read().LiveTV.LogoIndexURL }, LogoHosts: func() []string { return a.cfg.Read().LiveTV.LogoHosts }, HealthSweepMinutes: func() int { return a.cfg.Read().LiveTV.HealthSweepMinutes }, LatencyProfile: func() string { return a.cfg.Read().LiveTV.LatencyProfile }, Stability: func() string { return a.cfg.Read().LiveTV.Stability }, StreamLimit: func(u *core.User) int { return playback.UserStreamLimit(a.cfg.Read(), a.safety.UserPolicy(u)) }, Warm: func(ctx context.Context, key core.RatingKey, at time.Duration) error {
+	}, Allowed: a.safety.ScheduledAllowedInContext, TitlesRestricted: a.liveTitlesRestricted, BlockedGenres: a.liveBlockedGenres, CanPlay: a.safety.CanPlay, ConfirmAdmission: a.safety.ConfirmAdmission, LogoIndexURL: func() string { return a.cfg.Read().LiveTV.LogoIndexURL }, LogoHosts: func() []string { return a.cfg.Read().LiveTV.LogoHosts }, LatencyProfile: func() string { return a.cfg.Read().LiveTV.LatencyProfile }, Stability: func() string { return a.cfg.Read().LiveTV.Stability }, StreamLimit: func(u *core.User) int { return playback.UserStreamLimit(a.cfg.Read(), a.safety.UserPolicy(u)) }, Warm: func(ctx context.Context, key core.RatingKey, at time.Duration) error {
 		if !a.registrar.Status().PlexPass {
 			return core.ErrUnauthorized
 		}
@@ -107,6 +108,10 @@ func (a *App) buildLiveTV() error {
 		TimeshiftBudgetBytes: func() int64 { return a.cfg.Read().EffectiveCache().BudgetBytes },
 		TimeshiftDir:         a.cfg.Read().Transcode.TempDir,
 		DVR:                  a.liveTVDVRSettings,
+		FileLengths:          a.titleFileLengths,
+		MeasureFile:          a.measureTitleFile,
+		Clustered:            a.clustered,
+		LengthsReady:         a.nodesShareVersion,
 	})
 	if err != nil {
 		return err
@@ -242,6 +247,14 @@ func (a *App) titlePolicyFilters(viewer *core.User, liveRating string, types ...
 	return filters
 }
 
+func (a *App) liveBlockedGenres(u *core.User) []string {
+	if a.safety == nil {
+		return nil
+	}
+	genres, _ := a.safety.BrowseBlocks(u)
+	return genres
+}
+
 // liveTitlesRestricted reports whether the title policy behind safety.Allowed
 // has rules of u's own that can hide a title the owner would see.
 func (a *App) liveTitlesRestricted(u *core.User) bool {
@@ -249,4 +262,34 @@ func (a *App) liveTitlesRestricted(u *core.User) bool {
 		return true
 	}
 	return a.catalog != nil && a.catalog.StrictViewer(u)
+}
+
+// titleFileLengths is how long the owner's files of these titles run.
+func (a *App) titleFileLengths(ctx context.Context, keys []core.RatingKey, since time.Time) (map[core.RatingKey][]time.Duration, []core.RatingKey, error) {
+	files := a.localMediaService()
+	if files == nil {
+		return nil, nil, nil
+	}
+	return files.TitleLengths(ctx, keys, since)
+}
+
+func (a *App) measureTitleFile(ctx context.Context, key core.RatingKey) ([]time.Duration, error) {
+	runner := a.localRunner()
+	if runner == nil {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute) // a folder in the cloud is slow
+	defer cancel()
+	return runner.MeasureTitle(ctx, key)
+}
+
+// nodesShareVersion reports that every running node of a cluster has this release.
+func (a *App) nodesShareVersion() bool {
+	if !a.clustered() {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	nodes, err := a.cluster.Nodes(ctx)
+	return err == nil && !slices.ContainsFunc(nodes, func(n cluster.Node) bool { return n.Version != a.opts.Version })
 }

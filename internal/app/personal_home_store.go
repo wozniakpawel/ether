@@ -226,3 +226,23 @@ func (a *App) refreshPersonalHomes(userID int64) {
 		}
 	}
 }
+
+// liveOffers keeps who was offered Live TV beside the viewers' saved lists.
+type liveOffers struct{ disk personalHomeDisk }
+
+const liveOfferProtocol, liveOfferConfig = "livetv-offer-", "1\n"
+
+func (o liveOffers) LoadLiveOffers(ctx context.Context, app string, viewers []int64) (map[int64][]byte, error) {
+	if len(viewers) == 1 {
+		body, err := o.disk.LoadPersonalHome(ctx, liveOfferProtocol+app, viewers[0], liveOfferConfig)
+		if err != nil || body == nil {
+			return nil, err
+		}
+		return map[int64][]byte{viewers[0]: body}, nil
+	}
+	return o.disk.LoadPersonalHomes(ctx, liveOfferProtocol+app, viewers, liveOfferConfig)
+}
+
+func (o liveOffers) SaveLiveOffer(ctx context.Context, app string, viewer int64, body []byte) error {
+	return o.disk.SavePersonalHome(ctx, liveOfferProtocol+app, viewer, liveOfferConfig, body)
+}

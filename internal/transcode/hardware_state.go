@@ -2,12 +2,14 @@ package transcode
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -32,7 +34,11 @@ type hardwareState struct {
 	videoEncoderUnavailable bool
 	// pending marks the state of a deferred manager before its first
 	// detection: executables only, nothing probed.
-	pending           bool
+	pending bool
+	// unsettled marks a result that is good for work now but is detected again
+	// at the next start: no graphics card found, the configured one missing, or
+	// a test that ended without an answer.
+	unsettled         bool
 	alternatives      []*hardwareState
 	liveSpeedIdentity *hardwareState // shared by copies retaining this device snapshot
 }
@@ -229,10 +235,21 @@ type hwDetectWorker struct {
 	attempt          context.CancelFunc
 	epoch            uint64
 	doneEpoch        uint64
+	repeatEpoch      uint64 // detects once more what changed during the run before
+	quietEpoch       uint64 // confirms a result found beside viewers, and waits for quiet
+	confirmQuiet     bool   // such a run is due
+	quietUntil       time.Time
 	forceDecodeEpoch uint64
 	faultEpoch       uint64
 	recoveryEpoch    uint64
 	persistedFault   uint64
+	seenFault        uint64
+	faultRoute       hardwareRoute // the card that failed last
+	faults           int           // in a row, each less than a day after the one before
+	faultAt          time.Time
+	faultRun         uint64 // the epoch that asks the failed card again
+	askCard          bool   // it was missing in that run
+	overdueEpoch     uint64 // has waited for quiet already
 	startupInputs    hardwareInputKeys
 	startupConfig    config.Transcode
 	savedCompatible  string
@@ -294,23 +311,55 @@ func (m *Manager) invalidateHardwareFactsLocked() {
 	m.retired = append(m.retired, st)
 }
 
+// noteFault starts the wait before a failed card is asked again.
+func (w *hwDetectWorker) noteFault() {
+	if time.Since(w.faultAt) > 24*time.Hour {
+		w.faults = 0
+	}
+	w.faults++
+	w.faultAt = time.Now()
+}
+
+// processHardwareFault asks a card again that failed during a film: at the
+// first quiet moment, or beside viewers after five minutes. Each time it fails
+// again, or is still missing, the wait doubles, so that a broken card does not
+// keep hurting films.
 func (m *Manager) processHardwareFault(w *hwDetectWorker) {
 	m.mu.Lock()
-	fault, recovered := w.faultEpoch, w.recoveryEpoch
+	fault, recovered, ran := w.faultEpoch, w.recoveryEpoch, w.faultRun != 0 && w.doneEpoch >= w.faultRun
+	found := !m.graphicsEnabled(m.cfg) || slices.ContainsFunc(m.currentHardware().devices(), func(st *hardwareState) bool { return routeFor(st.hw) == w.faultRoute })
 	m.mu.Unlock()
-	if fault == recovered {
+	if ran {
+		w.faultRun = 0
+		if !found {
+			w.askCard = true
+			w.noteFault()
+		}
+	}
+	if fault != w.seenFault {
+		w.seenFault = fault
+		w.noteFault()
+	}
+	w.askCard = w.askCard && !found
+	if fault == recovered && !w.askCard {
 		return
 	}
 	if fault != w.persistedFault && w.savedKey != "" {
 		m.invalidateHardwareCache(w.savedKey)
 		w.persistedFault = fault
 	}
-	if !m.hardwareChecksIdle() {
+	due := time.Since(w.faultAt) >= hardwareHealthCooldown<<min(w.faults-1, 6)
+	quiet := m.hardwareChecksIdle()
+	if !due && (!quiet || w.faults > 1) {
 		return
 	}
 	m.mu.Lock()
-	if w.faultEpoch == fault && m.encodingLocked("") == 0 && m.scheduleHWDetectLocked(true) {
+	if w.faultEpoch == fault && (due || m.encodingLocked("") == 0) && m.scheduleHWDetectLocked(true) {
 		w.recoveryEpoch = fault
+		w.askCard, w.faultRun = false, w.epoch
+		if !quiet {
+			w.overdueEpoch = w.epoch
+		}
 	}
 	m.mu.Unlock()
 }
@@ -334,6 +383,15 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 		case <-quietTick:
 			m.processHardwareFault(w)
 			if !m.detecting.Load() {
+				if w.confirmQuiet && m.hardwareChecksIdle() {
+					w.confirmQuiet = false
+					m.mu.Lock()
+					if m.scheduleHWDetectLocked(false) {
+						w.quietEpoch = w.epoch
+					}
+					m.mu.Unlock()
+					continue
+				}
 				st := m.currentHardware()
 				if hasObservedHardwareFormats(st) && m.hardwareChecksIdle() {
 					m.probeObservedFormats(st)
@@ -368,6 +426,19 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 		m.mu.Unlock()
 
 		prev := m.currentHardware()
+		unconfirmed := prev.pending || prev.unsettled || prev.hw.Name == AccelNone && m.graphicsEnabled(cfg)
+		if unconfirmed && epoch != w.quietEpoch {
+			// A film never starts this minute over, and neither does the
+			// second run after the graphics changed.
+			switch epoch {
+			case w.repeatEpoch:
+			case w.overdueEpoch:
+				w.quietUntil = time.Now()
+			default:
+				w.quietUntil = time.Now().Add(quietPatience)
+			}
+			ctx = waitQuietUntil(ctx, w.quietUntil)
+		}
 		var keys hardwareInputKeys
 		if m.opts.hardwareCachePath != "" {
 			if epoch == 1 && !forceDecode && !hwConfigChanged(w.startupConfig, cfg) && w.startupConfig.TempDir == cfg.TempDir &&
@@ -388,7 +459,7 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 				if tools, err := m.pendingHardware(f, cfg); err == nil {
 					keys, err = m.hardwareInputIdentity(ctx, cfg, tools)
 					if err != nil && ctx.Err() == nil {
-						m.log.Debug("graphics capability identity unavailable", "err", err)
+						m.log.Warn("the graphics card, driver and tools could not be identified, so the graphics are detected at every start and 4K channels stay unchecked", "err", err)
 					}
 				}
 			}
@@ -399,7 +470,7 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 				m.invalidateHardwareFactsLocked()
 				prev = m.currentHardware()
 			}
-			matched := current && compatible != "" && compatible == keys.compatible && keys.full == w.savedKey && !forceDecode
+			matched := current && compatible != "" && compatible == keys.compatible && keys.full == w.savedKey && !prev.unsettled && !forceDecode
 			m.mu.Unlock()
 			if !current {
 				cancel()
@@ -444,6 +515,9 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 			return !m.closed && epoch == w.epoch && faultEpoch == w.faultEpoch
 		}
 		next, err := m.detectHardwareWhenIdle(ctx, cfg, prev, forceDecode, isCurrent)
+		if left, limited := quietOverdue(ctx); limited && left <= 0 && (next == nil || next.unsettled) {
+			w.confirmQuiet = true
+		}
 		if err == nil && keys.full != "" && next != nil && next.detectErr == "" {
 			// If a tool or driver was replaced during the probe, the
 			// result cannot be saved against the old inputs.
@@ -455,6 +529,15 @@ func (m *Manager) runHWDetect(w *hwDetectWorker) {
 				m.mu.Lock()
 				if !m.closed && epoch == w.epoch && faultEpoch == w.faultEpoch {
 					m.invalidateHardwareFactsLocked()
+					// The first use of a card can create its device files or
+					// load its driver. What is there now stays, so a second
+					// run counts. A third would only chase the changes.
+					if epoch != w.repeatEpoch && m.scheduleHWDetectLocked(false) {
+						w.repeatEpoch = w.epoch
+						m.log.Info("graphics changed while they were detected; detecting once more")
+					} else {
+						m.log.Warn("graphics detection discarded: the device, driver or tools changed while it ran")
+					}
 				}
 				m.mu.Unlock()
 				keys = hardwareInputKeys{}
@@ -566,7 +649,7 @@ func (m *Manager) currentHardwareContains(st *hardwareState) bool {
 
 func (m *Manager) waitHardwareChecksIdle(ctx context.Context) bool {
 	for ctx.Err() == nil {
-		if m.hardwareChecksIdle() {
+		if left, limited := quietOverdue(ctx); limited && left <= 0 || m.hardwareChecksIdle() {
 			return true
 		}
 		timer := time.NewTimer(time.Second)
@@ -588,7 +671,7 @@ func (m *Manager) waitForHardwareAnalysis(ctx context.Context) (context.Context,
 	}
 	for m.waitHardwareChecksIdle(ctx) {
 		quiet, finish := vaapiCalibration.waitIdleFor(ctx, false)
-		if finish == nil || m.hardwareChecksIdle() {
+		if finish == nil || besideViewers(quiet) || m.hardwareChecksIdle() {
 			return quiet, finish
 		}
 		finish()
@@ -598,7 +681,7 @@ func (m *Manager) waitForHardwareAnalysis(ctx context.Context) (context.Context,
 
 func (m *Manager) detectHardwareWhenIdle(ctx context.Context, cfg config.Transcode, prev *hardwareState, force bool, current func() bool) (*hardwareState, error) {
 	probe := func(run context.Context) (*hardwareState, error) {
-		run, cancel := context.WithTimeout(run, 2*time.Minute)
+		run, cancel := context.WithTimeout(run, hardwareTestLimit(run, 2*time.Minute))
 		defer cancel()
 		return m.detectHardware(run, cfg, prev, false, force)
 	}
@@ -613,7 +696,9 @@ func (m *Manager) detectHardwareWhenIdle(ctx context.Context, cfg config.Transco
 		if finish == nil {
 			break
 		}
-		if !m.hardwareChecksIdle() {
+		if besideViewers(quiet) {
+			m.log.Info("detecting the graphics beside viewers; the server did not become quiet")
+		} else if !m.hardwareChecksIdle() {
 			finish()
 			continue
 		}
@@ -635,6 +720,7 @@ func (m *Manager) probeObservedFormats(st *hardwareState) {
 		}
 		if device.vaapiSpeed != nil {
 			device.vaapiSpeed.checkObserved()
+			device.vaapiSpeed.checkUsual()
 		}
 	}
 }
@@ -653,7 +739,7 @@ func hasObservedHardwareFormats(st *hardwareState) bool {
 			c.mu.Lock()
 			pending := len(c.observed) != 0
 			c.mu.Unlock()
-			if pending {
+			if _, usual := c.nextUsual(); pending || usual {
 				return true
 			}
 		}
@@ -740,6 +826,18 @@ func (m *Manager) failedLiveDetectionState(prev *hardwareState, err error) *hard
 	return &cp
 }
 
+// losesEncoders reports that a card in use now has fewer encoders in next.
+func losesEncoders(now *hardwareState, next []*hardwareState) bool {
+	return slices.ContainsFunc(now.devices(), func(card *hardwareState) bool {
+		return card.hw.Name != AccelNone && !slices.ContainsFunc(next, func(st *hardwareState) bool {
+			return st.hw.Name == card.hw.Name && st.hw.Device == card.hw.Device &&
+				!slices.ContainsFunc(card.hw.Encoders, func(encoder string) bool { return !slices.Contains(st.hw.Encoders, encoder) })
+		})
+	})
+}
+
+var errGraphicsBusy = errors.New("transcode: viewers kept the graphics card busy")
+
 func (m *Manager) detectHardware(ctx context.Context, cfg config.Transcode, prev *hardwareState, initial, forceDecode bool) (*hardwareState, error) {
 	// The first detection of a deferred manager: nothing probed to carry
 	// over, and a failure keeps the executables it found.
@@ -759,7 +857,13 @@ func (m *Manager) detectHardware(ctx context.Context, cfg config.Transcode, prev
 		}
 		return m.failedLiveDetectionState(failed, err), nil
 	}
-	version, err := toolVersion(ctx, m.runner, ffmpeg)
+	var cutShort atomic.Bool
+	runner := m.runner
+	if guarded, ok := runner.(hardwareRunner); ok {
+		guarded.cutShort = &cutShort
+		runner = guarded
+	}
+	version, err := toolVersion(ctx, runner, ffmpeg)
 	if err != nil {
 		if initial || ctx.Err() != nil {
 			return nil, err
@@ -767,7 +871,7 @@ func (m *Manager) detectHardware(ctx context.Context, cfg config.Transcode, prev
 		return m.failedLiveDetectionState(failed, err), nil
 	}
 	graphics := m.graphicsEnabled(cfg)
-	feat, err := probeFeatures(ctx, m.runner, ffmpeg, !cfg.VideoEncodeBlocked(), graphics)
+	feat, err := probeFeatures(ctx, runner, ffmpeg, !cfg.VideoEncodeBlocked(), graphics)
 	if err != nil {
 		if initial || ctx.Err() != nil {
 			return nil, err
@@ -789,7 +893,7 @@ func (m *Manager) detectHardware(ctx context.Context, cfg config.Transcode, prev
 		statDev = deviceExists
 	}
 	detector := hwDetector{
-		runner:        m.runner,
+		runner:        runner,
 		ffmpeg:        ffmpeg,
 		goos:          f.goos,
 		log:           m.log,
@@ -883,6 +987,13 @@ func (m *Manager) detectHardware(ctx context.Context, cfg config.Transcode, prev
 			return nil, ctx.Err()
 		}
 	}
+	if cutShort.Load() && besideViewers(ctx) && prev != nil && losesEncoders(prev, states) {
+		// The viewers use the card, so a refusal says nothing against it.
+		for _, state := range states {
+			state.closeExcept(prev)
+		}
+		return nil, errGraphicsBusy
+	}
 	st := states[0]
 	configured := normalizeHWAccelMode(mode)
 	for _, candidate := range accelCandidates {
@@ -894,6 +1005,11 @@ func (m *Manager) detectHardware(ctx context.Context, cfg config.Transcode, prev
 	st.reason = reason
 	st.videoEncoderUnavailable = videoEncoderUnavailable
 	st.alternatives = states[1:]
+	found := func(name string) bool {
+		return slices.ContainsFunc(states, func(device *hardwareState) bool { return device.hw.Name == name })
+	}
+	st.unsettled = cutShort.Load() || feat.probeDetail != "" || videoEncoderUnavailable ||
+		graphics && (found(AccelNone) || st.configuredEncoderFamily != "" && !found(st.configuredEncoderFamily))
 	m.log.Info("transcoder ready", "ffmpeg", ffmpeg, "ffprobe", ffprobe, "version", version,
 		"hwaccel", hw.Name, "encoders", hw.Encoders, "devices", len(states), "tempDir", m.tempDir)
 	return st, nil
@@ -968,7 +1084,11 @@ func (m *Manager) makeHardwareState(ctx context.Context, detector hwDetector, ff
 	}
 	st.liveSpeedIdentity = st
 	if decode != nil && decode.nonblocking {
+		until, limited := ctx.Value(quietUntilKey{}).(time.Time)
 		decode.analysis = func(ctx context.Context) (context.Context, func() bool) {
+			if limited {
+				ctx = waitQuietUntil(ctx, until)
+			}
 			quiet, finish := m.waitForHardwareAnalysis(ctx)
 			if finish != nil && !m.currentHardwareContains(st) {
 				finish()
@@ -1009,5 +1129,6 @@ func (m *Manager) loadHardwareMeasurements(ctx context.Context, st *hardwareStat
 	}
 	if st.vaapiSpeed != nil {
 		st.vaapiSpeed.loadStored(ctx, decode)
+		st.vaapiSpeed.wantUsual()
 	}
 }

@@ -2329,9 +2329,10 @@ Defaults: 2 GiB memory ceiling (up to 4 GiB; omitted heap request stays 32 MiB),
 12h, effectively unlimited background work units, 2 hosted WASM instances (`poolSize`,
 requestable up to the owner ceiling, default ceiling 4 and raisable up to 16; with
 `poolSize >= 3` at least one instance is reserved exclusively for playback resolves
-and background jobs hold at most `poolSize - 2`; with `poolSize == 2` background jobs
-and frontend adapters share at most one instance so playback resolves and health
-checks keep one free; queued resolves also take priority and start their execution
+and background jobs hold at most `poolSize - 2`; with `poolSize == 2` background jobs,
+library syncs and event deliveries run on one more instance of their own, started
+when it is first needed, and frontend adapters hold at most one of the two so
+playback resolves and health checks keep one free; queued resolves also take priority and start their execution
 deadline once an instance is acquired), 8 GiB download/member,
 32 GiB total expansion, 65,535 archive members, and 2,000,000 stored catalogue items
 (`maxItems`, with no upper cap when raised by the owner). Remote plugins can

@@ -1038,6 +1038,9 @@ func extractGenresAndFacets(item core.KindItem, decl plugins.MediaKindMeta) []st
 	return out
 }
 
+// TitleGenreFields names the fields that make up a title's genres.
+func TitleGenreFields(decl plugins.MediaKindMeta) []string { return projectedGenreFields(decl) }
+
 func projectedGenreFields(decl plugins.MediaKindMeta) []string {
 	keys := []string{"genre", "genres", "tags", "tag"}
 

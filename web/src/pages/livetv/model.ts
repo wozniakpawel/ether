@@ -507,7 +507,12 @@ export type GuideChannel = {
   programmes: number;
   until?: string;
 };
-export type Coverage = { channelId: string; programmes: number; until?: string };
+/** programmes is left out for a provider's channel that has listings or that the
+ * server has not looked at yet; 0 says that nothing is to come. */
+export type Coverage = { channelId: string; programmes?: number; until?: string };
+
+export const hasListings = (coverage?: Coverage) =>
+  coverage !== undefined && coverage.programmes !== 0;
 export type MatchChange = {
   channelId: string;
   channelName?: string;

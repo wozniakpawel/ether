@@ -62,6 +62,7 @@ import { ProgrammeInspector, type InspectedProgramme } from "./ProgrammeInspecto
 import type { Selection } from "./Lineup";
 import { SourceDrawer, type SourceKind } from "./SourceEditor";
 import {
+  hasListings,
   MINUTE,
   TEMPLATES,
   browserTimeZone,
@@ -397,7 +398,7 @@ export default function LiveTV() {
     (c: Channel) => {
       if (c.kind === "virtual") return true;
       if (coverage && (coverage.size > 0 || coverage.has(c.id))) {
-        return (coverage.get(c.id)?.programmes ?? 0) > 0;
+        return hasListings(coverage.get(c.id));
       }
       return Boolean(c.guideId);
     },
@@ -414,7 +415,7 @@ export default function LiveTV() {
     return allChannels.filter((c) => {
       if (!c.enabled || c.kind !== "iptv") return false;
       if (coverage && (coverage.size > 0 || coverage.has(c.id))) {
-        return (coverage.get(c.id)?.programmes ?? 0) === 0;
+        return !hasListings(coverage.get(c.id));
       }
       return !c.guideId;
     }).length;
@@ -425,7 +426,7 @@ export default function LiveTV() {
     let last = 0;
     for (const c of sorted) {
       const cov = c.enabled ? coverage.get(c.id) : undefined;
-      if (!cov?.programmes) continue;
+      if (!cov || !hasListings(cov)) continue;
       if (c.kind === "virtual") return undefined;
       const until = cov.until ? Date.parse(cov.until) : 0;
       if (until > last) last = until;
@@ -565,7 +566,7 @@ export default function LiveTV() {
     try {
       const stored =
         "items" in c && c.items !== undefined ? (c as Channel) : await tv.channel(c.id);
-      const saved = await tv.saveChannel({ ...stored, ...c } as Channel);
+      const saved = await tv.saveChannel({ ...stored, ...c, name: stored.name } as Channel);
       setAllChannels((prev) =>
         prev ? prev.map((row) => (row.id === saved.id ? { ...row, ...saved } : row)) : prev,
       );

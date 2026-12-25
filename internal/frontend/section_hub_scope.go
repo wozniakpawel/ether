@@ -35,3 +35,17 @@ func OmitHomeAvailabilityRevision(ctx context.Context) bool {
 	omit, _ := ctx.Value(omitHomeAvailabilityRevisionKey{}).(bool)
 	return omit
 }
+
+type omitHomeRowsRevisionKey struct{}
+
+// WithoutHomeRowsRevision leaves the new releases out of a revision read. Which ones
+// there are is a read of every release of the last months, and a page that is shown
+// from memory does not wait for new ones.
+func WithoutHomeRowsRevision(ctx context.Context) context.Context {
+	return context.WithValue(ctx, omitHomeRowsRevisionKey{}, true)
+}
+
+func OmitHomeRowsRevision(ctx context.Context) bool {
+	omit, _ := ctx.Value(omitHomeRowsRevisionKey{}).(bool)
+	return omit
+}

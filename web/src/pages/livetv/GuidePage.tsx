@@ -21,6 +21,7 @@ import {
   type GuideAppFilter,
 } from "./guide-filter";
 import {
+  hasListings,
   MINUTE,
   groupBy,
   isChannelSource,
@@ -145,7 +146,7 @@ export function GuidePage({
   // Coverage over live IPTV channels (virtual channels build their own).
   const live = useMemo(() => channels.filter((c) => c.kind === "iptv" && c.enabled), [channels]);
   const missing = useMemo(
-    () => live.filter((c) => coverage && (coverage.get(c.id)?.programmes ?? 0) === 0).length,
+    () => live.filter((c) => coverage && !hasListings(coverage.get(c.id))).length,
     [live, coverage],
   );
   const missingLabel = missingCount ?? missing;

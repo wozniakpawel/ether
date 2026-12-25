@@ -61,18 +61,6 @@ func DownloadRange(ctx context.Context) bool {
 	return enabled
 }
 
-type downloadEndKey struct{}
-
-// WithDownloadEnd marks the exclusive end of the authorized download body.
-func WithDownloadEnd(ctx context.Context, end int64) context.Context {
-	return context.WithValue(ctx, downloadEndKey{}, end)
-}
-
-func DownloadEnd(ctx context.Context) int64 {
-	end, _ := ctx.Value(downloadEndKey{}).(int64)
-	return end
-}
-
 type downloadSourceEndedKey struct{}
 
 // WithDownloadSourceEnded registers a callback that playback runs when a

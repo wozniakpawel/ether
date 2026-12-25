@@ -269,7 +269,7 @@ func (p *SignInProviders) finishDirectoryChange(ctx context.Context, tx *sql.Tx,
 		return err
 	}
 	if revoked > 0 {
-		p.grants.gen.Add(1)
+		p.grants.noteRevocation()
 		p.grants.emitRevoked(viewer, "viewer", "sign_in_access_changed")
 	}
 	// The change is committed even if a cache refresh fails or the caller disconnects.

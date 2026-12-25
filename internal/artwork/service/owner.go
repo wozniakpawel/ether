@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/store"
 	_ "golang.org/x/image/webp"
@@ -334,9 +335,9 @@ func (a Source) readOwnerPath(key core.RatingKey, kind, p string) ([]byte, strin
 		if e != nil {
 			return nil, "", e
 		}
-		f, err = root.Open(relative)
+		f, err = encguard.KeepOpen(root.Open(relative))
 	} else {
-		f, err = os.Open(p)
+		f, err = encguard.KeepOpen(os.Open(p))
 	}
 	if err != nil {
 		return nil, "", err

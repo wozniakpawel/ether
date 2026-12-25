@@ -88,7 +88,7 @@ func (s *Service) SetViewerHidden(ctx context.Context, viewerID int64, hidden bo
 	if err := s.refreshViewer(ctx, viewerID); err != nil {
 		return err
 	}
-	s.gen.Add(1)
+	s.accessChanged()
 	s.notify("")
 	return nil
 }

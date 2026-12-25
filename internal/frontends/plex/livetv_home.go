@@ -9,6 +9,8 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+// liveHomeRows are the Live now rows of Home. Those that cannot be read now are
+// left out, and the screen is built again soon. Any other error stops the page.
 func (s *Server) liveHomeRows(r *http.Request, limit int) ([]model.Hub, error) {
 	var out []model.Hub
 	pr := FromContext(r.Context())
@@ -27,8 +29,12 @@ func (s *Server) liveHomeRows(r *http.Request, limit int) ([]model.Hub, error) {
 		if len(kinds) > 0 {
 			rows, err = source.LiveHomeShelves(r.Context(), pr.User, s.now(), min(max(limit, 1), 24), kinds...)
 		}
-		if err != nil {
+		if err != nil && !homeRowUnread(err) {
 			return nil, err
+		}
+		if err != nil {
+			s.log.Warn("Live TV Home rows", "err", err)
+			homeRowLeftOut(r.Context(), homeFailedRowRetry)
 		}
 		for _, kind := range kinds {
 			row := rows[kind]

@@ -239,27 +239,19 @@ func TestConnCapPriorityOrdering(t *testing.T) {
 	}
 }
 
-func TestTorBoxCDNConnectionCap(t *testing.T) {
-	const general = torBoxCDNConnections + 1
-	for host, want := range map[string]int{
-		"nexus-001.wnam.tb-cdn.io":   torBoxCDNConnections,
-		"nexus-001.neur.tb-cdn.st":   torBoxCDNConnections,
-		"nexus-001.latm.tb-cdn.cx":   torBoxCDNConnections,
-		"nexus-001.japn.tb-cdn.pw":   torBoxCDNConnections,
-		"nexus.erth.tb-cdn.earth":    torBoxCDNConnections,
-		"nexus-001.tb-cdn.io":        torBoxCDNConnections,
-		"NEXUS-001.wnam.TB-CDN.io.":  torBoxCDNConnections,
-		"tb-cdn.io":                  general,
-		"tb-cdn.io.example.com":      general,
-		"nexus-001.xtb-cdn.io":       general,
-		".wnam.tb-cdn.io":            general,
-		"a..tb-cdn.io":               general,
-		"nexus-001.tb-cdn":           general,
-		"1.download.real-debrid.com": general,
-		"203.0.113.1":                general,
+func TestTorBoxCDNRegion(t *testing.T) {
+	for host, want := range map[string]string{
+		"nexus-001.soce.tb-cdn.io":  "SOCE",
+		"NEXUS-001.wnam.TB-CDN.st.": "WNAM",
+		"nexus.erth.tb-cdn.earth":   "ERTH",
+		"nexus-001.tb-cdn.io":       "unknown",
+		"nexus.tb-cdn.io":           "unknown",
+		"nexus.soce.example.com":    "unknown",
+		"203.0.113.1":               "unknown",
+		"":                          "unknown",
 	} {
-		if got, _ := newConnCap(general).limitLocked(net.JoinHostPort(host, "443")); got != want {
-			t.Errorf("%s: %d connections, want %d", host, got, want)
+		if got := torBoxCDNRegion(host); got != want {
+			t.Errorf("%s: %s, want %s", host, got, want)
 		}
 	}
 }

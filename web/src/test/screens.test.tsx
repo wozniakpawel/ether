@@ -464,6 +464,33 @@ describe("Getting started", () => {
     expect(screen.queryByRole("region", { name: "Next steps" })).not.toBeInTheDocument();
   });
 
+  it.each(["folders", "liveTV"])("asks for no source on a server with own %s", async (kind) => {
+    localStorage.removeItem("ether.getting-started.dismissed");
+    renderApp("/", {}, (fake) => {
+      fake.state.config.debrid = { providers: [] } as unknown as typeof fake.state.config.debrid;
+      fake.state.config.usenet.providers = [];
+      const fetch = fake.fetch;
+      fake.fetch = async (input, init) => {
+        const response = await fetch(input, init);
+        if (!String(input).endsWith("/dashboard")) return response;
+        const body = await response.json();
+        body.sections.providers = [];
+        body.sections.debrid = null;
+        body.sections.indexers = [];
+        body.sections["own-media"] = { folders: false, liveTV: false, [kind]: true };
+        return new Response(JSON.stringify(body), { status: 200 });
+      };
+    });
+    await screen.findByText("Now playing", {}, WAIT);
+    await waitFor(
+      () => expect(screen.queryByRole("link", { name: "Add local files" })).toBeNull(),
+      WAIT,
+    );
+    expect(screen.queryByRole("link", { name: "Add a streaming source" })).toBeNull();
+    expect(screen.queryByText("Status incomplete")).toBeNull();
+    expect(screen.queryByText(/things? to set up/)).toBeNull();
+  });
+
   it("hides once source, device, and viewers are done, even at 1080p", async () => {
     localStorage.removeItem("ether.getting-started.dismissed");
     renderApp("/", {}, (fake) => {

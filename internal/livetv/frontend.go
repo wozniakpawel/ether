@@ -164,6 +164,8 @@ type liveTVHost struct {
 	s *Service
 }
 
+func (h liveTVHost) MovedProgrammeID(id string) string { return h.s.MovedProgrammeID(id) }
+
 func (h liveTVHost) Enabled() bool                  { return h.s.Enabled() }
 func (h liveTVHost) LiveGuideWindowAvailable() bool { return h.s != nil }
 

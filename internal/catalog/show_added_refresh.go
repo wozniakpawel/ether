@@ -142,7 +142,11 @@ func (c *Catalog) refreshShowAddedLoop(ctx context.Context) {
 	defer ticker.Stop()
 	for {
 		for ctx.Err() == nil {
-			more, err := c.refreshShowAdded(ctx)
+			var more bool
+			err := store.GiveWayToSaves(ctx, c.db, func(ctx context.Context) (err error) {
+				more, err = c.refreshShowAdded(ctx)
+				return err
+			})
 			if err != nil {
 				if ctx.Err() == nil {
 					c.log.Warn("catalog: refresh show date added", "err", err)

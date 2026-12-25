@@ -191,6 +191,7 @@ type Options struct {
 
 // CandidateTrace explains one candidate's fate in a resolution.
 type CandidateTrace struct {
+	channelNeeds  int // the bitrate limit a channel would need for it
 	origin        *core.ReleaseOrigin
 	Outcome       core.AttemptOutcome   `json:"outcome,omitzero"`
 	IndexerID     string                `json:"indexerId,omitempty"`
@@ -1879,7 +1880,7 @@ func (s *Service) searchCached(ctx context.Context, req core.SearchRequest, fres
 			live.mu.Lock()
 			serves := (searchCacheEntry{req: live.req}).serves(req)
 			live.mu.Unlock()
-			if results, _, _, _ := live.snapshot(); serves && len(results) > 0 && early.canUsePartial(ctx, results) {
+			if results, _, _ := live.playSnapshot(); serves && len(results) > 0 && early.canUsePartial(ctx, results) {
 				early.live = live
 				early.partial.Store(true)
 				core.NoteSearchIncomplete(ctx)
@@ -2679,7 +2680,11 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		}
 		if !s.ChannelSourceAllowed(ctx, sizedForEpisode(rel), req.Client, t) {
 			clientRejected = true
-			ct.Rejected, ct.Reason = true, "source exceeds channel delivery budget"
+			ct.Rejected, ct.Reason = true, (*core.ChannelSourceLimitError)(nil).Error()
+			if in.identityReason == "" && in.metadata.reason == "" && !slices.Contains(req.Exclude, rel.ID) && !env.exclusions.MatchesContent(rel) &&
+				s.rankRejection(ctx, env, t.Key, rel) == "" {
+				ct.channelNeeds = releasepolicy.ChannelSourceNeeds(sizedForEpisode(rel), t.Runtime, req.Client)
+			}
 			if trace != nil {
 				trace.Candidates = append(trace.Candidates, ct)
 			}
@@ -3889,6 +3894,21 @@ func (s *Service) SetVideoUnavailable(fn func() bool) {
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	s.videoUnavailable = fn
+}
+
+// channelLimitError is that the copies left are all too large for a channel, nil
+// when that isn't so.
+func channelLimitError(trace *Trace) error {
+	least := 0
+	for _, c := range trace.Candidates {
+		if c.channelNeeds > 0 && (least == 0 || c.channelNeeds < least) {
+			least = c.channelNeeds
+		}
+	}
+	if least == 0 {
+		return nil
+	}
+	return &core.ChannelSourceLimitError{NeedsKbps: least}
 }
 
 func traceHasRejectionReason(trace *Trace, reason string) bool {

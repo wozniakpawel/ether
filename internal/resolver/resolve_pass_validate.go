@@ -591,5 +591,8 @@ func (pass *resolvePass) settleFailure() passAnswer {
 		pass.trace.Err = langErr.Error()
 		return answered(nil, fmt.Errorf("%q: %w", pass.title.Title, langErr))
 	}
+	if limit := channelLimitError(&pass.trace); limit != nil {
+		return answered(nil, fmt.Errorf("%q: %w: %w", pass.title.Title, core.ErrNotAvailable, limit))
+	}
 	return answered(nil, fmt.Errorf("%q: %w", pass.title.Title, core.ErrNotAvailable))
 }

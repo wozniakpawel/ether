@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -44,6 +45,19 @@ func (e *mediaPauseError) RetryAt() time.Time {
 		return e.until
 	}
 	return time.Time{}
+}
+
+// mediaRefusedUntil returns when a refused read may ask again.
+func mediaRefusedUntil(err error) (time.Time, bool) {
+	var pause *mediaPauseError
+	if errors.As(err, &pause) {
+		return pause.until, true
+	}
+	var host *torBoxHostThrottle
+	if errors.As(err, &host) {
+		return host.until, true
+	}
+	return time.Time{}, false
 }
 
 func mediaPausedError(p mediaPause, now time.Time) error {

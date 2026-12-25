@@ -985,7 +985,7 @@ func (s *Server) handleExtraPart(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	if resolved.LocalPath != "" {
-		file, err := os.Open(resolved.LocalPath)
+		file, err := frontend.KeepOpen(os.Open(resolved.LocalPath))
 		if err != nil {
 			w.WriteHeader(http.StatusNotFound)
 			return true

@@ -315,3 +315,60 @@ func TestTorBoxMediaThrottleStaysOnRespondingHost(t *testing.T) {
 		t.Fatalf("alternate host: got %d total requests, want 3", calls.Load())
 	}
 }
+
+// The account refuses for five minutes. A film that lies on the disk as a whole
+// needs nobody and plays, also after a restart. One with a gap is told at once.
+func TestStoredFilmPlaysWhileTheAccountRefuses(t *testing.T) {
+	h := newHarness(t, 2<<20, "torbox")
+	h.cacheEverywhere(testHash)
+	rel := torrentRelease("rel-stored")
+	raw, err := h.svc.Acquire(t.Context(), rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cache := newMemCache()
+	open := func() *Engine {
+		e := newFixtureEngine(h.svc, EngineOptions{Inner: &fakeInner{}, Cache: cache, HedgeDelay: -1, BlockSize: testBlock, Logger: h.svc.log})
+		t.Cleanup(func() { e.Close() })
+		return e
+	}
+	read := func(e *Engine) error {
+		asks := cache.asks.Load()
+		payload, err := h.svc.Acquire(t.Context(), rel)
+		if err != nil {
+			return err
+		}
+		src, err := e.Open(core.WithExplicitPlay(t.Context()), rel.ID, payload)
+		if err != nil {
+			return err
+		}
+		defer src.Close()
+		if n := cache.asks.Load() - asks; n >= int64(len(h.media.data)/testBlock) {
+			t.Errorf("asks for %d single blocks before the film opens", n) // each can be a question to the database
+		}
+		if got := readAll(t, src); !bytes.Equal(got, h.media.data) {
+			t.Error("other bytes than the film's")
+		}
+		return nil
+	}
+	src, err := open().Open(t.Context(), rel.ID, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, src)
+	src.Close()
+
+	entry := h.svc.active()[0]
+	entry.api = &accountPacer{kind: entry.config().Kind, now: time.Now, until: time.Now().Add(5 * time.Minute)}
+	restarted := open()
+	before := h.media.requests.Load()
+	if err := read(restarted); err != nil || h.media.requests.Load() != before {
+		t.Fatalf("the whole film: %v, %d requests", err, h.media.requests.Load()-before)
+	}
+	cache.mu.Lock()
+	delete(cache.segs, cache.key(rel.ID, 20))
+	cache.mu.Unlock()
+	if err := read(open()); core.SourceRetryAt(err).IsZero() {
+		t.Fatalf("a film with a gap: %v, want the time to try again", err)
+	}
+}

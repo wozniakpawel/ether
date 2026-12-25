@@ -15,6 +15,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/collections"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/llm"
 )
@@ -54,8 +55,21 @@ var routeTools = map[string]map[string]bool{
 }
 
 // deadlineNote is the stored, visible reason a turn ran out of time.
-func deadlineNote(limit time.Duration) string {
-	return fmt.Sprintf("I stopped because this took longer than %d minutes. Send a message to continue from here, or ask for something simpler.", int(limit.Round(time.Minute).Minutes()))
+func deadlineNote(took time.Duration) string {
+	return fmt.Sprintf("I stopped because this ran in the background for %d minutes. Send a message to continue from here.", max(1, int(took.Round(time.Minute).Minutes())))
+}
+
+const cutOffNote = "This step was cut off and left out."
+
+// answerLimitNote ends an answer at the owner's limit. What was found and any
+// approval card stay.
+const answerLimitNote = "This answer reached the token limit in Language model settings."
+
+func answerLimitOf(model Model) int {
+	if m, ok := model.(interface{ AnswerLimit() int }); ok {
+		return m.AnswerLimit()
+	}
+	return 0
 }
 
 // Promises of immediate work must be backed by a tool result in this turn.
@@ -74,9 +88,10 @@ type turnOutcome struct {
 	note           string
 	err            error
 	parts          []part
+	took           time.Duration
 }
 
-// loop runs the bounded tool-calling loop for one turn.
+// loop runs the tool-calling loop for one turn.
 func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID, ownerPrompt string, tc TurnContext, extra []llm.StreamMessage, emit func(Chunk) error) (outcome turnOutcome) {
 	started := time.Now()
 	iterations := 0
@@ -124,7 +139,18 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 	for len(stored) > 0 && stored[0].Role != "user" {
 		stored = stored[1:]
 	}
-	messages := historyToModel(stored)
+	book := &resultBook{off: s.headlessDescribe || tc.Route == DescribeCollectionRoute || tc.Route == CatalogSearchRoute}
+	limits := modelRoom(ctx, s.model)
+	if limits.context > 0 {
+		// A quarter of a small model's room, at four bytes a token.
+		book.part = min(maxToolOutputBytes, max(smallestPart, limits.context))
+	}
+	if !book.off {
+		read := book.tool()
+		defs = append(defs, llm.ToolDef{Name: read.Name, Description: read.Description, InputSchema: read.InputSchema})
+		byName[read.Name] = read
+	}
+	messages := historyToModel(stored, book)
 	if tc.Route == DescribeCollectionRoute || tc.Route == CatalogSearchRoute {
 		var requests []string
 		for _, message := range messages {
@@ -174,16 +200,16 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 		}
 	}
 
-	maxSteps, budget := s.maxSteps, s.budget
-	if tc.Route == "/plugins/studio" {
-		// Building a plugin reads, writes and re-checks source: give Studio
-		// turns room to finish instead of stopping mid-draft.
-		maxSteps, budget = max(maxSteps, 32), max(budget, 600_000)
-	} else if tc.Route == "/livetv/look" || tc.Route == "/livetv/channel-builder" {
-		// Building all 9 On Air playout roles in cumulative stages plus
-		// catalogue lookups and channel proposals exceeds the 12-step default.
-		maxSteps, budget = max(maxSteps, 28), max(budget, 500_000)
+	question := max(0, len(messages)-1)
+	for question > 0 && messages[question].Role != "user" {
+		question--
 	}
+	request := llm.ToolRequest{System: system, Tools: defs, Temperature: 0.3}
+	tooLong := 0
+	// written is what all steps of this answer wrote, for the owner's limit.
+	written, answerLimit := 0, answerLimitOf(s.model)
+	var guard circleGuard
+	circling := false
 	missingCalls := 0
 	toolChoice := ""
 	pendingRepairs := map[string]int{}
@@ -202,9 +228,17 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 	}
 	incompleteLookTool := ""
 	issuedApproval := false
-	for step := 0; step < maxSteps; step++ {
+	for step := 0; s.maxSteps <= 0 || step < s.maxSteps; step++ {
 		if err := ctx.Err(); err != nil {
 			return turnOutcome{err: err}
+		}
+		if time.Since(started) >= longestTurn {
+			return turnOutcome{reason: "stop", note: stillThere}
+		}
+		if answerLimit > 0 {
+			if request.AnswerLeft = answerLimit - written; request.AnswerLeft < config.MinAnswerTokens {
+				return turnOutcome{reason: "stop", note: answerLimitNote}
+			}
 		}
 		if err := emit(chunkStartStep()); err != nil {
 			return turnOutcome{err: err}
@@ -216,9 +250,11 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 		iterations++
 		modelStarted := time.Now()
 		streamCtx, stopStream := context.WithCancel(ctx)
-		ch, err := s.model.StreamTools(streamCtx, llm.ToolRequest{
-			System: system, Messages: messages, Tools: defs, Temperature: 0.3, ToolChoice: toolChoice,
-		})
+		request.Messages, request.ToolChoice = messages, toolChoice
+		book.fit(&request, &question, limits)
+		messages = request.Messages
+		estimate := llm.EstimateTokens(request)
+		ch, err := s.model.StreamTools(streamCtx, request)
 		if err != nil {
 			stopStream()
 			s.log.Debug("agent model step timings", "route", tc.Route, "step", step+1, "duration", time.Since(modelStarted), "tool_calls", 0)
@@ -248,6 +284,8 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 				_ = emit(chunkToolInputStart(ev.ToolCallID, ev.ToolName))
 			case llm.EventToolCallDelta:
 				_ = emit(chunkToolInputDelta(ev.ToolCallID, ev.InputDelta))
+			case llm.EventToolCallDropped:
+				_ = emit(chunkToolOutputError(ev.ToolCallID, cutOffNote))
 			case llm.EventToolCall:
 				calls = append(calls, llm.ToolCall{ID: ev.ToolCallID, Name: ev.ToolName, Input: ev.Input, Signature: ev.Signature})
 				var in any
@@ -290,6 +328,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 			}
 			stepOutput = (outputBytes + 3) / 4
 		}
+		limits.learn(estimate, stepInput)
 		if stepInput > 0 {
 			inputAdded := max(0, stepInput-previousInput)
 			if stepCachedInput > 0 {
@@ -301,21 +340,50 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 			previousInput = stepInput
 		}
 		tokensUsed += stepOutput
-		budgetExhausted := tokensUsed >= budget
+		written += stepOutput
+		budgetExhausted := s.budget > 0 && tokensUsed >= s.budget
 		if text.Len() > 0 || (streamErr == nil && len(calls) > 0) {
 			parts = append(parts, part{"type": "step-start"})
 		}
 		if text.Len() > 0 {
 			parts = append(parts, part{"type": "text", "text": text.String()})
 		}
+		if errors.Is(streamErr, llm.ErrQuestionTooLong) && text.Len() == 0 && len(calls) == 0 && tooLong < maxTooLong {
+			// The service knows better how much fits. Try again with less.
+			tooLong++
+			limits.tooLong(ctx, s.model, estimate)
+			_ = emit(chunkFinishStep())
+			continue
+		}
+		if streamErr != nil {
+			// They were shown as begun and will not run.
+			for _, call := range calls {
+				_ = emit(chunkToolOutputError(call.ID, cutOffNote))
+			}
+		}
+		if errors.Is(streamErr, llm.ErrAnswerLimit) {
+			_ = emit(chunkFinishStep())
+			return turnOutcome{reason: "stop", note: answerLimitNote}
+		}
 		if streamErr != nil {
 			_ = emit(chunkFinishStep())
 			return turnOutcome{err: streamErr}
 		}
+		tooLong = 0
+		if circling {
+			for _, call := range calls {
+				_ = emit(chunkToolOutputError(call.ID, circleNote))
+			}
+			_ = emit(chunkFinishStep())
+			if text.Len() == 0 {
+				return turnOutcome{reason: "stop", note: circleNote}
+			}
+			return turnOutcome{reason: "stop"}
+		}
 		if len(calls) == 0 {
 			_ = emit(chunkFinishStep())
 			if len(defs) > 0 && (toolChoice != "" || len(pendingRepairs) > 0 || len(incompleteLookRoles) > 0 || (!issuedApproval && announcesAction(text.String()))) {
-				if missingCalls >= 2 || step+1 >= maxSteps || budgetExhausted {
+				if missingCalls >= 2 || step+1 == s.maxSteps || budgetExhausted {
 					return turnOutcome{err: errMissingToolCall}
 				}
 				if err := persistProgress(); err != nil {
@@ -342,7 +410,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 		toolChoice = ""
 		assistantMsg := llm.StreamMessage{Role: "assistant", Content: text.String(), ToolCalls: calls}
 		messages = append(messages, assistantMsg)
-		var results []llm.ToolResult
+		var results, whole []llm.ToolResult
 		// Describe tools are read-only and independent within a model batch.
 		// Bound concurrency and replay transcript outputs in model order.
 		type execution struct {
@@ -444,6 +512,7 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 					pendingRepairs[call.Name]++
 				}
 			} else {
+				missingCalls = 0
 				if retry {
 					pendingRepairs[call.Name]--
 					if pendingRepairs[call.Name] == 0 {
@@ -469,7 +538,8 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 					}
 				}
 			}
-			results = append(results, res)
+			whole = append(whole, res)
+			results = append(results, book.show(res))
 			if err := persistProgress(); err != nil {
 				_ = emit(chunkFinishStep())
 				return turnOutcome{err: err}
@@ -493,6 +563,18 @@ func (s *Service) loop(ctx context.Context, p tools.Principal, threadID, turnID,
 				return turnOutcome{reason: "tool-calls"}
 			}
 			return turnOutcome{reason: "other", workLimitSteps: iterations}
+		}
+		var pause time.Duration
+		if pause, circling = guard.step(calls, whole, time.Now()); circling {
+			s.log.Info("agent turn goes in circles; asking for the answer", "route", tc.Route, "rounds", iterations)
+			messages = append(messages, llm.StreamMessage{Role: "user", Content: circleMessage})
+			toolChoice = llm.ToolChoiceNone
+		} else if pause > 0 {
+			select {
+			case <-time.After(pause):
+			case <-ctx.Done():
+				return turnOutcome{err: ctx.Err()}
+			}
 		}
 	}
 	if len(pendingRepairs) > 0 || len(incompleteLookRoles) > 0 {

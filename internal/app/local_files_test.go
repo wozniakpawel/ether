@@ -87,6 +87,15 @@ func TestPrepareLocalFileRejectsForgedReleaseAndChecksViewer(t *testing.T) {
 	if err != nil || !adapters.IsLocalPayload(payload) {
 		t.Fatalf("valid prepareLocalFile = %q, %v", string(payload), err)
 	}
+
+	// The owner's history says why a file did not open, without its path.
+	if err := os.Remove(filepath.Join(dir, "movie.mkv")); err != nil {
+		t.Fatal(err)
+	}
+	const want = "media source temporarily unavailable: file does not exist"
+	if _, err := a.prepareLocalFile(ctx, valid); !errors.Is(err, core.ErrSourceUnavailable) || err.Error() != want {
+		t.Fatalf("missing file: %v, want %q", err, want)
+	}
 }
 
 type stubFetchSources struct {

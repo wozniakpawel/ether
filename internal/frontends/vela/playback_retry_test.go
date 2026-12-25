@@ -37,6 +37,7 @@ func TestVelaPlaybackRetryableRefusalIsNotReplayed(t *testing.T) {
 		{"preparing", &frontend.PreparingError{RetryAfter: 5 * time.Second}, 503, "5", `"preparing"`},
 		{"prepare slow", frontend.ErrPrepareSlow, 503, "", `"code":"preparation_pending"`},
 		{"session busy", &frontend.SessionBusyError{RetryAfter: 3 * time.Second}, 503, "3", `"playback_capacity"`},
+		{"time limit of the checks", frontend.ErrPlaybackSourceTimeout, 503, "1", `"playback_unavailable"`},
 		{"track source unavailable", frontend.ErrTrackSourceUnavailable, 502, "2", `"track_source_unavailable"`},
 	}
 	for _, tc := range cases {

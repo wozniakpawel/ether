@@ -47,6 +47,9 @@ export interface TitleDetail extends TitleCard {
   musicTrack?: { artist?: string; album?: string; number?: number };
   audiobookPart?: { author?: string; book?: string; number?: number };
   imdbId?: string;
+  tvdbId?: number;
+  /** The show an episode belongs to. */
+  showKey?: string;
   cast?: { id: number; name: string; role?: string; image?: string }[];
   directors?: { id: number; name: string; image?: string }[];
   keywords?: { id: number; name: string }[] | string[];

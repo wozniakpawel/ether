@@ -549,3 +549,16 @@ func TestLinuxPlexQZShards(t *testing.T) {
 		}
 	}
 }
+
+func TestEveryGoTestHasTheOneLimit(t *testing.T) {
+	for workflow, ok := range map[string]bool{
+		"        run: go test -timeout \"$GO_TEST_LIMIT\" ./...\n":             true,
+		"        # the go test commands are elsewhere\n":                       true,
+		"        run: go test -timeout 35m ./internal/livetv/...\n":            false,
+		"          run_ci_check env A=b go test ./internal/livetv/... # ten\n": false,
+	} {
+		if err := checkLimits(workflow); (err == nil) != ok {
+			t.Errorf("%q: %v", workflow, err)
+		}
+	}
+}

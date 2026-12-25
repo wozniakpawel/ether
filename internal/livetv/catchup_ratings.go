@@ -60,11 +60,8 @@ func guideItemRating(d store.Dialect) string {
 // page of programmes, in the order of their rowids.
 //
 // That order reaches every programme that needs it. A guide import records
-// the labels of the programmes it reads from a guide, not of the ones it
-// keeps for catch-up, and on SQLite it can copy those into a new generation
-// (prepareGuideGeneration). A copy is given a rowid above every rowid in the
-// table, its original's included: if a page has not read the original yet,
-// a later page reads the copy.
+// the labels of the programmes it reads from a guide, and the ones it keeps
+// for catch-up keep their rowid.
 func collectGuideRatingsSQLite(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
 	if cursor == "" {
 		// SQLite runs the first chunk of a migration before the server
@@ -227,7 +224,8 @@ func (s *Service) readGuideRatings(ctx context.Context, query string, args ...an
 
 func backfillCatchUpRatings(ctx context.Context, tx *sql.Tx, d store.Dialect) error {
 	rating := guideItemRating(d)
-	return collectCatchUpRatings(ctx, tx, "SELECT DISTINCT "+rating+" FROM livetv_programmes p WHERE "+rating+"<>''")
+	// A restored dump brings either form of the guide.
+	return collectCatchUpRatings(ctx, tx, "SELECT "+rating+" FROM livetv_programmes p WHERE "+rating+"<>'' UNION SELECT "+rating+" FROM livetv_airings p WHERE "+rating+"<>''")
 }
 
 // collectCatchUpRatings records the certification labels a query returns.

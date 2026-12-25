@@ -2,7 +2,10 @@ package segcache
 
 import (
 	"context"
+	"encoding/json"
+	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -72,4 +75,51 @@ func TestSharedProvenanceMergesAcrossNodes(t *testing.T) {
 	if got.causes[0].Code != core.CacheCausePlaying || got.causes[1].Code != core.CacheCausePaused {
 		t.Fatalf("shared causes = %+v", got.causes)
 	}
+}
+
+// A disk that stands still holds the record of one film for as long as it
+// likes. Nobody who records another film, or the same one again, waits for it.
+func TestProvenanceDoesNotWaitForADiskThatStandsStill(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		c := openT(t, dir, 1024)
+		other, err := json.Marshal(experience{Title: "Other"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.expMu.Lock()
+		c.expWriting, c.expActive = true, map[string][]byte{filepath.Join(c.dataDir, releaseDirRel("other")): other}
+		c.expMu.Unlock()
+
+		c.RecordProvenance(core.CacheProvenance{ReleaseID: "film", Title: "Film", Cause: core.CacheCauseQualityCheck})
+		// The film has no pieces yet, so the index forgot it. What was recorded
+		// is only in the queue.
+		c.RecordProvenance(core.CacheProvenance{ReleaseID: "film", Cause: core.CacheCausePlaying, Play: true})
+		c.RecordProvenance(core.CacheProvenance{ReleaseID: "other", Cause: core.CacheCausePlaying, Play: true})
+
+		// The folder of a new film is being made: that waits for the disk too.
+		c.mu.Lock()
+		r := c.releaseLocked("new")
+		r.users++
+		c.mu.Unlock()
+		r.dirMu.Lock()
+		c.RecordProvenance(core.CacheProvenance{ReleaseID: "new", Title: "New", Cause: core.CacheCausePlaying})
+		r.dirMu.Unlock()
+		c.releaseUse(r)
+
+		c.drainExperience() // the disk answers again
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		film := readExperience(filepath.Join(c.dataDir, releaseDirRel("film")))
+		if film.Title != "Film" || film.Plays != 1 || len(film.Causes) != 2 {
+			t.Errorf("film = %+v", film)
+		}
+		if got := readExperience(filepath.Join(c.dataDir, releaseDirRel("other"))); got.Title != "Other" || got.Plays != 1 {
+			t.Errorf("other = %+v", got)
+		}
+		if got := readExperience(filepath.Join(c.dataDir, releaseDirRel("new"))); got.Title != "New" {
+			t.Errorf("new = %+v", got)
+		}
+	})
 }

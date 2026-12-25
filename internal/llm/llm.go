@@ -44,6 +44,7 @@ type Client struct {
 	retryDelay func(int) time.Duration
 	log        *slog.Logger
 	mu         sync.RWMutex
+	limits     limitBook
 }
 
 // ClientOptions build a Client from a config snapshot.
@@ -57,7 +58,7 @@ type ClientOptions struct {
 // NewClient builds a Client.
 func NewClient(opts ClientOptions) *Client {
 	if opts.HTTPClient == nil {
-		opts.HTTPClient = egress.Client(egress.CapMetadata, 120*time.Second)
+		opts.HTTPClient = egress.PatientClient(egress.CapMetadata, 120*time.Second)
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
@@ -302,6 +303,7 @@ func (c *Client) chatOnceBudget(ctx context.Context, base string, cfg config.LLM
 	if budget <= 0 {
 		budget = defaultChatMaxTokens
 	}
+	budget = ownerLimit(cfg, budget)
 	if useMaxCompletionTokens(cfg) {
 		cr.MaxCompletionTokens = budget
 	} else {
@@ -412,6 +414,7 @@ type providerHTTPError struct {
 	code    int
 	status  string
 	message string
+	late    bool // came inside a reply that had already begun
 }
 
 func (e *providerHTTPError) Error() string {

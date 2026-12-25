@@ -86,7 +86,7 @@ func TestMediaBrowserRatingFacetsMatchLiveLabelGrants(t *testing.T) {
 			}
 		}
 	}
-	check(value("G", 1), value("PG", 1), value("de/6", 1))
+	check(value("PG", 1), value("de/6", 1))
 	exec(`INSERT INTO catalog_owner_tags(key,tag) VALUES(?,'featured clips')`, core.PluginKeyOffset+1)
 	check(value("PG", 1), value("de/6", 1))
 	exec(`INSERT INTO catalog_owner_tags(key,tag) VALUES
@@ -97,5 +97,5 @@ func TestMediaBrowserRatingFacetsMatchLiveLabelGrants(t *testing.T) {
 	check(value("G", 1), value("PG", 2), value("de/6", 2))
 	exec(`DELETE FROM catalog_owner_tags WHERE tag='featured clips'`)
 	exec(`UPDATE collections_members SET shared=0 WHERE spec_id=71 AND key=3`)
-	check(value("G", 2), value("PG", 1))
+	check(value("G", 1), value("PG", 1))
 }

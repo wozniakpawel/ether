@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/collections"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"io"
 	"net/http"
-	"net/url"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -177,7 +177,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 			busyAt = time.Now()
 			busyValue = false
 			check := func() bool {
-				if a.playback != nil && len(a.playback.Sessions()) > 0 {
+				if a.somebodyWatches() {
 					return true
 				}
 				if a.livetv != nil {
@@ -413,7 +413,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	})
 	log := a.log.With("component", "plugins-remote")
 	tunnel := remote.NewTunnelServer(remote.TunnelOptions{Auth: auth, Logger: log})
-	factory := &remote.Factory{Tunnel: tunnel, TrustedLAN: remote.GrantsLAN(mgr.GrantsOf), LocalHosts: remote.GrantsLocalHosts(mgr.GrantsOf), CheckHost: mgr.CheckIndexerNetwork, Logger: log}
+	factory := &remote.Factory{Tunnel: tunnel, TrustedLAN: remote.GrantsLAN(mgr.GrantsOf), LocalHosts: remote.GrantsLocalHosts(mgr.GrantsOf), CheckURL: mgr.CheckIndexerURL, Logger: log}
 	mgr.RegisterRuntime("remote", factory.RuntimeFactory())
 	mgr.SetSidecarState(factory.SidecarState)
 	mgr.SetConnectionEndpoint(factory.ConnectionEndpoint)
@@ -535,6 +535,10 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		return nil, err
 	}
 	a.closers = append(a.closers, itemsSvc.Close)
+	itemsSvc.SetGenresUnknown(a.recordingGenresUnknown)
+	if a.safety != nil {
+		a.safety.SetPluginAncestors(itemsSvc.BlockedByAncestor)
+	}
 
 	blobDir := filepath.Join(a.cache.Directory(), "plugin-media")
 	blobs := a.mediaFiles
@@ -1185,17 +1189,17 @@ func (a *App) pluginLibraryGrants(ctx context.Context, catalog *adapters.KindCat
 }
 
 // isConfiguredIndexerHost reserves plugin egress to configured API hosts.
-func (a *App) isConfiguredIndexerHost(host string) bool {
+func (a *App) isConfiguredIndexerHost(host, port string) bool {
 	if a.cfg == nil {
 		return false
 	}
-	if matchesIndexerHost(a.cfg.Read().Prowlarr.URL, host) {
+	if newznab.ServesAt(a.cfg.Read().Prowlarr.URL, host, port) {
 		return true
 	}
 	if a.indexers == nil {
 		return false
 	}
-	if a.indexers.IsIndexerHost(host) {
+	if a.indexers.IsIndexerHost(host, port) {
 		return true
 	}
 	if a.sites == nil {
@@ -1213,15 +1217,10 @@ func (a *App) isConfiguredIndexerHost(host string) bool {
 			continue
 		}
 		for _, link := range site.Links {
-			if matchesIndexerHost(link, host) {
+			if newznab.ServesAt(link, host, port) {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-func matchesIndexerHost(rawURL, host string) bool {
-	u, err := url.Parse(rawURL)
-	return err == nil && u.Hostname() != "" && strings.EqualFold(strings.TrimSuffix(u.Hostname(), "."), strings.TrimSuffix(host, "."))
 }

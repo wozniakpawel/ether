@@ -86,6 +86,10 @@ func (c *Catalog) RunTail(ctx context.Context) {
 		c.setTailError(err)
 		return
 	}
+	select {
+	case <-store.UpgradeSnapshotGone(ctx, c.db):
+	case <-ctx.Done():
+	}
 	for ctx.Err() == nil {
 		built := c.tmdbDemand()
 		configured := c.TMDBConfigured()

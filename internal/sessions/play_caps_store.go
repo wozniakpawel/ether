@@ -60,6 +60,7 @@ type storedPlayCaps struct {
 	ForcedOverrideApplied     bool                   `json:"forcedOverrideApplied,omitempty"`
 	OwnerPlayback             core.OwnerPlaybackCaps `json:"ownerPlayback"`
 	BroadcastBitrateKbps      int                    `json:"broadcastBitrateKbps,omitempty"`
+	BroadcastLastResort       bool                   `json:"broadcastLastResort,omitempty"`
 	BroadcastExclude          []string               `json:"broadcastExclude,omitempty"`
 	BroadcastReadyRelease     string                 `json:"broadcastReadyRelease,omitempty"`
 	NativeBrowserLiveHLS      bool                   `json:"nativeBrowserLiveHLS,omitempty"`
@@ -73,7 +74,7 @@ type storedPlayCaps struct {
 
 func packPlayCaps(c core.ClientCaps) storedPlayCaps {
 	return storedPlayCaps{Caps: c, StaticRead: c.StaticRead, DVProfilesForced: c.DVProfilesForced, ForcedOverrideApplied: c.ForcedOverrideApplied,
-		OwnerPlayback: c.OwnerPlayback, BroadcastBitrateKbps: c.BroadcastBitrateKbps, BroadcastExclude: c.BroadcastExclude, BroadcastReadyRelease: c.BroadcastReadyRelease,
+		OwnerPlayback: c.OwnerPlayback, BroadcastBitrateKbps: c.BroadcastBitrateKbps, BroadcastLastResort: c.BroadcastLastResort, BroadcastExclude: c.BroadcastExclude, BroadcastReadyRelease: c.BroadcastReadyRelease,
 		NativeBrowserLiveHLS: c.NativeBrowserLiveHLS, MaxHeightSource: c.MaxHeightSource, DeviceMaxHeight: c.DeviceMaxHeight, DeviceMaxHeightCaptured: c.DeviceMaxHeightCaptured,
 		QualityRuleMaxHeight: c.QualityRuleMaxHeight, QualityRuleMaxBitrateKbps: c.QualityRuleMaxBitrateKbps, UploadBudgetCapKbps: c.UploadBudgetCapKbps}
 }
@@ -82,6 +83,7 @@ func (s storedPlayCaps) unpack() core.ClientCaps {
 	c := s.Caps
 	c.StaticRead, c.DVProfilesForced, c.ForcedOverrideApplied = s.StaticRead, s.DVProfilesForced, s.ForcedOverrideApplied
 	c.OwnerPlayback = s.OwnerPlayback
+	c.BroadcastLastResort = s.BroadcastLastResort
 	c.BroadcastBitrateKbps, c.BroadcastExclude, c.BroadcastReadyRelease = s.BroadcastBitrateKbps, s.BroadcastExclude, s.BroadcastReadyRelease
 	c.NativeBrowserLiveHLS, c.MaxHeightSource = s.NativeBrowserLiveHLS, s.MaxHeightSource
 	c.DeviceMaxHeight, c.DeviceMaxHeightCaptured = s.DeviceMaxHeight, s.DeviceMaxHeightCaptured

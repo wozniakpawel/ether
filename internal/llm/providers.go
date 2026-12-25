@@ -73,7 +73,7 @@ func (c *Client) anthropicComplete(ctx context.Context, base string, cfg config.
 	if budget <= 0 {
 		budget = anthropicMaxTokens
 	}
-	req := anthropicRequest{Model: cfg.Model, MaxTokens: budget}
+	req := anthropicRequest{Model: cfg.Model, MaxTokens: ownerLimit(cfg, budget)}
 	if effort != "" {
 		req.OutputConfig = &anthropicOutputConfig{Effort: effort}
 	}

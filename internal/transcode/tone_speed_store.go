@@ -107,10 +107,11 @@ func (c *vaapiSpeedCache) saveMeasurement(key vaapiSpeedKey, result vaapiSpeedRe
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, 2*time.Second)
 	defer cancel()
+	// A flag is bound as 0 or 1, which a boolean column of PostgreSQL refuses.
 	_, err := cache.db.ExecContext(ctx, `INSERT INTO transcode_tone_speed (
  build, device_scope, source_range, encoder, ten_bit, full_range, input_height, output_height, fps,
  gpu_method, cpu_factor, gpu_factor, software_decode, hardware_scale)
- VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ VALUES (?,?,?,?,?=1,?=1,?,?,?,?,?,?,?=1,?=1)
  ON CONFLICT (build, device_scope, source_range, encoder, ten_bit, full_range, input_height, output_height, fps)
  DO UPDATE SET gpu_method=excluded.gpu_method, cpu_factor=excluded.cpu_factor, gpu_factor=excluded.gpu_factor,
  software_decode=excluded.software_decode, hardware_scale=excluded.hardware_scale`,

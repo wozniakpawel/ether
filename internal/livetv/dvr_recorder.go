@@ -53,13 +53,15 @@ var dvrCaps = core.ClientCaps{
 // connection limits exactly as for a viewer, and the recorder appends the
 // session's segments to the file within the job's capture window.
 type dvrRecorder struct {
-	d       *dvrRuntime
-	job     dvr.Job
-	lease   dvr.Lease
-	end     time.Time
-	userID  int64
-	session atomic.Pointer[string]
-	waitFor func(context.Context, time.Duration)
+	d        *dvrRuntime
+	job      dvr.Job
+	lease    dvr.Lease
+	end      time.Time
+	endAsked time.Time // when the guide is asked for the end again
+	realEnd  time.Time // of a programme that turned out shorter than planned
+	userID   int64
+	session  atomic.Pointer[string]
+	waitFor  func(context.Context, time.Duration)
 
 	mu      sync.Mutex
 	cancel  context.CancelFunc
@@ -455,6 +457,43 @@ func validateDVRFileSize(root *os.Root, path string, size int64, rec dvr.Recordi
 	return size, nil
 }
 
+// windowEnd is when the recording ends. On an own channel a programme runs as long
+// as its file, which can be learned while it is on: the recording ends at its real
+// end, too, plus the viewer's margin.
+func (r *dvrRecorder) windowEnd() time.Time {
+	recorded := r.job.Programme
+	c, now := Channel{ID: recorded.ChannelID}, r.d.s.o.Now()
+	if now.Before(r.endAsked) || !r.d.s.PlanMoves(c.ID) {
+		return r.end // a provider's channel, or a plan that never moved
+	}
+	r.endAsked = now.Add(10 * time.Second)
+	var found *Programme
+	for _, p := range r.d.s.virtualProgrammes(c, recorded.Start.Add(-2*time.Hour), recorded.End.Add(2*time.Hour), "guide") {
+		if p.Item.Slate != "" || dvr.EpisodeKey(dvrProgramme(p, "")) != dvr.EpisodeKey(recorded) && p.ID != recorded.ID {
+			continue
+		}
+		if found == nil || p.Start.Sub(recorded.Start).Abs() < found.Start.Sub(recorded.Start).Abs() {
+			found = &p
+		}
+	}
+	if found != nil {
+		r.realEnd = found.End
+		if !found.titleEnd.IsZero() {
+			r.realEnd = found.titleEnd // commercials follow it
+		}
+		r.end = r.realEnd.Add(r.job.PostPad)
+	}
+	return r.end
+}
+
+// programmeEnd is where a whole recording of the programme has its last picture.
+func (r *dvrRecorder) programmeEnd() time.Time {
+	if end := r.job.Programme.End; r.realEnd.IsZero() || end.Before(r.realEnd) {
+		return end
+	}
+	return r.realEnd
+}
+
 // pull copies segments until the window ends or the job is stopped.
 // It retries stream failures and returns on write failure or lease loss.
 func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec *dvr.Recording, prog *dvrProgress, log interface {
@@ -462,7 +501,6 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 }) error {
 	s := r.d.s
 	bg := context.WithoutCancel(ctx)
-	end := r.end
 	windowStart, _ := r.job.Window()
 	sessionID, variant, lastMap := "", "", ""
 	var lastSeq, lastSpan int64
@@ -481,6 +519,7 @@ func (r *dvrRecorder) pull(ctx context.Context, user *core.User, f *os.File, rec
 	defer closeSession()
 	for ctx.Err() == nil {
 		now := s.o.Now()
+		end := r.windowEnd()
 		if !now.Before(end) {
 			return nil
 		}
@@ -780,9 +819,9 @@ func (r *dvrRecorder) finish(ctx context.Context, rec dvr.Recording, prog dvrPro
 			status, reason = dvr.JobPartial, prog.lastErr
 		case prog.gaps > 0:
 			status, reason = dvr.JobPartial, "the stream dropped and was tuned again"
-		case r.stopRequested() && now.Before(r.job.Programme.End.Add(-time.Minute)):
+		case r.stopRequested() && now.Before(r.programmeEnd().Add(-time.Minute)):
 			status, reason = dvr.JobPartial, "stopped early"
-		case prog.capture.Coverage == 0 || prog.capture.Coverage+prog.capture.Target < r.job.Programme.End.Sub(r.job.Programme.Start):
+		case prog.capture.Coverage == 0 || prog.capture.Coverage+prog.capture.Target < r.programmeEnd().Sub(r.job.Programme.Start):
 			status, reason = dvr.JobPartial, "some of the programme was missed"
 			if prog.lastErr != "" {
 				reason = prog.lastErr

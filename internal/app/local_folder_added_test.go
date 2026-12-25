@@ -143,6 +143,9 @@ func TestLocalFolderAddedToRunningServer(t *testing.T) {
 		plays++
 		var doc media
 		code, raw := get("/video/:/transcode/universal/decision?path=" + url.QueryEscape("/library/metadata/"+f.key.String()) + "&session=play-" + strconv.Itoa(plays) + "&directPlay=1&directStream=1")
+		if bytes.Contains(raw, []byte("allowed folders")) {
+			t.Fatalf("the app is told why a file did not open: %s", raw)
+		}
 		if code != http.StatusOK || json.Unmarshal(raw, &doc) != nil || len(doc.MediaContainer.Metadata) == 0 ||
 			len(doc.MediaContainer.Metadata[0].Media) == 0 || len(doc.MediaContainer.Metadata[0].Media[0].Part) == 0 {
 			return false

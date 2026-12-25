@@ -4,7 +4,6 @@ import (
 	"context"
 	"hash/fnv"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -34,7 +33,7 @@ func (s *Server) appendVelaSessions(ctx context.Context, viewer *frontend.User, 
 		ps := row.Playback
 		if row.SessionID == "" || seen[row.SessionID] || ps == nil || ps.Client.Protocol != "vela" || ps.PreparedOnly ||
 			!frontend.SessionVisible(ps) || (!owner && ps.UserID != viewer.ID) ||
-			strings.HasPrefix(ps.ClientID, "channel-input/") || strings.HasPrefix(ps.Client.ClientID, "channel-input/") {
+			frontend.IsChannelInput(ps.ClientID) || frontend.IsChannelInput(ps.Client.ClientID) {
 			continue
 		}
 		seen[row.SessionID] = true

@@ -329,6 +329,7 @@ type Broker struct {
 	timelineDone     chan struct{}
 
 	previews            map[string]previewSession
+	storedIndexes       map[string]storedIndex // by playback, guarded by mu
 	shortMediaMu        sync.Mutex
 	shortMedia          map[string]shortMediaDelivery
 	endedPreviews       map[string]endedPreview
@@ -365,6 +366,7 @@ type Broker struct {
 	versionOffersShown   *lru.Cache[versionOfferScope, core.ReleaseVariant]
 	devices              map[deviceKey]frontend.SessionCapabilities
 	startupExpiryLogs    *lru.Cache[startupExpiryLogKey, struct{}] // guarded by mu
+	ownStartupFailures   map[ownStartupFailure]startupVideoFailure // guarded by mu
 	playCapsWriteMu      sync.Mutex
 	playCapsByDevice     map[deviceKey]rememberedPlayCaps
 	owners               *PlaybackOwners

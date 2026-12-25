@@ -245,6 +245,19 @@ func Client(cap Capability, timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, Transport: Transport(cap)}
 }
 
+// PatientClient is Client for a service that may say nothing for minutes before it
+// answers, as a model that thinks does. It asks the network now and then whether the
+// service is still there: a machine that is switched off or a line that is cut is
+// noticed within about two minutes.
+func PatientClient(cap Capability, timeout time.Duration) *http.Client {
+	tr := Transport(cap)
+	tr.DialContext = (&net.Dialer{Timeout: 30 * time.Second, KeepAliveConfig: net.KeepAliveConfig{
+		Enable: true, Idle: 30 * time.Second, Interval: 15 * time.Second, Count: 5,
+	}}).DialContext
+	tr.HTTP2 = &http.HTTP2Config{SendPingTimeout: 45 * time.Second, PingTimeout: 30 * time.Second}
+	return &http.Client{Timeout: timeout, Transport: tr}
+}
+
 // SnapshotClient is an HTTP client bound to p, for a check that must not
 // follow a policy saved later in the same process.
 func (p Policy) SnapshotClient(cap Capability, timeout time.Duration) *http.Client {

@@ -949,9 +949,7 @@ func cappedCollectionCount(c core.Collection, count int) int {
 }
 
 func (s *Service) excludeCollectionsByShareLabels(ctx context.Context, viewer *core.User, typ core.MediaType, collections []core.Collection) ([]core.Collection, error) {
-	policy, ok := s.d.Visibility.Policy.(interface {
-		CollectionsExcludedByShareLabels(context.Context, *core.User, core.MediaType, []int64) (map[int64]bool, error)
-	})
+	policy, ok := s.d.Visibility.Policy.(frontend.CollectionShareLabels)
 	if !ok || len(collections) == 0 {
 		return collections, nil
 	}

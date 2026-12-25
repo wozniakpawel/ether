@@ -201,6 +201,9 @@ type Deps struct {
 	OwnerConfigured        func(context.Context) bool
 	SeedInitialHome        func(context.Context) error
 	LocalOwnerConfigured   func(context.Context) bool
+	// OwnMedia reports what the server plays without any account: folders of
+	// the owner's and Live TV channels.
+	OwnMedia func(context.Context) OwnMedia
 	// Lifecycle backs pause, resume, sign-out, remove and merge for a
 	// viewer (satisfied by *auth.Service). Nil answers those routes 503.
 	Lifecycle        ViewerLifecycle

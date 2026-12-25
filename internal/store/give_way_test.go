@@ -94,3 +94,25 @@ func TestLongReadsTakeTurnsAndGiveWay(t *testing.T) {
 		next()
 	}
 }
+
+// A step of background work waits for clients, but it does not wait for ever.
+func TestGiveWayIsBounded(t *testing.T) {
+	db, _, err := OpenWith(t.Context(), Options{DataDir: t.TempDir(), Logger: storeLog()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	clients := NewCatalogueReadGate(db, db)
+	if err := GiveWay(t.Context(), db, time.Hour); err != nil {
+		t.Fatalf("without clients: %v", err)
+	}
+	defer clients.ClientRequest()()
+	if err := GiveWay(t.Context(), db, 2*giveWayPoll); err != nil {
+		t.Fatalf("beside a client: %v", err)
+	}
+	stopped, stop := context.WithCancel(t.Context())
+	stop()
+	if err := GiveWay(stopped, db, time.Hour); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a stop did not end the wait: %v", err)
+	}
+}

@@ -350,6 +350,9 @@ type JobQuery struct {
 	From, Until time.Time
 	Limit       int
 	After       *Job
+	// Returning adds one-offs from then on that were skipped because their
+	// programme had left the guide.
+	Returning time.Time
 }
 
 func (s *Store) Jobs(ctx context.Context, q JobQuery) ([]Job, error) {
@@ -378,7 +381,11 @@ func queryJobs(ctx context.Context, db interface {
 		}
 		where = append(where, "status IN ("+strings.Join(marks, ",")+")")
 	}
-	if !q.From.IsZero() {
+	switch {
+	case !q.From.IsZero() && !q.Returning.IsZero():
+		where = append(where, "(end_ms>? OR (rule_id='' AND status=? AND end_ms>?))")
+		args = append(args, q.From.UnixMilli(), string(JobSkipped), q.Returning.UnixMilli())
+	case !q.From.IsZero():
 		where, args = append(where, "end_ms>?"), append(args, q.From.UnixMilli())
 	}
 	if !q.Until.IsZero() {

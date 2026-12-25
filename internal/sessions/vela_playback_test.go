@@ -2,6 +2,7 @@ package sessions
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -197,7 +198,16 @@ func TestVelaPlaybackBrokerLifecycleUsesPublicAndSourceIDs(t *testing.T) {
 		}
 		expect("SessionStarted")
 		access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: "vela"}
-		if err := b.Report(ctx, access, opened.ID, frontend.Timeline{State: "playing", Position: time.Minute, Sequence: 1}); err != nil {
+		// The worker of the playback before may still be letting go of the owner's gate. A
+		// report is refused then before it has done anything, and the app sends the next one.
+		report := func() error {
+			return b.Report(ctx, access, opened.ID, frontend.Timeline{State: "playing", Position: time.Minute, Sequence: 1})
+		}
+		err = report()
+		for deadline := time.Now().Add(10 * time.Second); errors.Is(err, frontend.ErrSessionBusy) && time.Now().Before(deadline); err = report() {
+			time.Sleep(time.Millisecond)
+		}
+		if err != nil {
 			t.Fatal(err)
 		}
 		var timelineDone <-chan struct{}

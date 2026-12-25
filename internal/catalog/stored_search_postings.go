@@ -713,10 +713,14 @@ CREATE CONSTRAINT TRIGGER catalog_search_frequency_fold AFTER INSERT ON catalog_
 // sign of the count before and after each fold, and only a row whose count
 // is exactly zero is removed. The retired fold table stays, inert, so the
 // migration is additive for nodes still on the previous version.
-const postgresSearchFrequencyFoldSQL = `
+const postgresSearchFrequencyFoldSQL = postgresSearchWriterFoldGone + `
+CREATE INDEX IF NOT EXISTS catalog_search_frequency_delta_gram ON catalog_search_frequency_delta(gram);` + postgresSearchFoldFunctions
+
+const postgresSearchWriterFoldGone = `
 DROP TRIGGER IF EXISTS catalog_search_frequency_fold ON catalog_search_frequency_fold;
-DROP FUNCTION IF EXISTS ether_fold_stored_posting_frequency();
-CREATE INDEX IF NOT EXISTS catalog_search_frequency_delta_gram ON catalog_search_frequency_delta(gram);
+DROP FUNCTION IF EXISTS ether_fold_stored_posting_frequency();`
+
+const postgresSearchFoldFunctions = `
 CREATE OR REPLACE FUNCTION ether_queue_stored_posting_frequency() RETURNS void LANGUAGE plpgsql AS $$
 BEGIN
  PERFORM catalog_queue_commit(current_schema());

@@ -116,9 +116,32 @@ type writeGate struct {
 	walHolding   atomic.Bool
 	walEvents    atomic.Int64
 	walKick      chan struct{}
-	reclaiming   bool
+	// searchWritten tells the merging of search tables that a writer has finished. The
+	// merging sets it while it runs (KeepSearchMerged).
+	searchWritten atomic.Pointer[chan struct{}]
+	reclaiming    bool
+	// What a truncate would still have to write under the writer's turn
+	// (noteCheckpoint), guarded by mu: walCopied is how many frames of the WAL
+	// were in the database file at the last look, walUnsynced how many of them
+	// may not be on the disk, walTailRefusals how often in a row a truncate
+	// gave way to a commit that came after the copy, walTailSince since when,
+	// walTailLast the end of the last attempt or copy.
+	// walSalt tells one beginning of the WAL from the next.
+	// walWritten is the most that a truncate has written under a turn.
+	walCopied, walUnsynced, walTailRefusals int
+	walSinceSync                            int   // the part of walUnsynced copied since the last sync began (syncCopied)
+	walTailCopy                             bool  // a copy has carried the row on since the last attempt
+	walTailAllow                            int64 // what the last truncates have taught (truncatedWAL)
+	walReaderNext                           time.Time
+	walReaderPause                          time.Duration
+	walTailSince, walTailLast               time.Time
+	walSalt                                 [8]byte
+	synced                                  syncedFile
+	walWritten                              int64
 	// walReporter hears of holds a reader keeps going (SetWALHoldReporter).
-	walReporter  atomic.Pointer[func(WALHoldReport)]
+	walReporter atomic.Pointer[func(WALHoldReport)]
+	// watching reports whether somebody is watching something (SetViewers).
+	watching     atomic.Pointer[func() bool]
 	walLongReads map[chan struct{}]string // guarded by mu
 	walReadEnded time.Time                // when the last announced read ended, guarded by mu
 	// indexBuilds counts the index builds of online work (buildIndexTurn).
@@ -141,6 +164,12 @@ type writeGate struct {
 	bgHeld  chan struct{}
 	bgHolds int
 	bgWaits atomic.Int64
+	// giving is the holder's run when it gives way to saves
+	// (writer_give_way.go). gaveWay counts those that did since the log last
+	// said so. Guarded by mu.
+	giving        *givingTurn
+	gaveWay       int
+	gaveWayLogged time.Time
 }
 
 // queueWaitLocked is how long a new writer waits for the gate: the plain
@@ -578,6 +607,8 @@ type writerWaiter struct {
 	// idle is a background writer that the handoff passes over while a
 	// foreground writer waits (withSQLiteIdleWriter).
 	idle bool
+	// givesWay: this writer lets saves go first itself (writer_give_way.go).
+	givesWay bool
 	// origin is the census origin of a foreground writer, set only while a
 	// census runs (see census.go).
 	origin string
@@ -600,6 +631,9 @@ func (g *writeGate) tryAcquire() bool {
 	g.mu.Unlock()
 	if taken {
 		g.held(false)
+		g.mu.Lock()
+		g.holder = "wal truncate" // its only caller, all of it in this package
+		g.mu.Unlock()
 	}
 	return taken
 }
@@ -643,6 +677,7 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 		g.mu.Unlock()
 		g.held(chunk)
 		g.holdIndexBuild(ctx, lowPriority, indexBuild)
+		g.beginGivingTurn(ctx)
 		return nil
 	}
 	if ctx.Value(noSQLiteWriterWaitKey{}) != nil {
@@ -653,7 +688,7 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 	if lowPriority {
 		queue = &g.background
 	}
-	waiter := writerWaiter{ready: make(chan struct{}), idle: idle}
+	waiter := writerWaiter{ready: make(chan struct{}), idle: idle, givesWay: givesWay(ctx)}
 	if chunk {
 		waiter.held = make(chan struct{})
 	}
@@ -663,6 +698,7 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 		waiter.origin = censusOriginOf(ctx)
 	}
 	entry := queue.PushBack(waiter)
+	g.watchGivingTurnLocked()
 	prior, priorStart := g.holder, g.started
 	wait := g.queueWaitLocked()
 	behindBuild := g.holderIndexBuild
@@ -713,6 +749,7 @@ func (g *writeGate) acquire(ctx context.Context) (err error) {
 			}
 			g.held(chunk)
 			g.holdIndexBuild(ctx, lowPriority, indexBuild)
+			g.beginGivingTurn(ctx)
 			wait := time.Since(start)
 			args := []any{"wait", wait}
 			if prior != "" && !priorStart.IsZero() {
@@ -959,6 +996,7 @@ func (g *writeGate) releaseTurn(wake bool) {
 	}
 	g.holder, g.started, g.holderChunk, g.holderIndexBuild = "", time.Time{}, false, false
 	g.pausedUntil = time.Time{}
+	g.endGivingTurnLocked()
 	var report func()
 	if chunk || holding {
 		report = g.settleWALLocked(size, sizeErr, chunk)
@@ -973,6 +1011,12 @@ func (g *writeGate) releaseTurn(wake bool) {
 	}
 	if wake {
 		g.kickReclaim()
+	}
+	if written := g.searchWritten.Load(); written != nil {
+		select {
+		case *written <- struct{}{}:
+		default:
+		}
 	}
 	if started.IsZero() {
 		return

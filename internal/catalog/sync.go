@@ -320,6 +320,12 @@ func (c *Catalog) untilDue(ctx context.Context) time.Duration {
 	return min(c.refreshInterval(), max(time.Unix(n, 0).Add(c.refreshInterval()).Sub(c.now().Round(0)), 0))
 }
 
+// Synced reports whether a sync has ever finished here.
+func (c *Catalog) Synced(ctx context.Context) (synced bool, err error) {
+	err = c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_meta WHERE k='last_sync')`).Scan(&synced)
+	return synced, err
+}
+
 // Sync (re)builds the browsable set from TMDB discover. A second call while
 // one is running returns ErrSyncInProgress; use SyncProgress to poll.
 var ErrSyncInProgress = fmt.Errorf("catalog: sync already in progress")

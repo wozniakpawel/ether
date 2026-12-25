@@ -15,6 +15,7 @@ import { useLocale } from "../../i18n/react";
 import { errorMessage, isAbort } from "../../lib/api";
 import { formatNumber } from "../../lib/format";
 import {
+  hasListings,
   duration,
   tv,
   type ChannelSummary,
@@ -193,8 +194,8 @@ export function GuideAIReviewDrawer({
           proposal: valid ? old.proposal : undefined,
           applied: valid ? old.applied : false,
           matched: valid
-            ? (old.matched ?? (coverage?.get(channel.id)?.programmes ?? 0) > 0)
-            : (coverage?.get(channel.id)?.programmes ?? 0) > 0,
+            ? (old.matched ?? hasListings(coverage?.get(channel.id)))
+            : hasListings(coverage?.get(channel.id)),
         } as ReviewRow;
       });
     setRows(next);

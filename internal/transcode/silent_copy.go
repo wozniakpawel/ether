@@ -56,15 +56,12 @@ func (s *Session) reportSilentCopy() {
 // The run is replaced, not failed, so nothing else would log what ffmpeg said.
 func (s *Session) failCopyLocked(r *run, cause error, msg string) {
 	s.failErr = cause
-	s.log.Warn(msg, "run", r.seq, "segment", r.startSeg, "stderr", r.stderrTail())
-	s.notifyInputFailureLocked(r)
-}
-
-func (r *run) stderrTail() string {
-	if r.stderr == nil {
-		return ""
+	stderr := ""
+	if r.stderr != nil {
+		stderr = tail(logredact.Source(r.stderr.String()), 1500)
 	}
-	return tail(logredact.Source(r.stderr.String()), 1500)
+	s.log.Warn(msg, "run", r.seq, "segment", r.startSeg, "stderr", stderr)
+	s.notifyInputFailureLocked(r)
 }
 
 var errRejectedCopy = errors.New("ffmpeg could not convert the video packets for this player")
@@ -92,27 +89,5 @@ func (s *Session) reportRejectedCopyLocked(r *run) {
 	if v := r.spec.Info.Video(); v == nil || v.Codec != "hevc" {
 		return
 	}
-	if r.spec.stripsWithDoviRPU() {
-		s.stripDVUnits = true
-		s.log.Warn("copy rejects its video packets; stripping Dolby Vision with filter_units", "run", r.seq, "segment", r.startSeg, "stderr", r.stderrTail())
-		err := s.startRunForLocked(r.startSeg, r.spec.BigProbe, "Dolby Vision strip fallback")
-		if err == nil || errors.Is(err, errStartInterrupted) || errors.Is(err, errStartSuperseded) {
-			return
-		}
-		// The refused run is already stopped. Without a source change the
-		// waiting request would only see the start error.
-		s.log.Warn("could not start the Dolby Vision strip fallback", "segment", r.startSeg, "err", err)
-	}
 	s.failCopyLocked(r, &core.PlaybackFileError{Cause: errRejectedCopy}, "copy rejects its video packets; changing source")
-}
-
-// stripsWithDoviRPU reports whether the run strips Dolby Vision with dovi_rpu
-// and may be tried once more with filter_units. Only dovi_rpu removes the
-// Dolby Vision configuration record. FFmpeg's Matroska muxer writes that
-// record whenever it is present, so a Matroska copy changes source instead.
-// hevc_metadata reads every NAL as dovi_rpu does, so a copy that rebuilds its
-// parameter sets with it would be refused again.
-func (s runSpec) stripsWithDoviRPU() bool {
-	return s.Decision.VideoCopy && s.Decision.StripDolbyVision && !s.StripDVUnits &&
-		s.Decision.Container != ContainerMatroska && s.rebuildParameterSets() != "hevc_metadata"
 }

@@ -53,7 +53,7 @@ func (s *Service) redactAddonChannels(_ context.Context, channels []Channel) {
 		c := &channels[i]
 		// Channel snapshots share their nested inputs with request copies.
 		// Redaction owns its slice so an owner read cannot overwrite playback
-		// URLs/headers or turn a later health sweep into failed probes.
+		// URLs/headers.
 		c.StreamSources = slices.Clone(c.StreamSources)
 		c.ImportedInputs = nil
 		for j := range c.StreamSources {

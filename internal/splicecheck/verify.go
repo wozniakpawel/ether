@@ -12,6 +12,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 type packet struct {
@@ -38,7 +40,7 @@ type observation struct {
 }
 
 func invoke(ctx context.Context, bin string, args ...string) ([]byte, error) {
-	c := exec.CommandContext(ctx, bin, args...)
+	c := encguard.Guard(exec.CommandContext(ctx, bin, args...))
 	var errout bytes.Buffer
 	c.Stderr = &errout
 	b, e := c.Output()

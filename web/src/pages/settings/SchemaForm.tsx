@@ -59,6 +59,8 @@ export type FieldDef = { environmentLock?: string; visibleWhen?: FieldVisibility
       unit?: string;
       automaticValue?: number;
       automaticLabel?: string;
+      /** Shown in the empty field, which stands for zero. */
+      emptyLabel?: string;
     }
   | {
       key: string;
@@ -727,6 +729,24 @@ function SchemaFieldBody({
                 invalid={Boolean(resolvedError)}
                 onChange={onChange}
               />
+            ) : def.emptyLabel !== undefined ? (
+              <span className="flex items-center gap-2">
+                <Input
+                  id={id}
+                  type="number"
+                  inputMode="numeric"
+                  aria-invalid={resolvedError ? true : undefined}
+                  className="w-32 tabular-nums"
+                  value={Number(value ?? 0) || ""}
+                  placeholder={def.emptyLabel}
+                  min={def.min}
+                  max={def.max}
+                  step={def.step ?? 1}
+                  disabled={isDisabled}
+                  onChange={(e) => onChange(e.currentTarget.valueAsNumber || 0)}
+                />
+                {def.unit ? <span className="text-sm text-fg-muted">{def.unit}</span> : null}
+              </span>
             ) : (
               <span className="flex items-center gap-2">
                 <NumberInput

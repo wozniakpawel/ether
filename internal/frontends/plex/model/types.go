@@ -195,6 +195,11 @@ type Metadata struct {
 	element     string
 	alpha       bool
 	onDeck      bool
+	// LiveChannel, LiveStart and LiveEnd tell what a card of a Live TV row shows: the
+	// channel's ID, and from when to when its programme is on (Unix, 0 without a guide).
+	LiveChannel string `plex:"-"`
+	LiveStart   int64  `plex:"-"`
+	LiveEnd     int64  `plex:"-"`
 
 	// On Deck items lead with their sync flag and section (PMS).
 	AllowSync             *bool    `plex:"allowSync"`

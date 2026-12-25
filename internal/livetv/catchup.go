@@ -191,7 +191,7 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 	if err != nil {
 		return CatchUpInfo{}, err
 	}
-	if req.ProgrammeID == "" && (u.MaxContentRating != "" || policy.MaxRating != "") {
+	if req.ProgrammeID == "" && policy.needsProgramme(u) {
 		programmes, err := s.programmes(ctx, c, info.Start, info.End)
 		if err != nil {
 			return CatchUpInfo{}, err

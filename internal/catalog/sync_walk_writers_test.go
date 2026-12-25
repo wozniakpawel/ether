@@ -277,22 +277,23 @@ func TestVoteWalkBesideCatalogueWriters(t *testing.T) {
 
 	walkCtx, stats := store.WithQueryStats(resumed)
 	var storedTitles, flushes atomic.Int64
-	var maxPerTitle float64
-	var lastQueries int64
-	var lastStored int64
+	var maxPerTitle, maxShare float64
+	var lastQueries, lastStored, lastPieces int64
 	w := newSyncWriter(c)
 	w.onStored = func(core.Title) { storedTitles.Add(1) }
 	spec := c.voteWalk(false)
 	spec.hasExport = true
-	// Statements per stored title, batch by batch (the flush hook runs once
-	// a batch is stored and its resume point saved).
+	// Statements batch by batch (the flush hook runs once a batch is stored and
+	// its resume point saved), against what its titles and its pieces may cost.
 	walkErr := c.walkDiscover(walkCtx, spec, flushCounter{walkSink: w, flushed: func() {
 		flushes.Add(1)
-		q, n := stats.Queries(), storedTitles.Load()
+		q, n, pieces := stats.Queries(), storedTitles.Load(), stats.WriteTransactions()
 		if n > lastStored {
 			maxPerTitle = max(maxPerTitle, float64(q-lastQueries)/float64(n-lastStored))
+			most := walkStatementsPerTitle*(n-lastStored) + walkStatementsPerPiece*(pieces-lastPieces)
+			maxShare = max(maxShare, float64(q-lastQueries)/float64(most))
 		}
-		lastQueries, lastStored = q, n
+		lastQueries, lastStored, lastPieces = q, n, pieces
 	}})
 	close(done)
 	wg.Wait()
@@ -316,19 +317,24 @@ func TestVoteWalkBesideCatalogueWriters(t *testing.T) {
 	if !r.Passes["false/votes"] {
 		t.Fatalf("vote pass not recorded done: %+v", r)
 	}
-	t.Logf("pages=%d stored=%d flushes=%d statements/title max=%.1f total=%.1f local=%d detail=%d fixture_movies=%d",
-		pages, storedTitles.Load(), flushes.Load(), maxPerTitle, float64(stats.Queries())/float64(storedTitles.Load()),
+	t.Logf("pages=%d stored=%d flushes=%d pieces=%d share of the limit=%.2f statements/title max=%.1f total=%.1f local=%d detail=%d fixture_movies=%d",
+		pages, storedTitles.Load(), flushes.Load(), lastPieces, maxShare, maxPerTitle, float64(stats.Queries())/float64(storedTitles.Load()),
 		localWrites.Load(), detailWrites.Load(), stored)
 	// Each title costs the same few statements however large the catalogue
-	// is: a batch's statements are per title, never per stored row.
-	if maxPerTitle > walkStatementsPerTitle {
-		t.Fatalf("a batch ran %.1f statements per stored title, want at most %d", maxPerTitle, walkStatementsPerTitle)
+	// is: a batch's statements are per title and piece, never per stored row.
+	if maxShare > 1 {
+		t.Fatalf("a batch ran %.2f times the statements its titles and pieces may cost", maxShare)
 	}
 }
 
-// walkStatementsPerTitle is the ceiling on a sync batch's statements per
-// title. It is a constant: it does not depend on the catalogue's size.
-const walkStatementsPerTitle = 12
+// The ceiling on a sync batch's statements. Both are constants: they do not
+// depend on the catalogue's size. A batch is written in pieces, one transaction
+// each, and a machine where one takes long gets smaller ones (summaryPace). So
+// what a commit costs, about 70 statements on SQLite, counts for each piece.
+const (
+	walkStatementsPerTitle = 9
+	walkStatementsPerPiece = 75
+)
 
 func walkDetailMovie(id, round int64) core.Title {
 	return core.Title{Key: core.MovieKey(id), Type: core.TypeMovie, Title: fmt.Sprintf("Walk Starlight %d", id),

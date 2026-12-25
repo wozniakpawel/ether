@@ -57,3 +57,9 @@ it("refreshes the measured file size while upgrade work still defers the check",
     status.mockRestore();
   }
 });
+
+it("offers the move to PostgreSQL once an update has finished", async () => {
+  renderApp("/maintenance/database", { upgradingDatabase: true, upgradeProgress: true });
+  expect(await screen.findByRole("button", { name: "Move after the update" })).toBeDisabled();
+  expect(screen.queryByRole("button", { name: "Move to PostgreSQL" })).toBeNull();
+});

@@ -117,8 +117,8 @@ func releaseProbeContentKeys(rel core.Release, rawPayload []byte, contentIDOf fu
 		if cid := contentIDOf(rel.ID); cid != "" {
 			// resolver.ContentIDForRelease already returns a scoped key for
 			// episode-targeted packs (hex TargetReleaseID); only scope raw
-			// unscoped nzb:/pre: keys so episode keys are never double-hashed.
-			if strings.HasPrefix(cid, nzb.ContentIDPrefix) || strings.HasPrefix(cid, core.PreFetchContentIDPrefix) || strings.HasPrefix(cid, "bt:") {
+			// unscoped nzb:/upload: keys so episode keys are never double-hashed.
+			if strings.HasPrefix(cid, nzb.ContentIDPrefix) || strings.HasPrefix(cid, core.UploadContentIDPrefix) || strings.HasPrefix(cid, "bt:") {
 				add(rel.ScopedContentID(cid))
 			} else {
 				add(cid)
@@ -328,13 +328,13 @@ func verifiedReleaseProbeKeys(rel core.Release, keys []string, opened bool) []st
 		}
 		return nil
 	}
-	pre := rel.PreFetchContentID()
-	if !slices.Contains(keys, pre) {
+	upload := rel.UploadContentID()
+	if !slices.Contains(keys, upload) {
 		return keys
 	}
 	var verified []string
 	for _, key := range keys {
-		if key != pre {
+		if key != upload {
 			verified = append(verified, key)
 		}
 	}
@@ -928,14 +928,14 @@ func strongReleaseContentKeys(rel core.Release, rawPayload []byte, contentIDOf f
 	if vk := releaseProbeVaultKey(rel); vk != "" {
 		add(rel.ScopedContentID(string(vk)))
 	}
-	if rel.ContentID != "" && !strings.HasPrefix(rel.ContentID, core.PreFetchContentIDPrefix) {
+	if rel.ContentID != "" && !strings.HasPrefix(rel.ContentID, core.UploadContentIDPrefix) {
 		add(rel.ScopedContentID(rel.ContentID))
 	}
 	if rel.InfoHash != "" {
 		add(rel.ScopedContentID("bt:" + rel.InfoHash))
 	}
 	if contentIDOf != nil && rel.ID != "" && !hasReleaseProbeBinding(rel) && !rel.HasExplicitFileTarget() {
-		if cid := contentIDOf(rel.ID); cid != "" && !strings.HasPrefix(cid, core.PreFetchContentIDPrefix) {
+		if cid := contentIDOf(rel.ID); cid != "" && !strings.HasPrefix(cid, core.UploadContentIDPrefix) {
 			if strings.HasPrefix(cid, nzb.ContentIDPrefix) || strings.HasPrefix(cid, "bt:") {
 				add(rel.ScopedContentID(cid))
 			} else if !strings.HasPrefix(cid, "rel:") && !strings.HasPrefix(cid, "payload:") {

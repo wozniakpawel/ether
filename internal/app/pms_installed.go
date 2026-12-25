@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 var installedPMS = sync.OnceValue(pmsInstalled)
@@ -19,7 +21,7 @@ func pmsInstalled() bool {
 	run := func(name string, args ...string) bool {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		return exec.CommandContext(ctx, name, args...).Run() == nil
+		return encguard.Guard(exec.CommandContext(ctx, name, args...)).Run() == nil
 	}
 	switch runtime.GOOS {
 	case "windows":
@@ -53,7 +55,7 @@ func pmsInstalled() bool {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		status, _ := exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${Status}", "plexmediaserver").Output()
+		status, _ := encguard.Guard(exec.CommandContext(ctx, "dpkg-query", "-W", "-f=${Status}", "plexmediaserver")).Output()
 		return strings.TrimSpace(string(status)) == "install ok installed" || run("rpm", "-q", "plexmediaserver")
 	}
 	return false

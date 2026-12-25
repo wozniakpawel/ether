@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -207,6 +208,14 @@ func (m *Manager) speedEvidence(s *session, g *generation, now time.Time) (e pla
 
 const downFailoverHeadroom = 0.7
 const deadSourceReadTime = 8 * time.Second
+
+// ownFile reports a file from the owner's folders.
+func (g *generation) ownFile() bool { return strings.HasPrefix(g.releaseID(), "local:") }
+
+// waitsSilently reports a source whose reads can hang without an error.
+func (g *generation) waitsSilently() bool {
+	return g.ownFile() || g.res != nil && g.res.Release.Protocol == core.ProtocolUsenet
+}
 
 func (e playbackSpeedEvidence) sourceRate() float64 {
 	if e.hasDelivery {
@@ -596,8 +605,10 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	m.observeTimelineStall(s, now, g, evidence)
 	// A blocked read with no recent progress needs source recovery even
 	// while the player is consuming previously buffered media.
-	usenet := g.res != nil && g.res.Release.Protocol == core.ProtocolUsenet
-	if usenet && blocked >= deadSourceReadTime &&
+	// An own file waits like that on a drive or mount that hangs. A copy of the
+	// same size elsewhere can take over once it has delivered. A slow line to
+	// the viewer leaves no read waiting, so it never gets here.
+	if g.waitsSilently() && blocked >= deadSourceReadTime &&
 		!evidence.netProgress.After(now.Add(-deadSourceReadTime)) &&
 		!evidence.read.last.After(now.Add(-deadSourceReadTime)) {
 		m.recoverStalledRead(s, g, hls, seekSource, recovery, evidence.pending, now, realPlay)

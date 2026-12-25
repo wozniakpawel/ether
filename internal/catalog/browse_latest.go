@@ -51,12 +51,9 @@ func (c *Catalog) postgresMovieLabelSources(labels []string) (string, []any) {
 		CROSS JOIN LATERAL (SELECT key FROM catalog_titles
 			WHERE show_key>0 AND show_key=g.key AND type='movie' OFFSET 0) movie`
 
-	// A blank name is a fallback only while none of the labels is in use
-	// as a tag. An explicitly allowed blank name remains a name match.
 	nameValues := strings.Repeat("(CAST(? AS TEXT)),", len(labels)-1) + "(CAST(? AS TEXT))"
 	query := `WITH ` + allow.CTEs + `, latest_names AS (
 		SELECT name FROM (VALUES ` + nameValues + `) labels(name)
-		UNION SELECT ''::text WHERE NOT EXISTS (SELECT 1 FROM ` + allow.TagKeys + `)
 	), latest_grants AS (
 		` + grants + `
 	)`

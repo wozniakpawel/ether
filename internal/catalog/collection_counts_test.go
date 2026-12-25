@@ -169,10 +169,11 @@ func TestCollectionMemberLabelPresenceTracksLiveGrants(t *testing.T) {
 	}
 	check(map[int64]int{1: 1, 2: 1, 3: 0, 4: 1, 5: 0})
 	exec(`DELETE FROM catalog_owner_tags WHERE key=? AND tag='family'`, tagged)
-	// With the allow label no longer in use as a tag, unnamed titles pass.
-	check(map[int64]int{1: 1, 2: 1, 3: 0, 4: 1, 5: 1})
-	exec(`UPDATE catalog_titles SET collection_name='Another name' WHERE key=?`, tagged)
-	check(map[int64]int{1: 0, 2: 0, 3: 0, 4: 1, 5: 1})
+	// A title without a collection name doesn't carry the label, whether or
+	// not another title has it as a tag.
+	check(map[int64]int{1: 0, 2: 0, 3: 0, 4: 1, 5: 0})
+	exec(`UPDATE catalog_titles SET collection_name='Family' WHERE key=?`, tagged)
+	check(map[int64]int{1: 1, 2: 1, 3: 0, 4: 1, 5: 0})
 }
 
 func TestPostgresCollectionPresenceStopsAtFirstMember(t *testing.T) {

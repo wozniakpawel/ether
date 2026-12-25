@@ -209,6 +209,28 @@ func liveCategoryFilter(id, title string) model.GridChannelFilter {
 	return model.GridChannelFilter{Identifier: id, Key: liveProviderPath + "/lineups/dvr/channels?genre=" + url.QueryEscape(id), GenreRatingKey: "ether.category." + id, Title: title}
 }
 
+func (s *Server) liveGuideDayKey(viewer *frontend.User, now, dayStart time.Time) string {
+	raw, _ := json.Marshal(viewer)
+	return string(raw) + "|" + s.svc().liveTV.LineupChangedFor(viewer).String() + "|" + dayStart.Format("2006-01-02") + "|" + now.Location().String()
+}
+
+// builtLiveGuideDay returns today's snapshot if the guide was used already. It
+// never starts a build.
+func (s *Server) builtLiveGuideDay(viewer *frontend.User) *liveGuideDay {
+	if viewer == nil {
+		return nil
+	}
+	now := s.now()
+	dayStart, _, _ := liveGuideDayWindow(now)
+	key := s.liveGuideDayKey(viewer, now, dayStart)
+	s.liveGuideDay.mu.Lock()
+	defer s.liveGuideDay.mu.Unlock()
+	if entry := s.liveGuideDay.entries[viewer.ID]; entry.key == key {
+		return entry.snapshot
+	}
+	return nil
+}
+
 // liveGuideDaySnapshot derives category and genre channel memberships from the
 // full calendar day's guide window so guide tabs stay stable across the day.
 func (s *Server) liveGuideDaySnapshot(ctx context.Context, viewer *frontend.User) *liveGuideDay {
@@ -219,10 +241,9 @@ func (s *Server) liveGuideDaySnapshot(ctx context.Context, viewer *frontend.User
 	if viewer != nil {
 		id = viewer.ID
 	}
-	raw, _ := json.Marshal(viewer)
 	now := s.now()
 	dayStart, dayEnd, queryFrom := liveGuideDayWindow(now)
-	key := string(raw) + "|" + s.svc().liveTV.LineupChangedFor(viewer).String() + "|" + dayStart.Format("2006-01-02") + "|" + now.Location().String()
+	key := s.liveGuideDayKey(viewer, now, dayStart)
 
 	c := &s.liveGuideDay
 	c.mu.Lock()
@@ -271,6 +292,9 @@ func (s *Server) liveGuideDaySnapshot(ctx context.Context, viewer *frontend.User
 				workerCtx, cancel := context.WithTimeout(frontend.CarryQueryStats(s.ctx, ctx), 2*time.Minute)
 				defer cancel()
 				snapshot, err := s.buildLiveGuideDay(workerCtx, user, dayStart, dayEnd, queryFrom)
+				if err == nil {
+					s.saveLiveTabs(workerCtx, user, snapshot)
+				}
 				c.mu.Lock()
 				defer c.mu.Unlock()
 				c.building = false
@@ -470,46 +494,152 @@ func (s *Server) buildLiveGuideDay(ctx context.Context, viewer *frontend.User, d
 func (s *Server) liveGuideFilters(ctx context.Context, u *frontend.User) []model.GridChannelFilter {
 	out := []model.GridChannelFilter{}
 	claimed := map[string]bool{}
-	if g, ok := s.svc().liveTV.(frontend.LiveTVGroups); ok {
-		groups, err := g.Groups(ctx, u)
-		if err != nil {
-			s.log.Warn("live groups unavailable", "error", err)
+	saved, guide := s.savedLiveTabs(ctx, u)
+	day := s.builtLiveGuideDay(u)
+	if day == nil && saved == nil {
+		// Nobody has used the guide yet. The snapshot is built beside the
+		// answer and its tabs are saved for the next one.
+		if day = s.liveGuideDaySnapshot(ctx, u); day != nil {
+			saved, guide = s.savedLiveTabs(ctx, u)
 		}
-		for _, grp := range groups {
-			out = append(out, model.GridChannelFilter{Identifier: "guide-" + grp.ID, Key: liveProviderPath + "/guides/" + url.PathEscape(grp.ID) + "/channels", GenreRatingKey: "ether.guide." + grp.ID, Title: grp.Name})
-			if key := foldLiveGuideName(grp.Name); key != "" {
-				claimed[key] = true
+	}
+	groups, err := s.liveGuideGroups(ctx, u, saved, guide)
+	if err != nil {
+		s.log.Warn("live groups unavailable", "error", err)
+	}
+	for _, grp := range groups {
+		out = append(out, model.GridChannelFilter{Identifier: "guide-" + grp.ID, Key: liveProviderPath + "/guides/" + url.PathEscape(grp.ID) + "/channels", GenreRatingKey: "ether.guide." + grp.ID, Title: grp.Name})
+		if key := foldLiveGuideName(grp.Name); key != "" {
+			claimed[key] = true
+		}
+	}
+	var categories []liveTab
+	if day != nil {
+		categories = day.tabs()
+	} else if saved != nil {
+		categories = saved.Categories
+	}
+	genresAdded := 0
+	for _, tab := range categories {
+		key := foldLiveGuideName(tab.Title)
+		genre := strings.HasPrefix(tab.ID, "genre-")
+		if claimed[key] || genre && genresAdded >= liveGuideGenreCap {
+			continue
+		}
+		out = append(out, liveCategoryFilter(tab.ID, tab.Title))
+		if key != "" {
+			claimed[key] = true
+		}
+		if genre {
+			genresAdded++
+		}
+	}
+	return out
+}
+
+// liveGuideGroups lists the viewer's group tabs. guide says that the groups
+// follow what airs now, for which the whole TV guide would be read. The tabs
+// are the ones known from the last use of the guide then.
+func (s *Server) liveGuideGroups(ctx context.Context, u *frontend.User, saved *savedLiveTabs, guide bool) ([]frontend.LiveGroup, error) {
+	if !guide {
+		if g, ok := s.svc().liveTV.(frontend.LiveTVGroups); ok {
+			return g.Groups(ctx, u)
+		}
+		return nil, nil
+	}
+	if saved == nil {
+		return nil, nil
+	}
+	return s.svc().liveTV.(frontend.LiveGuideTabs).GroupsAmong(ctx, u, saved.Groups)
+}
+
+type liveTab struct {
+	ID    string `json:"id"`
+	Title string `json:"title"`
+}
+
+// tabs are the day's categories and genres in the order in which they are shown.
+func (d *liveGuideDay) tabs() []liveTab {
+	var out []liveTab
+	for _, f := range liveCategoryGuideFilters() {
+		if d.categoryCounts[f.Identifier] >= liveGuideMinCategoryChannels {
+			out = append(out, liveTab{f.Identifier, f.Title})
+		}
+	}
+	for _, g := range d.genres {
+		out = append(out, liveTab{g.id, g.title})
+	}
+	return out
+}
+
+// savedLiveTabs are a viewer's guide tabs from the last use of the guide. They
+// survive a restart, so the first question of the app needs no TV guide.
+type savedLiveTabs struct {
+	Groups     []string  `json:"groups,omitempty"`
+	Categories []liveTab `json:"categories,omitempty"`
+}
+
+const liveTabsStore = "plex-live-tabs"
+
+// liveTabLimits is the store's key: tabs that were saved under other limits are
+// never used.
+func (s *Server) liveTabLimits(ctx context.Context, u *frontend.User) (key string, guide bool) {
+	tabs, ok := s.svc().liveTV.(frontend.LiveGuideTabs)
+	if !ok || u == nil {
+		return "", false
+	}
+	limits, guide, err := tabs.GuideTabLimits(ctx, u)
+	if err != nil {
+		return "", false
+	}
+	return "1\n" + limits, guide
+}
+
+func (s *Server) savedLiveTabs(ctx context.Context, u *frontend.User) (saved *savedLiveTabs, guide bool) {
+	key, guide := s.liveTabLimits(ctx, u)
+	if key == "" || s.getHost().PersonalHomes == nil {
+		return nil, false
+	}
+	body, err := s.getHost().PersonalHomes.LoadPersonalHome(ctx, liveTabsStore, u.ID, key)
+	if err != nil || len(body) == 0 {
+		return nil, guide
+	}
+	var tabs savedLiveTabs
+	if json.Unmarshal(body, &tabs) != nil {
+		return nil, guide
+	}
+	return &tabs, guide
+}
+
+// saveLiveTabs keeps the tabs of a snapshot that was just built. A group stays
+// once it had something for this viewer: what airs changes by the hour.
+func (s *Server) saveLiveTabs(ctx context.Context, u *frontend.User, day *liveGuideDay) {
+	key, guide := s.liveTabLimits(ctx, u)
+	if key == "" || s.getHost().PersonalHomes == nil {
+		return
+	}
+	tabs := savedLiveTabs{Categories: day.tabs()}
+	if guide {
+		if before, _ := s.savedLiveTabs(ctx, u); before != nil {
+			tabs.Groups = before.Groups
+		}
+		if g, ok := s.svc().liveTV.(frontend.LiveTVGroups); ok {
+			groups, err := g.Groups(ctx, u)
+			if err != nil {
+				return
+			}
+			for _, group := range groups {
+				if !slices.Contains(tabs.Groups, group.ID) {
+					tabs.Groups = append(tabs.Groups, group.ID)
+				}
 			}
 		}
 	}
-	day := s.liveGuideDaySnapshot(ctx, u)
-	if day == nil {
-		return out
+	body, err := json.Marshal(tabs)
+	if err == nil {
+		err = s.getHost().PersonalHomes.SavePersonalHome(ctx, liveTabsStore, u.ID, key, body)
 	}
-	for _, f := range liveCategoryGuideFilters() {
-		key := foldLiveGuideName(f.Title)
-		if claimed[key] || day.categoryCounts[f.Identifier] < liveGuideMinCategoryChannels {
-			continue
-		}
-		out = append(out, f)
-		if key != "" {
-			claimed[key] = true
-		}
+	if err != nil {
+		s.log.Debug("guide tabs not saved", "error", err)
 	}
-	genresAdded := 0
-	for _, g := range day.genres {
-		if genresAdded >= liveGuideGenreCap {
-			break
-		}
-		key := foldLiveGuideName(g.title)
-		if claimed[key] {
-			continue
-		}
-		out = append(out, liveCategoryFilter(g.id, g.title))
-		if key != "" {
-			claimed[key] = true
-		}
-		genresAdded++
-	}
-	return out
 }

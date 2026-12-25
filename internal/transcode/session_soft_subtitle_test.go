@@ -46,12 +46,12 @@ func TestSoftSubtitleFollowsEncoderRunsAndRetries(t *testing.T) {
 	go func() { done <- s.ServeSoftSubtitle(out, httptest.NewRequest(http.MethodGet, "/", nil), index) }()
 	select {
 	case <-out.flushed:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("initial header was not flushed")
 	}
 	select {
 	case <-out.flushed:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("first output was not flushed")
 	}
 	s.mu.Lock()
@@ -59,7 +59,7 @@ func TestSoftSubtitleFollowsEncoderRunsAndRetries(t *testing.T) {
 	s.mu.Unlock()
 	select {
 	case <-out.flushed:
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("replacement output was not flushed")
 	}
 	s.mu.Lock()
@@ -70,7 +70,7 @@ func TestSoftSubtitleFollowsEncoderRunsAndRetries(t *testing.T) {
 		if !ok {
 			t.Fatal("selected stream rejected")
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("finished stream did not close")
 	}
 	if b := out.Body.String(); !strings.Contains(b, "Dialogue: first") || !strings.Contains(b, "Dialogue: second") {

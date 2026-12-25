@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
+	"net/netip"
 	"net/url"
 	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -65,18 +69,76 @@ func (m *Manager) ResolvePluginFolderFile(ctx context.Context, plugin, ref strin
 var errPluginNZB = fmt.Errorf("indexer NZB unavailable: %w", core.ErrSourceUnavailable)
 
 // IsIndexerHost is evaluated against the current configuration on every call.
-func (m *Manager) IsIndexerHost(host string) bool {
+// An empty port stands for every one.
+func (m *Manager) IsIndexerHost(host, port string) bool {
 	for _, c := range m.Clients() {
 		cfg := c.Config()
 		if cfg.IsAddon() || cfg.IsStremio() {
 			continue
 		}
-		u, err := url.Parse(cfg.URL)
-		if err == nil && strings.EqualFold(strings.TrimSuffix(u.Hostname(), "."), strings.TrimSuffix(host, ".")) {
+		if ServesAt(cfg.URL, host, port) {
 			return true
 		}
 	}
 	return false
+}
+
+// ServesAt reports whether host and port belong to the service at rawURL. A machine
+// of the owner's network can run other services, so there the port decides. A
+// public service is refused at each port it may answer at too: all of them, or
+// with a port of its own that one and the web's.
+func ServesAt(rawURL, host, port string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	name, public := hostIdentity(u.Hostname())
+	if other, _ := hostIdentity(host); oddAddress(other) {
+		return true // it could be anywhere
+	} else if name != other {
+		return false
+	}
+	web := func(port int) bool { return port == 80 || port == 443 }
+	// "080" and "http" are port 80 as well.
+	own, err := net.LookupPort("tcp", safefetch.URLPort(u))
+	asked, askedErr := net.LookupPort("tcp", port)
+	if err != nil || askedErr != nil || port == "" {
+		return true
+	}
+	return asked == own || web(asked) && (web(own) || public) || web(own) && public
+}
+
+// hostIdentity is a host as compared: without case, a final dot or an IPv6 cover,
+// with one name for this machine.
+func hostIdentity(host string) (name string, public bool) {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap().WithZone("")
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			return "localhost", false
+		}
+		return ip.String(), safefetch.IsPublicIP(ip)
+	}
+	if strings.HasSuffix(host, ".localhost") {
+		return "localhost", false
+	}
+	return host, safefetch.IsPublicDNSName(host)
+}
+
+// oddAddress reports an IPv4 address in another spelling, which some systems
+// still accept: 127.1, 2130706433 or 0x7f.0.0.1.
+func oddAddress(host string) bool {
+	if _, err := netip.ParseAddr(host); err == nil {
+		return false
+	}
+	parts := strings.Split(host, ".")
+	return len(parts) <= 4 && !slices.ContainsFunc(parts, func(part string) bool {
+		digits, set := part, "0123456789"
+		if hex, ok := strings.CutPrefix(part, "0x"); ok {
+			digits, set = hex, "0123456789abcdef"
+		}
+		return part == "" || strings.Trim(digits, set) != ""
+	})
 }
 
 type pluginNZBContextKey struct{}

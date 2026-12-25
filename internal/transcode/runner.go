@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/hoststat"
 )
 
@@ -27,6 +28,7 @@ type Command struct {
 	Background          bool
 	PreviewPriority     bool
 	channelWork         bool // charged by the channel ledger, not as on-demand work
+	measuring           bool // measures this server; nobody's film waits for it
 	hardwareLoad        hardwareLoad
 	hardwareDevice      string
 	hardwareTry         bool      // refused at once when there is no room
@@ -122,16 +124,17 @@ func (ExecRunner) Start(c Command) (Process, error) {
 	}
 	hideWindow(cmd)
 	var releaseMemory func()
-	if hoststat.SmallMemoryHost() && softwareEncode(c) {
+	if hoststat.SmallMemoryHost() && softwareVideoEncode(c) {
 		var admitted bool
-		releaseMemory, admitted = hoststat.ReserveSoftwareEncoderMemory()
+		releaseMemory, admitted = hoststat.ReserveSoftwareEncoderMemory(c.measuring)
 		if !admitted {
 			control.Close()
 			lifetime.Close()
 			return nil, errSoftwareEncoderBusy
 		}
 	}
-	if err := cmd.Start(); err != nil {
+	wait, err := encguard.Start(context.Background(), cmd)
+	if err != nil {
 		control.Close()
 		lifetime.Close()
 		if releaseMemory != nil {
@@ -151,7 +154,7 @@ func (ExecRunner) Start(c Command) (Process, error) {
 		}
 	}()
 	go func() {
-		p.err = cmd.Wait()
+		p.state, p.err = wait()
 		if releaseMemory != nil {
 			releaseMemory()
 		}
@@ -200,6 +203,7 @@ type execProcess struct {
 	lifetime *os.File
 	pid      int
 	done     chan struct{}
+	state    *os.ProcessState // nil if the guardian could not end yet
 	err      error
 	stopOnce sync.Once
 	mu       sync.Mutex
@@ -219,7 +223,7 @@ func (p *execProcess) PID() int { return p.pid }
 func (p *execProcess) CPUTime() (user, system time.Duration) {
 	select {
 	case <-p.done:
-		if state := p.cmd.ProcessState; state != nil {
+		if state := p.state; state != nil {
 			return state.UserTime(), state.SystemTime()
 		}
 	default:

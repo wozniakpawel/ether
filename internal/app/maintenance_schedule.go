@@ -21,7 +21,22 @@ import (
 )
 
 const maintenancePoll = 5 * time.Second
-const retentionRunLimit = 15 * time.Minute
+
+// A scheduled retention run may take retentionRunLimit however late it began, and
+// up to retentionRunMost while the window is open: an update can leave millions of
+// rows to delete. What is left goes the next night.
+const (
+	retentionRunLimit = 15 * time.Minute
+	retentionRunMost  = time.Hour
+)
+
+func retentionLimit(now time.Time, cfg config.Updates) time.Duration {
+	limit := retentionRunLimit
+	if end := updater.MaintenanceWindowClose(now, cfg); !end.IsZero() {
+		limit = max(limit, min(end.Sub(now), retentionRunMost))
+	}
+	return limit
+}
 
 func init() {
 	store.Register("maintenance", 1, `
@@ -173,9 +188,8 @@ func (a *App) maintainDatabase(ctx context.Context) error {
 		return errIntegrityBusy
 	}
 	defer a.integrityChecking.Store(false)
-	if a.maybeAutoCompact(ctx) {
-		return errCompactionDeferred
-	}
+	// Whether or not a write ends the rewrite, the statistics are still due.
+	a.maybeAutoCompact(ctx)
 	if err := store.Upkeep(ctx, store.BackgroundDB(a.db)); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -400,13 +414,29 @@ func (a *App) runMaintenance(ctx context.Context) {
 	ticker := time.NewTicker(maintenancePoll)
 	defer ticker.Stop()
 	quietest := math.MaxInt
+	// What somebody asks for in the console runs at once. What is due by
+	// itself, the catalogue sync first of all, begins after the copy from
+	// before an upgrade.
+	copying := store.UpgradeSnapshotGone(ctx, a.db)
+	select {
+	case <-copying:
+		copying = nil
+	default:
+	}
 	for ctx.Err() == nil {
-		if err := a.maintenancePass(ctx, &quietest); err != nil && ctx.Err() == nil {
-			a.log.Warn("scheduled maintenance", "err", err)
+		c.mu.Lock()
+		requested := c.request != nil
+		c.mu.Unlock()
+		if copying == nil || requested {
+			if err := a.maintenancePass(ctx, &quietest); err != nil && ctx.Err() == nil {
+				a.log.Warn("scheduled maintenance", "err", err)
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return
+		case <-copying:
+			copying = nil
 		case <-wake:
 		case <-ticker.C:
 		}
@@ -527,7 +557,7 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	var work context.Context
 	var cancel context.CancelFunc
 	if finishRetention {
-		work, cancel = context.WithTimeout(ctx, retentionRunLimit)
+		work, cancel = context.WithTimeout(ctx, retentionLimit(time.Now(), cfg))
 	} else {
 		work, cancel = context.WithCancel(ctx)
 	}
@@ -557,6 +587,9 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	run := task.run
 	if task.id == "catalogue" {
 		run = func(ctx context.Context) error {
+			if a.firstSyncRuns.Load() {
+				return errNothingDue
+			}
 			return a.catalog.MaintainWithRetry(ctx, now.Add(maintenanceFailureDelay))
 		}
 	}
@@ -586,17 +619,6 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	}
 	if errors.Is(runErr, errIntegrityDeferred) || errors.Is(runErr, backup.ErrScheduledDeferred) {
 		return nil
-	}
-	if errors.Is(runErr, errCompactionDeferred) {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		next := now.Add(task.interval)
-		cfg := a.cfg.Read().Updates
-		if end := updater.MaintenanceWindowClose(now, cfg); !end.IsZero() {
-			next = nextMaintenanceOpening(end.Add(time.Second), cfg)
-		}
-		return a.saveMaintenance(ctx, task.id, valueTime(row.LastRun), next, "", nil)
 	}
 	if finishRetention && ctx.Err() == nil && errors.Is(workErr, context.DeadlineExceeded) {
 		runErr = errors.Join(runErr, workErr)

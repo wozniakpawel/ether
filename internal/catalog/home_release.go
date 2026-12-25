@@ -380,12 +380,14 @@ func (c *Catalog) hydrateSearchMovieDetails(ctx context.Context, key string, id 
 // awaitSearchMovieDetails is the release check for a search whose response
 // waits for the provider (providerAwaited). TMDB's answer is bounded by the
 // provider request allowance, as every search lookup is; once TMDB has
-// answered, the check waits for the title's commit however long the server
-// takes, because the release gate reads the stored dates.
+// answered, the check waits for the title's commit, because the release gate
+// reads the stored dates, but no longer than searchPatience.
 func (c *Catalog) awaitSearchMovieDetails(ctx context.Context, key string, id int64) error {
+	patience := time.NewTimer(searchPatience(ctx))
+	defer patience.Stop()
 	answered := make(chan struct{})
 	var once sync.Once
-	h := c.startHydration(ctx, key, true, true, nil, func(ctx context.Context) (any, error) {
+	h := c.startHydration(ctx, key, true, true, patience.C, func(ctx context.Context) (any, error) {
 		return nil, c.fetchMovieDetailsThen(ctx, id, func() { once.Do(func() { close(answered) }) })
 	})
 	if h == nil {
@@ -403,6 +405,8 @@ func (c *Catalog) awaitSearchMovieDetails(ctx context.Context, key string, id in
 				return nil
 			}
 			return h.err
+		case <-patience.C:
+			return errHydrating
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -422,6 +426,8 @@ func (c *Catalog) awaitSearchMovieDetails(ctx context.Context, key string, id in
 		}
 		return h.err
 	case <-provider.C:
+		return errHydrating
+	case <-patience.C:
 		return errHydrating
 	case <-ctx.Done():
 		return ctx.Err()

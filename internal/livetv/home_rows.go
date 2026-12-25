@@ -25,7 +25,9 @@ type homeAiring struct {
 }
 
 // HomeLiveRows reads the shortlists produced by the availability worker.
-// Membership is rechecked against the current airing and viewer policy.
+// Membership is rechecked against the current airing and viewer policy. When a
+// programme they name is over, the rows are reported as pending while the next
+// shortlist is made.
 func (s *Service) HomeLiveRows(ctx context.Context, u *core.User, now, until time.Time, limit int, kinds ...string) (map[string]HomeLiveRow, error) {
 	limit = min(max(limit, 1), homeChannelLimit)
 	snapshot, err := s.homeAvailability(ctx, u)
@@ -85,9 +87,11 @@ func (s *Service) HomeLiveRows(ctx context.Context, u *core.User, now, until tim
 			current[p.ChannelID] = p.Start
 		}
 	}
+	over := false
 	appendChannel := func(kind, id string, start time.Time) {
 		nowStart, ok := current[id]
 		if _, allowed := channels[id]; !allowed || !ok || !start.IsZero() && !nowStart.Equal(start) {
+			over = over || allowed && !start.IsZero()
 			return
 		}
 		row := out[kind]
@@ -108,6 +112,9 @@ func (s *Service) HomeLiveRows(ctx context.Context, u *core.User, now, until tim
 		for _, a := range row[:min(limit, len(row))] {
 			appendChannel(kind, a.channel, a.start)
 		}
+	}
+	if over && s.selectionPending(ctx, u, snapshot.liveRowsRevision) {
+		core.ReportHomeWorkPending(ctx)
 	}
 	if wanted(core.LiveHomeForYou) && !snapshot.liveHistory && len(out[core.LiveHomeTrending].Channels) > 0 {
 		row := out[core.LiveHomeTrending]
@@ -137,8 +144,9 @@ func (s *Service) favoriteHomeIDs(ctx context.Context, u *core.User) ([]string, 
 
 // Live home ranking runs on the availability worker. It uses only the current
 // programme from each channel and local, already matched metadata.
-func (s *Service) rankLiveHome(ctx context.Context, u *core.User, channels []Channel, now time.Time) (map[string][]homeAiring, bool, error) {
+func (s *Service) rankLiveHome(ctx context.Context, u *core.User, channels []Channel, now time.Time, stage func(string)) (map[string][]homeAiring, bool, error) {
 	personal, genres, trending := s.liveHomeScores(ctx, u.ID, now)
+	stage("watched")
 	active := s.activeWatchedChannels()
 	rows := make(map[string][]homeAiring)
 	add := func(kind string, p Programme, score float64) {
@@ -167,7 +175,9 @@ func (s *Service) rankLiveHome(ctx context.Context, u *core.User, channels []Cha
 			delete(programmes, i)
 		}
 	}
+	stage("airings")
 	metadata := s.liveHomeMetadata(ctx, programmes, len(channels))
+	stage("titles")
 	for index, c := range channels {
 		p, ok := programmes[index]
 		if !ok {

@@ -324,6 +324,22 @@ func ReportHomeWorkPending(ctx context.Context) {
 	}
 }
 
+type homeWorkLaterKey struct{}
+
+// WithHomeWorkLater observes ReportHomeWorkLater.
+func WithHomeWorkLater(ctx context.Context, later func()) context.Context {
+	return context.WithValue(ctx, homeWorkLaterKey{}, later)
+}
+
+// ReportHomeWorkLater is ReportHomeWorkPending for a page that has its rows, if not
+// the last ones: the work takes far longer than anybody waits for a page.
+func ReportHomeWorkLater(ctx context.Context) {
+	if later, ok := ctx.Value(homeWorkLaterKey{}).(func()); ok {
+		later()
+	}
+	ReportHomeWorkPending(ctx)
+}
+
 type menuChoicesKey struct{}
 
 // WithMenuChoices marks a release-choice read for a positional (Plex)

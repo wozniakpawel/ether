@@ -13,11 +13,26 @@ import (
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
-const optionalVideoCopyBudget = 200 * time.Millisecond
+const (
+	optionalVideoCopyBudget = 200 * time.Millisecond
+	// videoCopyBudget is for a source that would not play, or not in real
+	// time, as it is.
+	videoCopyBudget = 3 * time.Second
+)
+
+// toneMapsOnProcessor reports that no graphics card takes the HDR out of this
+// 4K film. That can be slower than the film: a server with two cores needed 6
+// seconds for the first piece and 23 for a later one.
+func (m *Manager) toneMapsOnProcessor(info core.MediaInfo, d core.Decision) bool {
+	tc, ok := m.deps.Transcoder.(interface {
+		ToneMapsOnProcessor(core.MediaInfo, core.Decision) bool
+	})
+	return ok && tc.ToneMapsOnProcessor(info, d)
+}
 
 // preferVideoCopy gives a fast compatible alternative a chance to avoid a
-// video encode. A source that cannot use an encoder still needs the full
-// alternate budget to find a playable copy.
+// video encode. A source that cannot use an encoder, or only the processor for
+// 4K HDR, still needs the full alternate budget to find a playable copy.
 func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.QualityProfile, primary *generation, tried []string) *generation {
 	videoOff := m.videoOff(s.caps)
 	// A disc open keeps the authored disc it resolved. A video file that copies
@@ -105,11 +120,16 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 	}
 
 	budget := optionalVideoCopyBudget
-	if !canUseEncoder {
-		budget = 3 * time.Second
-	} else if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= 2*budget {
+	if !canUseEncoder || avoidToneMapping && m.toneMapsOnProcessor(info, d) {
+		budget = videoCopyBudget
+	}
+	if deadline, ok := ctx.Deadline(); ok && canUseEncoder {
 		// Leave time for the primary's own admission near the flight deadline.
-		return nil
+		left := time.Until(deadline)
+		if left <= 2*optionalVideoCopyBudget {
+			return nil
+		}
+		budget = min(budget, left/2)
 	}
 	ctx, cancel := context.WithTimeout(withDeferredGenerationFills(ctx), budget)
 	defer cancel()

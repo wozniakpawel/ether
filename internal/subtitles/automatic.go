@@ -35,7 +35,10 @@ type AutomaticPlayback struct {
 	Release                    string
 	// Foreground marks a play response that waits for the lookup. The queue
 	// and the decision of one Play share a single allowance per lookup.
-	Foreground bool
+	Foreground  bool
+	RequestedAt time.Time // when that Play arrived
+	// Searching reports when the search that a Play waits for has begun.
+	Searching func(began time.Time)
 }
 
 // NeededAutomaticLanguages is conservative when playback or language evidence is
@@ -281,7 +284,16 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		return err
 	}
 	var spent bool
-	var failed error
+	var failed []error
+	// A play that changes after a file failed leaves the row as that failure
+	// does: "cancelled" on a spent row would close the title for good.
+	cancelled := func() {
+		if len(failed) != 0 {
+			s.settleAutomaticDownload(ctx, budget, attempt, settledFailure(failed))
+			return
+		}
+		finish("cancelled")
+	}
 	// One reservation covers the attempt. A file that cannot be fetched or read
 	// gives way to the next match, so one bad file does not leave the viewer
 	// without a subtitle that another provider has.
@@ -295,11 +307,11 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		}
 		current, err := target.Current(ctx)
 		if err != nil {
-			finish("cancelled")
+			cancelled()
 			return err
 		}
 		if !sameAutomaticPlayback(p, current) || !slices.Contains(NeededAutomaticLanguages(current), lang) {
-			finish("cancelled")
+			cancelled()
 			return core.ErrSourceChanged
 		}
 		id := cacheID(p.Title, chosen.languageMatch.actual, chosen.FileID)
@@ -321,7 +333,7 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 			}
 			if err != nil {
 				s.warnAutomaticFailure(p.Viewer, p.Title.Key, lang, chosen, err)
-				failed = errors.Join(failed, err)
+				failed = append(failed, err)
 				if ctx.Err() != nil {
 					break
 				}
@@ -341,18 +353,37 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		finish("attached")
 		return nil
 	}
-	switch {
-	case failed == nil:
+	if len(failed) == 0 {
 		finish("no_match")
 		if target.NoMatch != nil {
 			target.NoMatch(lang)
 		}
-	case errors.Is(failed, ErrQuota):
-		finish("quota")
-	default:
-		finish("error")
+		return nil
 	}
-	return failed
+	s.settleAutomaticDownload(ctx, budget, attempt, settledFailure(failed))
+	return errors.Join(failed...)
+}
+
+// settledFailure picks, of the files one attempt asked for in vain, the failure
+// its row records. An unknown outcome may have counted a file, so it comes
+// before a refusal, and a refusal before a service that was resting and not asked.
+func settledFailure(failed []error) error {
+	var counted, unasked error
+	for _, err := range failed {
+		var refused *refusedError
+		switch {
+		case !errors.As(err, &refused):
+			return err
+		case refused.unasked && unasked == nil:
+			unasked = err
+		case !refused.unasked && counted == nil:
+			counted = err
+		}
+	}
+	if counted != nil {
+		return counted
+	}
+	return unasked
 }
 
 // maxAutomaticFiles bounds the files one attempt asks for.
@@ -412,6 +443,20 @@ func (s *Service) FileMatchTrack(ctx context.Context, budget *AutomaticBudget, p
 		return core.StreamInfo{}, false
 	}
 	return sidecarStream(0, sel.languageOr(lang), sel), true
+}
+
+// settleAutomaticDownload records why a download brought no file. The request is
+// counted already (Spend), so a refusal that can't be stored costs a try, never
+// allows one.
+func (s *Service) settleAutomaticDownload(ctx context.Context, budget *AutomaticBudget, a AutomaticAttempt, err error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), automaticStatusTimeout)
+	defer cancel()
+	var refused *refusedError
+	if errors.As(err, &refused) {
+		_ = budget.refused(ctx, a, refused, s.now())
+		return
+	}
+	_ = budget.Finish(ctx, a, "error")
 }
 
 // recordAutomaticSelection indexes a cached automatic match for the release it

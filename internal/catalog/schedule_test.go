@@ -26,7 +26,7 @@ func TestRunResumesRecordedSchedule(t *testing.T) {
 	t.Cleanup(func() { db.Close() })
 	client := tmdb.New("testkey", slog.Default(), tmdb.WithBaseURL(srv.URL), tmdb.WithCacheTTL(0))
 	t.Cleanup(client.Close)
-	cfg := config.Catalog{Language: "en-US", Region: "US", MinPopularity: 5, MinVotes: 100, RefreshInterval: config.Duration(2 * time.Second)}
+	cfg := config.Catalog{Language: "en-US", Region: "US", MinPopularity: 5, MinVotes: 100, RefreshInterval: config.Duration(time.Hour)}
 	open := func() *catalog.Catalog {
 		c, err := catalog.New(db, client, cfg, slog.Default(), catalog.WithResumeSchedule())
 		if err != nil {
@@ -57,13 +57,21 @@ func TestRunResumesRecordedSchedule(t *testing.T) {
 	// Leadership moves: the next leader does not sync straight away...
 	next := open()
 	stop = run(next)
-	defer stop()
 	time.Sleep(300 * time.Millisecond)
-	if started(next) {
+	early := started(next)
+	stop()
+	if early {
 		t.Fatal("new leader synced immediately despite a recent cluster-wide sync")
 	}
-	// ...but does once the interval since the recorded sync has passed.
-	deadline = time.Now().Add(5 * time.Second)
+	// ...but does once the interval since the recorded sync has passed: here
+	// in two seconds.
+	if _, err := db.Exec(`UPDATE catalog_meta SET v=? WHERE k='last_sync'`, strconv.FormatInt(time.Now().Add(2*time.Second-time.Hour).Unix(), 10)); err != nil {
+		t.Fatal(err)
+	}
+	next = open()
+	stop = run(next)
+	defer stop()
+	deadline = time.Now().Add(30 * time.Second)
 	for !started(next) {
 		if time.Now().After(deadline) {
 			t.Fatal("new leader never synced after the interval")

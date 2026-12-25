@@ -703,11 +703,36 @@ func TestPluginHTTPFetchRefusesConfiguredIndexer(t *testing.T) {
 		}, Body: io.NopCloser(strings.NewReader(""))}, nil
 	})
 	env, _, h := setupFetchManyTestHost(t, []string{"indexer.example.test", "redirect.example.test"}, rt)
-	env.m.deps.IsIndexerHost = func(host string) bool { return host == "indexer.example.test" }
+	env.m.deps.IsIndexerHost = func(host, _ string) bool { return host == "indexer.example.test" }
 	for _, rawURL := range []string{"https://indexer.example.test/api?t=get", "https://redirect.example.test/redirect"} {
 		_, err := h.HTTPFetch(t.Context(), FetchRequest{URL: rawURL})
 		if !errors.Is(err, ErrPermissionDenied) || !strings.Contains(err.Error(), "nzb_request") {
 			t.Fatalf("want permission error with NZB request guidance, got %v", err)
+		}
+	}
+}
+
+// Another service on the indexer's machine is reached, the indexer isn't, also
+// not by a redirect from there.
+func TestPluginHTTPFetchReachesAnotherPortOfTheIndexersMachine(t *testing.T) {
+	rt := dataRoundTripper(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Port() == "9696" {
+			t.Error("plugin crossed configured indexer guard")
+			return nil, errors.New("unexpected indexer request")
+		}
+		if r.URL.Path == "/redirect" {
+			return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {"http://nas.example.test:9696/api"}}, Body: io.NopCloser(strings.NewReader(""))}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})
+	env, _, h := setupFetchManyTestHost(t, []string{"nas.example.test"}, rt)
+	env.m.deps.IsIndexerHost = func(host, port string) bool { return host == "nas.example.test" && port == "9696" }
+	if _, err := h.HTTPFetch(t.Context(), FetchRequest{URL: "http://nas.example.test:7000/manifest.json"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, rawURL := range []string{"http://nas.example.test:9696/api", "http://nas.example.test:7000/redirect"} {
+		if _, err := h.HTTPFetch(t.Context(), FetchRequest{URL: rawURL}); !errors.Is(err, ErrPermissionDenied) {
+			t.Fatalf("%s: %v", rawURL, err)
 		}
 	}
 }

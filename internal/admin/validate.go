@@ -314,9 +314,6 @@ func (v *validator) checkSubtitles(cfg config.Config) {
 }
 
 func (v *validator) checkLiveTV(cfg config.Config) {
-	if cfg.LiveTV.HealthSweepMinutes < -1 || cfg.LiveTV.HealthSweepMinutes > 1440 {
-		v.add("liveTV.healthSweepMinutes", "must be between -1 and 1440")
-	}
 	v.httpURL("liveTV.logoIndexUrl", cfg.LiveTV.LogoIndexURL, false)
 	if len(cfg.LiveTV.LogoHosts) > 16 {
 		v.add("liveTV.logoHosts", "at most 16 hosts")
@@ -868,6 +865,9 @@ func (v *validator) checkTranscodeLimits(cfg config.Config) {
 }
 
 func (v *validator) checkLLM(cfg config.Config) {
+	if n := cfg.LLM.AnswerTokens; n != 0 && n < config.MinAnswerTokens {
+		v.add("llm.answerTokens", "must be empty for no limit, or at least %d", config.MinAnswerTokens)
+	}
 	if p, ok := config.LookupLLMProvider(cfg.LLM.Provider); !ok {
 		v.add("llm.provider", "is not a supported provider")
 	} else {

@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strconv"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 type launcher struct {
@@ -29,10 +31,10 @@ var (
 		// finding the executable. Docker's default seccomp profile and host
 		// AppArmor policies commonly allow exec but reject the user/mount
 		// namespaces bwrap needs. The probe is deliberately self-contained.
-		return exec.Command(path,
+		return encguard.Guard(exec.Command(path,
 			"--unshare-all", "--unshare-user", "--disable-userns",
 			"--die-with-parent", "--new-session", "--cap-drop", "ALL",
-			"--ro-bind", "/", "/", "--", "/bin/true").Run()
+			"--ro-bind", "/", "/", "--", "/bin/true")).Run()
 	}
 )
 
@@ -147,6 +149,7 @@ func (run launcher) start(ctx context.Context, stderr io.Writer) (*os.File, *os.
 		_ = stdin.Close()
 		return nil, nil, nil, err
 	}
+	encguard.Guard(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		_ = stdout.Close()

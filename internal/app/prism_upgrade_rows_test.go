@@ -246,6 +246,10 @@ func assertUpgradeTables(t *testing.T, db *sql.DB, before map[string]upgradeTabl
 			}
 			sort.Strings(want)
 		}
+		if name == "variants_ids" && applied["variants"] >= 5 {
+			want = append(slices.Clone(want), `[0,0,""]`) // keeps the time of the update
+			sort.Strings(want)
+		}
 		if name == "collections_specs" && applied["collections"] >= 19 {
 			dropEnabled := applied["collections"] >= 20
 			want = migratedCollectionRows(t, columns, want, dropEnabled, applied["collections"] >= 22)

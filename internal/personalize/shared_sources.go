@@ -77,3 +77,11 @@ func (e *Engine) sharedBrowsePut(key string, epoch int64, now time.Time, items [
 	}
 	e.shared.entries[key] = sharedBrowse{items: append([]core.Title(nil), items...), epoch: epoch, at: now}
 }
+
+// forgetSharedBrowses drops the kept lists, for a build that is made again
+// because there are more titles now.
+func (e *Engine) forgetSharedBrowses() {
+	e.shared.mu.Lock()
+	e.shared.entries = nil
+	e.shared.mu.Unlock()
+}

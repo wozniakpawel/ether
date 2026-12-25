@@ -55,7 +55,7 @@ func (a *App) buildAvailability(upgradeState func() availability.FeedUpgradeStat
 				return nil, nil
 			}
 			return a.indexers.Search(ctx, req)
-		}), Active: func() bool { return len(a.playback.Sessions()) > 0 },
+		}), Active: a.somebodyWatches,
 		VerifyContext: a.playback.AvailabilityVerifyContext,
 		Seal:          func(raw string) (string, error) { return a.cfg.Seal("availability-release", []byte(raw)) },
 		Open: func(raw string) (string, error) {

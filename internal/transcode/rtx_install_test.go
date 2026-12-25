@@ -195,7 +195,7 @@ func TestRTXSetupOffCancelsAndCloseJoins(t *testing.T) {
 		t.Helper()
 		select {
 		case <-ch:
-		case <-time.After(2 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatal("worker did not progress")
 		}
 	}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -279,8 +280,7 @@ func TestWatchMatcherIntegrationWithLiveTVService(t *testing.T) {
 		Item:      livetv.Item{Title: "Metro Sharks vs Harbor Seals", Genres: []string{"Sports"}},
 	}
 	pb, _ := json.Marshal(prog)
-	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id, channel_id, start_ms, end_ms, data) VALUES(?,?,?,?,?)`,
-		"s1", "metro.1", prog.Start.UnixMilli(), prog.End.UnixMilli(), string(pb)); err != nil {
+	if _, err := livetvtest.InsertAiring(ctx, db, "s1", "metro.1", prog.Start.UnixMilli(), prog.End.UnixMilli(), string(pb)); err != nil {
 		t.Fatalf("insert programme: %v", err)
 	}
 
@@ -355,8 +355,7 @@ func TestWatchTargetsBatchSharedBroadcasterFallback(t *testing.T) {
 		Item: livetv.Item{Title: "City Owls vs Valley Foxes", Genres: []string{"Sports"}, Rating: "TV-MA"},
 	}
 	pb, _ := json.Marshal(prog)
-	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id, channel_id, start_ms, end_ms, data) VALUES(?,?,?,?,?)`,
-		ch.SourceID, ch.GuideID, prog.Start.UnixMilli(), prog.End.UnixMilli(), string(pb)); err != nil {
+	if _, err := livetvtest.InsertAiring(ctx, db, ch.SourceID, ch.GuideID, prog.Start.UnixMilli(), prog.End.UnixMilli(), string(pb)); err != nil {
 		t.Fatal(err)
 	}
 	ltv, err := livetv.New(livetv.Options{
@@ -1080,8 +1079,7 @@ func TestWatchRealisticMessyIPTVLineup(t *testing.T) {
 		Item:      livetv.Item{Title: "NFL Football: Giants at Eagles", Genres: []string{"Sports"}},
 	}
 	pb, _ := json.Marshal(foxProg)
-	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id, channel_id, start_ms, end_ms, data) VALUES(?,?,?,?,?)`,
-		"iptv1", "fox.us", foxProg.Start.UnixMilli(), foxProg.End.UnixMilli(), string(pb)); err != nil {
+	if _, err := livetvtest.InsertAiring(ctx, db, "iptv1", "fox.us", foxProg.Start.UnixMilli(), foxProg.End.UnixMilli(), string(pb)); err != nil {
 		t.Fatalf("insert fox programme: %v", err)
 	}
 
@@ -1576,8 +1574,7 @@ func TestWatchMatcherHealthRevisionInvalidationAndCacheBound(t *testing.T) {
 		Item:      livetv.Item{Title: "Metro Sharks vs Harbor Seals", Genres: []string{"Sports"}},
 	}
 	pb, _ := json.Marshal(prog)
-	if _, err := db.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id, channel_id, start_ms, end_ms, data) VALUES(?,?,?,?,?)`,
-		"s1", "espn.1", prog.Start.UnixMilli(), prog.End.UnixMilli(), string(pb)); err != nil {
+	if _, err := livetvtest.InsertAiring(ctx, db, "s1", "espn.1", prog.Start.UnixMilli(), prog.End.UnixMilli(), string(pb)); err != nil {
 		t.Fatalf("insert programme: %v", err)
 	}
 	// Seed a persisted 1-failure cooldown ending at baseNow+15s for ch-espn's playlist input.

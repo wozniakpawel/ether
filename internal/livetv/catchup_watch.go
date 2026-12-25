@@ -471,14 +471,13 @@ func (s *Service) catchUpWatchRows(ctx context.Context, user int64, ids []string
 // pruneCatchUpWatch drops state for airings the source's guide no longer
 // keeps (the archive dropped them), and any state older than the longest
 // archive. It runs in the guide import's transaction.
-func pruneCatchUpWatch(ctx context.Context, tx *sql.Tx, sourceID string, now time.Time) (int64, error) {
+func pruneCatchUpWatch(ctx context.Context, tx *sql.Tx, form guideForm, sourceID string, now time.Time) (int64, error) {
 	var n int64
 	for _, q := range []struct {
 		sql  string
 		args []any
 	}{
-		{`DELETE FROM livetv_catchup_watch WHERE guide_source=? AND NOT EXISTS (SELECT 1 FROM livetv_programmes p
-			WHERE p.source_id=` + guideStorageFor("livetv_catchup_watch.guide_source") + ` AND p.channel_id=livetv_catchup_watch.guide_id AND p.start_ms=livetv_catchup_watch.start_ms)`, []any{sourceID}},
+		{`DELETE FROM livetv_catchup_watch WHERE guide_source=? AND NOT EXISTS (SELECT 1 FROM ` + form.rows("livetv_catchup_watch.guide_source", "livetv_catchup_watch.guide_id") + ` AND p.start_ms=livetv_catchup_watch.start_ms)`, []any{sourceID}},
 		{`DELETE FROM livetv_catchup_watch WHERE start_ms<?`, []any{now.Add(-catchUpWatchMaxAge).UnixMilli()}},
 	} {
 		res, err := tx.ExecContext(ctx, q.sql, q.args...)
@@ -496,18 +495,17 @@ func pruneCatchUpWatch(ctx context.Context, tx *sql.Tx, sourceID string, now tim
 
 // pruneImportedCatchUpWatch uses separate, bounded PostgreSQL transactions
 // for source orphans and globally expired state.
-func pruneImportedCatchUpWatch(ctx context.Context, write guideImportWriter, sourceID string, now time.Time, batch int) error {
+func pruneImportedCatchUpWatch(ctx context.Context, write guideImportWriter, form guideForm, sourceID string, now time.Time, batch int) error {
 	for _, q := range []struct {
 		where string
 		arg   any
 	}{
-		{`guide_source=? AND NOT EXISTS (SELECT 1 FROM livetv_programmes p
-			WHERE p.source_id=` + guideStorageFor("w.guide_source") + ` AND p.channel_id=w.guide_id AND p.start_ms=w.start_ms)`, sourceID},
+		{`guide_source=? AND NOT EXISTS (SELECT 1 FROM ` + form.rows("w.guide_source", "w.guide_id") + ` AND p.start_ms=w.start_ms)`, sourceID},
 		{`start_ms<?`, now.Add(-catchUpWatchMaxAge).UnixMilli()},
 	} {
 		for {
 			var deleted int64
-			if err := write(func(tx *sql.Tx) error {
+			if err := write(0, func(tx *sql.Tx) error {
 				res, err := tx.ExecContext(ctx, `DELETE FROM livetv_catchup_watch WHERE (user_id, programme_id) IN
 					(SELECT user_id, programme_id FROM livetv_catchup_watch w WHERE `+q.where+` LIMIT ?)`, q.arg, batch)
 				if err != nil {
@@ -529,6 +527,10 @@ func pruneImportedCatchUpWatch(ctx context.Context, write guideImportWriter, sou
 // pruneSQLiteCatchUpWatch reads candidate keys without taking the writer.
 // Each deletion rechecks the guide at the write snapshot.
 func (s *Service) pruneSQLiteCatchUpWatch(ctx context.Context, source string, now time.Time) error {
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return err
+	}
 	cutoff := now.Add(-catchUpWatchMaxAge).UnixMilli()
 	for _, where := range []struct {
 		predicate string
@@ -536,7 +538,7 @@ func (s *Service) pruneSQLiteCatchUpWatch(ctx context.Context, source string, no
 	}{
 		{"start_ms<?", []any{cutoff}},
 		{`guide_source=? AND NOT EXISTS (
-			SELECT 1 FROM livetv_programmes p WHERE p.source_id=` + guideStorageFor("w.guide_source") + ` AND p.channel_id=w.guide_id AND p.start_ms=w.start_ms)`,
+			SELECT 1 FROM ` + form.rows("w.guide_source", "w.guide_id") + ` AND p.start_ms=w.start_ms)`,
 			[]any{source}},
 	} {
 		var pace guideImportPace

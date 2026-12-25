@@ -154,7 +154,7 @@ func parseFilters(out []byte) map[string]bool {
 
 func probeFeatures(ctx context.Context, r Runner, ffmpeg string, probeVideo, probeHardware bool) (features, error) {
 	run := func(args ...string) ([]byte, error) {
-		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		ctx, cancel := context.WithTimeout(ctx, hardwareTestLimit(ctx, 15*time.Second))
 		defer cancel()
 		var out bytes.Buffer
 		err := r.Run(ctx, Command{Path: ffmpeg, Args: append([]string{"-hide_banner"}, args...), Stdout: &out, Stderr: &out})
@@ -348,7 +348,7 @@ var nvencGPUIndex = regexp.MustCompile(`GPU #([0-9]+) -`)
 // FFmpeg enumerates CUDA ordinals as seen by the encoder, including any
 // visibility restrictions in this process. Test each listed GPU separately.
 func (d hwDetector) nvencDevices(ctx context.Context, encoder string) []string {
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, hardwareTestLimit(ctx, 5*time.Second))
 	defer cancel()
 	args := testEncodeArgs(AccelNVENC, encoder)
 	args = slices.Insert(args, len(args)-3, "-gpu", "list")
@@ -443,7 +443,7 @@ func (d hwDetector) testRunTimed(ctx context.Context, args []string, stdout io.W
 			run = func(ctx context.Context) error { return runner.runReserved(ctx, cmd, res) }
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, limit)
+	ctx, cancel := context.WithTimeout(ctx, hardwareTestLimit(ctx, limit))
 	defer cancel()
 	start := time.Now()
 	err := run(ctx)

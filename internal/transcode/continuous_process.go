@@ -119,7 +119,8 @@ func (m *Manager) startContinuousCommand(ctx context.Context, cmd Command, drain
 			return rejected()
 		}
 	}
-	cmd.channelWork = true
+	cmd.channelWork, cmd.measuring = true, ctx.Value(measuringKey{}) != nil
+	cmd.Background = cmd.Background || besideViewers(ctx)
 	p, e := startHardwareCommand(ctx, m.runner, cmd)
 	if e != nil {
 		cancel()

@@ -109,12 +109,12 @@ func (p Plan) Empty() bool { return len(p.Insert) == 0 && len(p.Update) == 0 }
 //     time is skipped; a guide with no data for the slot changes nothing.
 //   - One-offs follow drift but are never skipped by the guide.
 func Expand(now time.Time, loc *time.Location, rules []Rule, guide []Programme, jobs []Job, recorded map[string]bool) Plan {
-	plan := expand(now, loc, rules, guide, jobs, nil, func(key string) bool { return recorded[key] })
+	plan := expand(now, loc, rules, guide, jobs, nil, func(key string) bool { return recorded[key] }, nil)
 	plan.Insert, plan.Update = reconcileSchedule(plan.intents, jobs)
 	return plan
 }
 
-func expand(now time.Time, loc *time.Location, rules []Rule, guide []Programme, jobs []Job, leased map[string]bool, recorded func(string) bool) Plan {
+func expand(now time.Time, loc *time.Location, rules []Rule, guide []Programme, jobs []Job, leased map[string]bool, recorded func(string) bool, moves MovedGuide) Plan {
 	sources := jobs
 	jobs = slices.Clone(jobs)
 	rules = slices.Clone(rules)
@@ -213,6 +213,29 @@ func expand(now time.Time, loc *time.Location, rules []Rule, guide []Programme, 
 				update(i)
 			}
 		}
+		// Airings that a changed plan put somewhere else. A job that the viewer
+		// cancelled goes along, or its programme would be planned again.
+		movedTo, taken := map[string]int{}, map[string]bool{}
+		for _, i := range own {
+			if _, ok := placeOf(byChannel, jobs[i]); ok {
+				taken[jobs[i].Programme.ID] = true
+			}
+		}
+		for _, i := range own {
+			j := &jobs[i]
+			if leased[j.ID] || !j.Status.Pending() && !goesAlong(*j) {
+				continue
+			}
+			p, ok := movedAiring(byChannel, *j, now, moves, taken)
+			if !ok {
+				continue
+			}
+			movedTo[p.ID], taken[p.ID] = i, true
+			if j.Status.Final() {
+				follow(j, retainedJobKey(*j, EpisodeKey(p)), p)
+				update(i)
+			}
+		}
 		claimed := map[int]bool{}
 		exact := map[string]int{}
 		for _, key := range keys {
@@ -255,6 +278,9 @@ func expand(now time.Time, loc *time.Location, rules []Rule, guide []Programme, 
 					if at < 0 || jobs[at].Status.Final() && !j.Status.Final() {
 						at = i
 					}
+				}
+				if i, ok := movedTo[p.ID]; at < 0 && ok && !claimed[i] {
+					at = i
 				}
 				if at < 0 && isAiringKey(key) {
 					at = driftMatch(jobs, own, claimed, p, now)
@@ -304,10 +330,31 @@ func expand(now time.Time, loc *time.Location, rules []Rule, guide []Programme, 
 
 	for i := range jobs {
 		j := &jobs[i]
-		if j.RuleID != "" || leased[j.ID] || !j.Status.Pending() || !j.Programme.Start.After(now) {
+		if j.RuleID != "" || leased[j.ID] || !returns(*j) && (!j.Status.Pending() || !j.Programme.Start.After(now)) {
 			continue
 		}
-		p, ok := nearbyAiring(byChannel[j.Programme.ChannelID], *j, true)
+		p, ok := movedAiring(byChannel, *j, now, moves, nil)
+		if own := moves != nil && moves.PlanMoves(j.Programme.ChannelID); own && !ok {
+			// Its title isn't on that channel now, as when no copy of it is left. What
+			// is there instead isn't recorded.
+			if p, ok = placeOf(byChannel, *j); !ok || returns(*j) && !p.Start.After(now) {
+				if j.Status.Pending() && covered(j.Programme.ChannelID, j.Programme.Start, j.Programme.End) {
+					j.Status, j.Reason = JobSkipped, ReasonNotInGuide
+					update(i)
+				}
+				continue
+			}
+		}
+		if returns(*j) {
+			if !ok {
+				continue
+			}
+			j.Status, j.Reason, j.CoveredByJobID = JobScheduled, "", ""
+			update(i)
+		}
+		if !ok {
+			p, ok = nearbyAiring(byChannel[j.Programme.ChannelID], *j, true)
+		}
 		if !ok {
 			continue
 		}
@@ -360,6 +407,60 @@ func normalizedProgramme(p Programme) Programme {
 		p.Genres = nil
 	}
 	return p
+}
+
+// goesAlong reports a job that isn't recorded and still stands for its airing, of
+// which the guide says nothing but the time.
+func goesAlong(j Job) bool {
+	return j.RuleID != "" && isAiringKey(j.MatchKey) && (j.Status == JobCancelled || j.Status == JobSkipped)
+}
+
+// returns reports a one-off that is recorded when its programme is on again.
+func returns(j Job) bool {
+	return j.RuleID == "" && j.Status == JobSkipped && j.Reason == ReasonNotInGuide
+}
+
+// placeOf finds a job's programme where the job has it.
+func placeOf(guide map[string][]Programme, j Job) (Programme, bool) {
+	for _, p := range guide[j.Programme.ChannelID] {
+		if p.ID == j.Programme.ID && sameContent(p, j) {
+			return p, true
+		}
+	}
+	return Programme{}, false
+}
+
+func sameContent(p Programme, j Job) bool {
+	if key := EpisodeKey(p); !isAiringKey(key) {
+		return key == EpisodeKey(j.Programme)
+	}
+	return NormTitle(p.Show()) == NormTitle(j.Programme.Show())
+}
+
+// movedAiring finds a job's programme after a channel's plan has changed: where the
+// guide says it went, or else its nearest airing to come.
+func movedAiring(guide map[string][]Programme, j Job, now time.Time, moves MovedGuide, taken map[string]bool) (Programme, bool) {
+	list := guide[j.Programme.ChannelID]
+	if moves == nil || len(list) == 0 || !moves.PlanMoves(j.Programme.ChannelID) {
+		return Programme{}, false
+	}
+	if _, ok := placeOf(guide, j); ok {
+		return Programme{}, false
+	}
+	if id := moves.MovedProgrammeID(j.Programme.ID); id != j.Programme.ID {
+		if at := slices.IndexFunc(list, func(p Programme) bool { return p.ID == id }); at >= 0 && !taken[id] && sameContent(list[at], j) {
+			return list[at], true
+		}
+	}
+	var found Programme
+	if start := j.Programme.Start; (start.After(now) || returns(j)) && start.Before(list[len(list)-1].End) {
+		for _, p := range list {
+			if p.Start.After(now) && !taken[p.ID] && sameContent(p, j) && (found.ID == "" || absDuration(p.Start.Sub(start)) < absDuration(found.Start.Sub(start))) {
+				found = p
+			}
+		}
+	}
+	return found, found.ID != ""
 }
 
 // driftMatch finds a pending job for a poorly described airing that the

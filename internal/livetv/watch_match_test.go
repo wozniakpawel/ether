@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -59,7 +60,7 @@ func TestWatchTimeIndexQueryPlanUsesIndex(t *testing.T) {
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`EXPLAIN QUERY PLAN SELECT source_id, channel_id, data FROM livetv_programmes WHERE start_ms>=? AND start_ms<? AND end_ms>? ORDER BY start_ms ASC LIMIT ?`, int64(1000), int64(9000), int64(1000), 2000)
+	rows, err := db.Query(`EXPLAIN QUERY PLAN SELECT source_id, channel_id, data FROM livetv_active_airings WHERE start_ms>=? AND start_ms<? AND end_ms>? ORDER BY start_ms ASC LIMIT ?`, int64(1000), int64(9000), int64(1000), 2000)
 	if err != nil {
 		t.Fatalf("EXPLAIN QUERY PLAN: %v", err)
 	}
@@ -75,16 +76,16 @@ func TestWatchTimeIndexQueryPlanUsesIndex(t *testing.T) {
 		plans = append(plans, detail)
 	}
 	joined := strings.Join(plans, "\n")
-	if !strings.Contains(joined, "livetv_programmes_time") {
-		t.Fatalf("expected query plan to use livetv_programmes_time index, got:\n%s", joined)
+	if !strings.Contains(joined, "livetv_airings_start") {
+		t.Fatalf("expected query plan to use livetv_airings_start index, got:\n%s", joined)
 	}
-	if strings.Contains(joined, "SCAN livetv_programmes") {
+	if strings.Contains(joined, "SCAN p") {
 		t.Fatalf("query plan performed full table scan:\n%s", joined)
 	}
 
 	// Joined time-slice lookup must probe livetv_search_channel_guide without
-	// scanning either livetv_programmes or livetv_channels.
-	joinRows, err := db.Query(`EXPLAIN QUERY PLAN SELECT c.id, p.data FROM (SELECT source_id, channel_id, data FROM livetv_programmes WHERE start_ms>=? AND start_ms<? AND end_ms>? ORDER BY start_ms ASC LIMIT ?) p JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id`, int64(1000), int64(9000), int64(1000), 2000)
+	// scanning either livetv_airings or livetv_channels.
+	joinRows, err := db.Query(`EXPLAIN QUERY PLAN SELECT c.id, p.data FROM (SELECT source_id, channel_id, data FROM livetv_active_airings WHERE start_ms>=? AND start_ms<? AND end_ms>? ORDER BY start_ms ASC LIMIT ?) p JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+p.source_id AND json_extract(c.data,'$.guideId')=+p.channel_id`, int64(1000), int64(9000), int64(1000), 2000)
 	if err != nil {
 		t.Fatalf("EXPLAIN QUERY PLAN join: %v", err)
 	}
@@ -99,10 +100,10 @@ func TestWatchTimeIndexQueryPlanUsesIndex(t *testing.T) {
 		joinPlans = append(joinPlans, detail)
 	}
 	joinPlanText := strings.Join(joinPlans, "\n")
-	if !strings.Contains(joinPlanText, "livetv_programmes_time") || !strings.Contains(joinPlanText, "livetv_search_channel_guide") {
-		t.Fatalf("expected joined query plan to use livetv_programmes_time and livetv_search_channel_guide, got:\n%s", joinPlanText)
+	if !strings.Contains(joinPlanText, "livetv_airings_start") || !strings.Contains(joinPlanText, "livetv_search_channel_guide") {
+		t.Fatalf("expected joined query plan to use livetv_airings_start and livetv_search_channel_guide, got:\n%s", joinPlanText)
 	}
-	if strings.Contains(joinPlanText, "SCAN livetv_channels") || strings.Contains(joinPlanText, "SCAN livetv_programmes") {
+	if strings.Contains(joinPlanText, "SCAN livetv_channels") || strings.Contains(joinPlanText, "SCAN livetv_airings") {
 		t.Fatalf("joined query plan performed full table scan:\n%s", joinPlanText)
 	}
 }
@@ -135,7 +136,7 @@ func TestWatchCandidatesWindowVisibilityAndStremioEventChannel(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal programme: %v", err)
 		}
-		if _, err := db.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id, channel_id, start_ms, end_ms, data) VALUES(?,?,?,?,?)`, srcID, guideID, p.Start.UnixMilli(), p.End.UnixMilli(), string(b)); err != nil {
+		if _, err := livetvtest.InsertAiring(ctx, db, srcID, guideID, p.Start.UnixMilli(), p.End.UnixMilli(), string(b)); err != nil {
 			t.Fatalf("insert programme: %v", err)
 		}
 	}
@@ -329,7 +330,7 @@ func TestWatchCandidatesHealthSignalsAndRevisionInvalidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal programme: %v", err)
 		}
-		if _, err := db.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id, channel_id, start_ms, end_ms, data) VALUES(?,?,?,?,?)`, srcID, guideID, p.Start.UnixMilli(), p.End.UnixMilli(), string(b)); err != nil {
+		if _, err := livetvtest.InsertAiring(ctx, db, srcID, guideID, p.Start.UnixMilli(), p.End.UnixMilli(), string(b)); err != nil {
 			t.Fatalf("insert programme: %v", err)
 		}
 	}
@@ -366,11 +367,11 @@ func TestWatchCandidatesHealthSignalsAndRevisionInvalidation(t *testing.T) {
 		saveProg(srcID, "g.espn", prog)
 	}
 
-	// Mark ch-swept and ch-swept-priv unavailable in sweep state.
+	// Mark ch-swept and ch-swept-priv unavailable.
 	svc.healthMu.Lock()
-	svc.channelHealth = map[string]sweepResult{
-		chSwept.ID:     {signature: sweepSignature(chSwept), available: false},
-		chSweptPriv.ID: {signature: sweepSignature(chSweptPriv), available: false},
+	svc.goneChannels = map[string]string{
+		chSwept.ID:     inputsSignature(chSwept),
+		chSweptPriv.ID: inputsSignature(chSweptPriv),
 	}
 	svc.healthMu.Unlock()
 	svc.bumpHealthRevision()
@@ -662,7 +663,7 @@ func TestWatchCandidatesPrioritizesHealthyUnderTargetCap(t *testing.T) {
 	}
 	defer svc.Close()
 
-	health := make(map[string]sweepResult, watchTargetedChannelCap+4)
+	health := make(map[string]string, watchTargetedChannelCap+4)
 	for i := 0; i < watchTargetedChannelCap+4; i++ {
 		c := Channel{
 			ID:        fmt.Sprintf("ch-bad-%03d", i),
@@ -676,7 +677,7 @@ func TestWatchCandidatesPrioritizesHealthyUnderTargetCap(t *testing.T) {
 		if _, err := db.ExecContext(ctx, `INSERT INTO livetv_channels(id, data) VALUES(?, ?)`, c.ID, string(b)); err != nil {
 			t.Fatalf("insert bad channel %d: %v", i, err)
 		}
-		health[c.ID] = sweepResult{signature: sweepSignature(c), available: false}
+		health[c.ID] = inputsSignature(c)
 	}
 	good := Channel{
 		ID:        "ch-zzz-good",
@@ -691,7 +692,7 @@ func TestWatchCandidatesPrioritizesHealthyUnderTargetCap(t *testing.T) {
 		t.Fatalf("insert good channel: %v", err)
 	}
 	svc.healthMu.Lock()
-	svc.channelHealth = health
+	svc.goneChannels = health
 	svc.healthMu.Unlock()
 	svc.bumpHealthRevision()
 

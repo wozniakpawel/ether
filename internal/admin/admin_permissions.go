@@ -105,7 +105,7 @@ func administratorStatus(role admins.Role, name string) bool {
 	switch name {
 	case "sessions":
 		return role.Has("activity.view")
-	case "cache", "providers", "indexers":
+	case "cache", "providers", "indexers", "own-media":
 		return role.Has("sources.view")
 	case "catalog":
 		return role.Has("library.view")

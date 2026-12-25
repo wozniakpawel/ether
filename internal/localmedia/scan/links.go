@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 // LinkPaths describes the additional folders a root's links may reach.
@@ -216,5 +218,5 @@ func (r LinkResolver) Open(name string) (*os.File, error) {
 		return nil, err
 	}
 	defer root.Close()
-	return root.Open(rel)
+	return encguard.KeepOpen(root.Open(rel))
 }

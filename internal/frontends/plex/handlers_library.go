@@ -2091,6 +2091,15 @@ func (s *Server) sectionFacet(w http.ResponseWriter, r *http.Request, sec Sectio
 		} else {
 			vals, err = s.facet(ctx, t, facet)
 		}
+		if policy, ok := s.getHost().ViewerPolicy.(frontend.BrowseBlocksPolicy); ok && facet == "genre" {
+			// A title is left out by its genre, and the genre's name goes with it.
+			blocked, _ := policy.BrowseBlocks(pr.User)
+			vals = slices.DeleteFunc(slices.Clone(vals), func(v frontend.FacetValue) bool {
+				return slices.ContainsFunc(blocked, func(genre string) bool {
+					return strings.EqualFold(strings.TrimSpace(genre), strings.TrimSpace(v.Title))
+				})
+			})
+		}
 	}
 	if err != nil {
 		// Catalogues may not support every facet (e.g. firstCharacter);

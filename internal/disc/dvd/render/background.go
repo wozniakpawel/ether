@@ -9,6 +9,7 @@ import (
 	"os/exec"
 
 	"github.com/braedonsaunders/ether/internal/disc"
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 // VideoBackground builds a disc.MenuBackground of kind video from a plan the
@@ -51,10 +52,10 @@ func ExtractStillPNG(ctx context.Context, r io.ReaderAt, start, end int64, scrat
 	if err := f.Close(); err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, ffmpeg,
+	cmd := encguard.Guard(exec.CommandContext(ctx, ffmpeg,
 		"-hide_banner", "-loglevel", "error",
 		"-i", name,
-		"-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-")
+		"-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"))
 	var out, stderr bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &stderr

@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -299,12 +300,16 @@ func ServeOnlineWork(ctx context.Context, db *sql.DB, report func(key string, er
 			continue
 		}
 		done, err := step(ctx, db)
-		if err != nil && ctx.Err() == nil {
+		if err != nil && ctx.Err() == nil && !errors.Is(err, errOnlinePutOff) {
 			report(key, err)
 		}
 		w.finish(key, done, err)
 	}
 }
+
+// errOnlinePutOff ends a turn that did nothing because its moment has not come.
+// It is no failure: the unit is tried again after viewersPoll.
+var errOnlinePutOff = errors.New("store: online work waits for a better moment")
 
 // Every source must answer before the queue runs, so a restart cannot leave
 // half-built work waiting for an unrelated trigger.
@@ -447,6 +452,11 @@ func (w *onlineWork) finish(key string, done bool, err error) {
 		w.progress = time.Now()
 	}
 	switch {
+	case errors.Is(err, errOnlinePutOff):
+		delete(w.failed, key)
+		delete(w.failure, key)
+		w.retryAt[key] = time.Now().Add(viewersPoll)
+		w.order = append(w.order, key)
 	case err != nil:
 		w.failed[key]++
 		w.failure[key] = err

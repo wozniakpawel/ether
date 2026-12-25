@@ -62,3 +62,13 @@ func TestGuardianLaunchSkipsEtherInit(t *testing.T) {
 	}
 	t.Logf("guardian launch initialized %d packages", len(inits))
 }
+
+// A hardware test that was killed gave no answer; one that ended by itself did.
+func TestKilledCommandEndedWithoutAnswer(t *testing.T) {
+	for script, want := range map[string]bool{"kill -KILL $$": true, "exit 1": false} {
+		err := ExecRunner{}.Run(t.Context(), Command{Path: "/bin/sh", Args: []string{"-c", script}})
+		if err == nil || endedWithoutAnswer(t.Context(), err) != want {
+			t.Errorf("%q ended with %v", script, err)
+		}
+	}
+}

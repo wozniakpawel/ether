@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/logfile"
 	ksvc "github.com/kardianos/service"
 )
 
@@ -106,5 +107,6 @@ func RestartProcess() error {
 			return err
 		}
 	}
+	logfile.Flush()
 	return restartProcess(exe, os.Args, os.Environ())
 }

@@ -12,10 +12,22 @@ var errSoftwareEncoderBusy = fmt.Errorf("software encoder memory in use: %w", &E
 // Raw frame pipes and JPEG previews are auxiliary outputs. The playback
 // encoder owns the reservation.
 func softwareEncode(c Command) bool {
+	video, audio := softwareOutputs(c)
+	return video || audio
+}
+
+// softwareVideoEncode is the part that needs an encoder's memory. Converting
+// only the sound takes a few megabytes.
+func softwareVideoEncode(c Command) bool {
+	video, _ := softwareOutputs(c)
+	return video
+}
+
+func softwareOutputs(c Command) (video, audio bool) {
 	if c.hardwareProbe || c.hardwareBackend != "" || c.audioForHardwareVideo {
-		return false
+		return false, false
 	}
-	var audio, video, rawFrames bool
+	var rawFrames bool
 	input := false
 	for i := 0; i+1 < len(c.Args); i++ {
 		arg, value := c.Args[i], c.Args[i+1]
@@ -35,7 +47,7 @@ func softwareEncode(c Command) bool {
 				rawFrames = true
 			default:
 				if hardwareVideoBackend(value) != "" {
-					return false
+					return false, false
 				}
 				video = true
 			}
@@ -45,7 +57,7 @@ func softwareEncode(c Command) bool {
 			i++
 		}
 	}
-	return video || audio && !rawFrames
+	return video, audio && !rawFrames
 }
 
 // hardwareVideoBackend returns the backend for a hardware encoder, when known.

@@ -25,7 +25,7 @@ func TestDebridCacheHintsPlaySkipsSearchPlugins(t *testing.T) {
 	installHintPluginWith(t, h, "community.hints.play", "debrid_cache_hints")
 	reqs := &hintRequests{reqs: map[string]plugins.Request{}}
 	h.rt.callContext = reqs.route
-	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
 	hints.CacheHints(ctx, hintCands, func(map[string][]string) {})
 	if ids := sortedIDs(reqs.take()); !slices.Equal(ids, []string{"community.hints.play"}) {

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"sync"
 	"time"
 
@@ -1023,6 +1024,13 @@ func (s surface) DeleteMultiviewGroup(ctx context.Context, a frontend.SessionAcc
 func (s surface) SourceTrickplay(ctx context.Context, ps *core.PlaySession, request bool, frame *time.Duration) bool {
 	provider, ok := s.broker.(frontend.SourceTrickplay)
 	return ok && provider.SourceTrickplay(ctx, ps, request, frame)
+}
+
+func (s surface) SourceStoredTrickplay(ps *core.PlaySession) (*os.File, error) {
+	if provider, ok := s.broker.(frontend.SourceStoredTrickplay); ok {
+		return provider.SourceStoredTrickplay(ps)
+	}
+	return nil, nil
 }
 
 func (s surface) ItemTrickplayBIF(ctx context.Context, a frontend.SessionAccess, item core.RatingKey) ([]byte, error) {

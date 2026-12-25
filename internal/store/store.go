@@ -626,7 +626,7 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 			"busy_timeout(10000)",
 			fmt.Sprintf("cache_size(%d)", -cacheKiB),
 			"foreign_keys(1)",
-			fmt.Sprintf("journal_size_limit(%d)", journalSizeLimit),
+			fmt.Sprintf("journal_size_limit(%d)", retainedWAL),
 			fmt.Sprintf("mmap_size(%d)", mmapBytes),
 			"synchronous("+synchronous+")",
 			"temp_store(MEMORY)",

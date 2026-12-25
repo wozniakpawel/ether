@@ -68,7 +68,7 @@ func (m *Manager) measureEncoderSessions(ctx context.Context, backend string) in
 			args = append(args, "-f", "null", "-")
 		}
 		run, cancel := context.WithTimeout(ctx, 20*time.Second)
-		err := m.runner.Run(run, Command{Path: st.ffmpeg, Args: args, Background: true, channelWork: true})
+		err := m.runner.Run(run, Command{Path: st.ffmpeg, Args: args, Background: true, channelWork: true, measuring: true})
 		cancel()
 		if err == nil {
 			return sessions

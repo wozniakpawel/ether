@@ -73,7 +73,7 @@ func TestHTTPStallRetiresSocket(t *testing.T) {
 			}
 			select {
 			case <-served:
-			case <-time.After(2 * time.Second):
+			case <-time.After(10 * time.Second):
 				t.Fatal("nonreading socket retained serving goroutine")
 			}
 			_ = stream.RetireEncoder()

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"math"
+	"sync/atomic"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -17,11 +19,9 @@ const directPlaybackHeadroom = 1.5
 // A direct HTTP response owns one group of runs at a time. Keep their
 // flights until consumed so a fast later run cannot evict its own bytes
 // before the ordered response reaches them, even with disk caching off.
-// The group slides forward before it runs out: once all of it has arrived
-// and the reader is near its end, the next runs extend it to at most one full
-// group past the reader.
 type directRange struct {
 	end, groupEnd int64
+	lanes         int64 // connections the group was asked for with
 	flights       map[int64]*blockFlight
 }
 
@@ -47,7 +47,7 @@ func (f *remoteFile) directCapacity() (limit int, perConnection float64, bitrate
 	p, _ := f.payload()
 	hostCap, _ := f.e.limit.current(dialAddr(p.URL))
 	f.bmu.Lock()
-	perConnection = f.tput
+	perConnection = f.speedNowLocked()
 	f.bmu.Unlock()
 	return min(configured, cap(f.conns), hostCap), perConnection, f.bitrateFloor.Load()
 }
@@ -58,76 +58,308 @@ func (s *httpSource) DirectPlaybackCapacity() float64 {
 	if p, _ := s.f.payload(); p.PluginStream {
 		return 0
 	}
-	limit, perConnection, _ := s.f.directCapacity()
-	return float64(limit) * perConnection
+	limit, _, _ := s.f.directCapacity()
+	s.f.bmu.Lock()
+	defer s.f.bmu.Unlock()
+	return float64(limit) * s.f.tput
 }
 
-// arriving reports whether a run of the current group is still in flight.
-func (r *directRange) arriving() bool {
-	for _, fl := range r.flights {
+// A running request shows within seconds that its connection has become slow.
+// The average moves only when a whole request ends, which then takes long.
+const (
+	liveSpeedSample = 2 * time.Second
+	liveSpeedFor    = 5 * time.Second
+)
+
+// liveSample measures one running request.
+type liveSample struct {
+	at  time.Time
+	got int64
+}
+
+func (l *liveSample) note(f *remoteFile, got int64) {
+	now := f.e.now()
+	took := now.Sub(l.at)
+	if took < liveSpeedSample || got <= l.got {
+		return
+	}
+	speed := float64(got-l.got) / took.Seconds()
+	l.at, l.got = now, got
+	f.bmu.Lock()
+	f.liveSpeed, f.liveAt = speed, now
+	f.bmu.Unlock()
+}
+
+// speedNowLocked is the speed of one connection: its average, or less while a
+// running request shows less.
+func (f *remoteFile) speedNowLocked() float64 {
+	if f.liveSpeed > 0 && f.liveSpeed < f.tput && f.e.now().Sub(f.liveAt) < liveSpeedFor {
+		return f.liveSpeed
+	}
+	return f.tput
+}
+
+// smallestHoleLane keeps a lost piece from being cut into many requests.
+const smallestHoleLane = 2 << 20
+
+// lost counts the blocks from first on that this group asked for and will not
+// get, because their request gave its connection to a more urgent one or the
+// server refused it and that pause is over. The player needs them now, so they
+// are asked for like a new group, not piece by piece on one connection.
+func (r *directRange) lost(f *remoteFile, first int64) (n int64) {
+	if first >= r.groupEnd || f.isRateLimited() {
+		return 0
+	}
+	f.bmu.Lock()
+	defer f.bmu.Unlock()
+	for idx := first; idx < r.groupEnd; idx++ {
+		fl := r.flights[idx]
+		if fl == nil || f.inMemoryLocked(idx) {
+			break
+		}
 		select {
 		case <-fl.done:
 		default:
-			return true
+			return n
 		}
+		if until, refused := mediaRefusedUntil(fl.err); !errors.Is(fl.err, errRunCancelled) && (!refused || f.e.now().Before(until)) {
+			break // served, or the reader has to see why not
+		}
+		n++
 	}
-	return false
+	return n
 }
 
-// fill starts the runs of the group at first. Within a group it does nothing
-// until at most lowWater bytes of it are left; zero waits for the group's end.
-func (r *directRange) fill(f *remoteFile, ctx context.Context, first, maxRun, lowWater int64) {
-	if first >= r.end {
-		return
-	}
-	left := max(0, r.groupEnd-first)
-	if left > 0 && (left*f.e.block > lowWater || r.groupEnd >= r.end || r.arriving() || f.isRateLimited()) {
-		return
-	}
+// directLanes is how many connections a direct play asks with, out of limit, and
+// whether one is clearly faster than the film.
+func (f *remoteFile) directLanes() (lanes int64, limit int, fast bool) {
 	limit, rate, bitrate := f.directCapacity()
 	// A live response gets a share of the budget at each refill. The
 	// admission gate still prioritizes a new viewer's head if earlier
 	// responses started before it arrived and are using the spare slots.
+	// Rounded up: no connection may stay unused while a film needs it.
 	viewers := max(1, int(f.e.directRanges.Load()))
-	lanes := int64(max(1, limit/viewers))
+	lanes = int64(max(1, (limit+viewers-1)/viewers))
 	if rate > 0 && bitrate > 0 {
 		lanes = int64(math.Ceil(min(float64(lanes), directPlaybackHeadroom*float64(bitrate)/rate)))
+		fast = rate >= directPlaybackHeadroom*float64(bitrate)
+	}
+	return lanes, limit, fast
+}
+
+// spread gives the rest of a running request to further connections when the one
+// it has became too slow for the film. Else nobody looks before the whole group
+// is through, and meanwhile the picture stands. If the server refuses the new
+// requests at that very moment, only the shorter rest of the running one is left.
+func (r *directRange) spread(f *remoteFile, ctx context.Context, first, maxRun int64) {
+	lanes, _, _ := f.directLanes()
+	if lanes <= r.lanes || f.isRateLimited() {
+		return
+	}
+	f.bmu.Lock()
+	var run *reserveRun // the one with the most still to come
+	var from, left int64
+	for idx := first; idx < r.groupEnd; idx++ {
+		fl := r.flights[idx]
+		if fl == nil || fl.run == nil || fl.run == run {
+			continue
+		}
+		next := fl.run.next.Load() + 1 // it moves on while this looks
+		if n := min(fl.run.cut, fl.run.first+int64(len(fl.run.fls))) - next; n > left {
+			run, from, left = fl.run, next, n
+		}
+	}
+	parts := min(lanes-r.lanes+1, (left*f.e.block)/smallestHoleLane)
+	if parts < 2 {
+		f.bmu.Unlock()
+		return
+	}
+	stride := (left + parts - 1) / parts
+	lo, end := from+stride, from+left
+	f.endReserveLocked(run, lo, errRunCancelled, true)
+	r.lanes += parts - 1
+	f.bmu.Unlock()
+	ctx = context.WithValue(ctx, directTailKey{}, true)
+	for ; lo < end; lo += stride {
+		n := min(stride, end-lo)
+		runCtx := ctx
+		if n > maxRun {
+			runCtx = context.WithValue(runCtx, spanFallbackKey{}, maxRun)
+		}
+		f.startRunRecording(runCtx, lo, n, fetchUrgent, false, r.flights)
+	}
+}
+
+// follow asks for what comes after the group once fewer of its requests are
+// running than the film needs. The requests of a group end at different times:
+// the reserve cuts one, or one waits for a connection that another film has. The
+// last would then run alone, on a line that just carries the film, while a
+// connection is free. What a reserve holds stays with it, and a connection that
+// is clearly faster than the film needs none of this.
+func (r *directRange) follow(f *remoteFile, ctx context.Context, first, maxRun int64) {
+	if f.isRateLimited() || !f.slowConnections() {
+		return
+	}
+	lanes, _, _ := f.directLanes()
+	window := max(1, int64(maxReadAheadBytes)/f.e.block)
+	size := min(f.e.spanLimit(maxRun), (window+lanes-1)/lanes, r.end-r.groupEnd)
+	if lanes < 2 || size <= 0 || r.groupEnd-first+size > window {
+		return
+	}
+	f.bmu.Lock()
+	running, failed := make(map[*atomic.Bool]bool), false // by request
+	for idx, fl := range r.flights {
+		if idx < first {
+			delete(r.flights, idx) // the player has it
+			continue
+		}
+		select {
+		case <-fl.done:
+			failed = failed || fl.err != nil
+		default:
+			running[fl.demand] = true
+		}
+	}
+	lo, hi := r.groupEnd, r.groupEnd
+	for hi < lo+size && f.flights[hi] == nil {
+		hi++
+	}
+	f.bmu.Unlock()
+	// After a refusal or a broken connection the reader decides what is next.
+	if failed || int64(len(running)) >= lanes || hi == lo {
+		return
+	}
+	for lo < hi && f.diskHas(ctx, lo) {
+		lo++
+	}
+	r.groupEnd = hi
+	if lo == hi {
+		return
+	}
+	ctx = context.WithValue(ctx, directTailKey{}, true)
+	if hi-lo > maxRun {
+		ctx = context.WithValue(ctx, spanFallbackKey{}, maxRun)
+	}
+	f.startRunRecording(ctx, lo, hi-lo, fetchUrgent, false, r.flights)
+}
+
+func (r *directRange) fill(f *remoteFile, ctx context.Context, first, maxRun int64) {
+	if first >= r.end {
+		return
+	}
+	hole := r.lost(f, first)
+	if first < r.groupEnd && hole == 0 {
+		r.spread(f, ctx, first, maxRun)
+		r.follow(f, ctx, first, maxRun)
+		return
+	}
+	lanes, limit, fast := f.directLanes()
+	if lanes == 1 && limit > 1 && !fast {
+		// With several viewers a response has one connection, and its reserve
+		// has the other. Both must bring what comes next, not the same bytes.
+		f.bmu.Lock()
+		if fl := f.flights[first]; fl != nil && fl.reserve != nil {
+			lanes = 2
+		}
+		f.bmu.Unlock()
+	}
+	asking := new(laneGroup)
+	f.bmu.Lock()
+	jumped := f.reservedLocked(first)
+	f.bmu.Unlock()
+	if jumped {
+		// The player is ahead of his reserve. It keeps its connection until
+		// the server has accepted these requests, or it would be gone as well
+		// if they are refused. The last lane follows on that connection.
+		asking = newJumpGroup()
 	}
 	windowRun := f.e.spanLimit(maxRun)
 	window := max(1, int64(maxReadAheadBytes)/f.e.block)
-	group := min(window, lanes*min(windowRun, window))
-	if left > group/2 {
-		return // extend by half a group or more, not by a block per read
-	}
-	group = min(r.end-first, group)
-	stride := (group + lanes - 1) / lanes
-	if left == 0 {
+	group := min(r.end-first, window, lanes*min(windowRun, window))
+	if hole > 0 {
+		group = min(group, hole)
+		lanes = min(lanes, max(1, (group*f.e.block+smallestHoleLane-1)/smallestHoleLane))
+	} else {
+		r.groupEnd, r.lanes = first+group, lanes
 		r.flights = make(map[int64]*blockFlight)
 	}
-	r.groupEnd = first + group
-	for lo := first + left; lo < r.groupEnd; lo += stride {
-		hi := min(lo+stride, r.groupEnd)
+	stride := (group + lanes - 1) / lanes
+	end := first + group
+	// The lanes that a reserve holds and has not reached ask for their blocks
+	// themselves. All of them are known before the first can be answered. A
+	// single lane has nothing to gain from it, unless the reserve is behind.
+	taking := make(map[int64]*directLane)
+	if lanes > 1 || jumped {
+		f.bmu.Lock()
+		for lo := first; lo < end; lo += stride {
+			if f.laneTakesLocked(lo, min(lo+stride, end)) {
+				if jumped && len(asking.lanes) > 0 && len(asking.lanes) >= limit-1 {
+					taking[lo] = f.newLaneLocked(new(laneGroup), lo)
+					taking[lo].follows = asking
+					continue
+				}
+				taking[lo] = f.newLaneLocked(asking, lo)
+			}
+		}
+		f.bmu.Unlock()
+	}
+	for lo := first; lo < end; lo += stride {
+		hi := min(lo+stride, end)
+		lane := taking[lo]
 		runCtx := ctx
 		if lo != first {
 			runCtx = context.WithValue(runCtx, directTailKey{}, true)
 		}
+		if lane != nil {
+			runCtx = context.WithValue(runCtx, directLaneKey{}, lane)
+		}
+		started := false
 		for idx := lo; idx < hi; idx++ {
 			f.bmu.Lock()
 			fl := f.flights[idx]
-			present := f.presentLocked(idx)
+			if fl != nil && fl.lane != nil {
+				fl = fl.lane // another response has asked for it
+			}
+			needed := !f.inMemoryLocked(idx) || lane != nil && f.reservedLocked(idx)
 			f.bmu.Unlock()
+			needed = needed && !f.onDisk(idx)
 			if fl != nil {
 				r.flights[idx] = fl
 			}
-			if !present {
+			if needed {
 				if hi-idx > maxRun {
 					runCtx = context.WithValue(runCtx, spanFallbackKey{}, maxRun)
 				}
-				f.startRunRecording(runCtx, idx, hi-idx, fetchUrgent, false, r.flights)
+				_, started = f.startRunRecording(runCtx, idx, hi-idx, fetchUrgent, false, r.flights)
 				break
 			}
 		}
+		if lane != nil && !started {
+			f.bmu.Lock()
+			lane.answeredLocked(f, true) // nothing left to ask for
+			f.bmu.Unlock()
+		}
 	}
+}
+
+// reserveRequest is how many blocks the reserve asks for at once. What one
+// request has claimed nobody else asks for, so it must not be large on a
+// connection that is not clearly faster than the film. An encoder would come up
+// behind the reserve there and wait for that single connection to the end.
+// Nor may it be large when nobody knows how fast the film is.
+func (f *remoteFile) reserveRequest() int64 {
+	maxRun, _, _ := f.e.tuning()
+	if f.bitrateFloor.Load() <= 0 || f.slowConnections() {
+		return maxRun
+	}
+	return f.backgroundRun(maxRun)
+}
+
+// slowConnections reports connections measured to be not clearly faster than
+// the film, so that it takes several of them.
+func (f *remoteFile) slowConnections() bool {
+	_, speed, film := f.directCapacity()
+	return speed > 0 && speed < directPlaybackHeadroom*float64(film)
 }
 
 // PrefetchPlaybackRange warms only the open representation at the playhead.
@@ -138,8 +370,6 @@ func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.War
 		return offset, core.ErrNotAvailable
 	}
 	end := offset + min(length, f.size-offset)
-	maxRun, _, _ := f.e.tuning()
-	maxRun = f.backgroundRun(maxRun)
 	ctx = core.WithWarmReadWindow(core.WithReadOrigin(ctx, "playback.reserve", "resume"), window)
 	// A Range often starts well ahead of the last reported viewer position.
 	// Obsolete runs may be retired while we wait for them.
@@ -153,15 +383,15 @@ func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.War
 		}
 		idx := next / f.e.block
 		if !f.diskHas(ctx, idx) {
-			blocks := (end-1)/f.e.block - idx + 1
-			data, err := f.prefetchBlock(ctx, idx, min(maxRun, blocks))
+			blocks := min(f.reserveRequest(), (end-1)/f.e.block-idx+1)
+			data, err := f.prefetchBlock(ctx, idx, blocks)
 			if errors.Is(err, errRunCancelled) && ctx.Err() == nil {
 				if window.Offset()/f.e.block > idx {
 					continue
 				}
 				// A seek or foreground request took this flight. Join the
 				// replacement at the same block before abandoning the fill.
-				data, err = f.prefetchBlock(ctx, idx, min(maxRun, blocks))
+				data, err = f.prefetchBlock(ctx, idx, blocks)
 			}
 			if err != nil {
 				return next, err

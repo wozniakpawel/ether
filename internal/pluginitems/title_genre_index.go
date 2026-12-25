@@ -3,10 +3,12 @@ package pluginitems
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -174,6 +176,226 @@ func insertTitleGenreIndex(pg bool, from string) string {
 	}
 	return "INSERT INTO plugin_title_genres(item_ref,genre) SELECT DISTINCT i.item_ref," + value + " FROM " + from + source +
 		" WHERE f.key IN " + keys + " AND " + predicate + " AND " + value + "<>'';\n"
+}
+
+// maxAncestors is how far up a list looks. A title that is opened is compared
+// with everything above it (BlockedByAncestor).
+const maxAncestors = 4
+
+// orAncestor extends a condition on an item (alias i) to the show, season or
+// album above it: a genre usually stands only there.
+func orAncestor(match string, args []any, decl plugins.MediaKindMeta) (string, []any) {
+	above := ""
+	all := args
+	for n := min(len(decl.Levels)-1, maxAncestors); n > 0; n-- {
+		up, below := "up"+strconv.Itoa(n), "i"
+		if n > 1 {
+			below = "up" + strconv.Itoa(n-1)
+		}
+		cond := strings.NewReplacer("i.item_ref", up+".item_ref", "i.fields", up+".fields").Replace(match)
+		if above != "" {
+			cond += " OR " + above
+		}
+		above = "EXISTS (SELECT 1 FROM plugin_items " + up + " WHERE " + up + ".item_ref=" + below + ".parent_ref AND (" + cond + "))"
+		all = append(slices.Clone(args), all...)
+	}
+	if above == "" {
+		return match, args
+	}
+	return "(" + match + " OR " + above + ")", all
+}
+
+// itemSeqs is the items these keys belong to, a part or chapter to its own.
+func itemSeqs(keys []core.RatingKey) (map[int64][]core.RatingKey, []int64) {
+	items := map[int64][]core.RatingKey{}
+	var seqs []int64
+	for _, key := range keys {
+		seq := key.PluginSeq()
+		if parent, _, ok := key.PluginPart(); ok {
+			seq = parent.PluginSeq()
+		} else if parent, _, ok := key.PluginChapter(); ok {
+			seq = parent.PluginSeq()
+		}
+		if seq > 0 {
+			if items[seq] == nil {
+				seqs = append(seqs, seq)
+			}
+			items[seq] = append(items[seq], key)
+		}
+	}
+	return items, seqs
+}
+
+// unknownGenres returns the keys that belong to titles of unknown genres.
+func (s *Service) unknownGenres(ctx context.Context, keys []core.RatingKey, unknown UnknownGenres) ([]core.RatingKey, error) {
+	items, seqs := itemSeqs(keys)
+	if len(seqs) == 0 {
+		return nil, nil
+	}
+	wanted, arg := store.IntegerKeyRows(store.DialectOf(s.db), seqs)
+	rows, err := s.db.QueryContext(ctx, `WITH wanted(seq) AS (`+wanted+`) SELECT i.seq FROM wanted JOIN plugin_items i ON i.seq=wanted.seq WHERE `+unknown.where(), arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []core.RatingKey
+	for rows.Next() {
+		var seq int64
+		if err := rows.Scan(&seq); err != nil {
+			return nil, err
+		}
+		out = append(out, items[seq]...)
+	}
+	return out, rows.Err()
+}
+
+// BlockedByAncestor reports which of these items stand below one that carries a
+// blocked genre. An item's own genres are on its title.
+func (s *Service) BlockedByAncestor(ctx context.Context, keys []core.RatingKey, genres []string) (map[core.RatingKey]bool, error) {
+	items, seqs := itemSeqs(keys)
+	if len(seqs) == 0 || len(genres) == 0 {
+		return nil, nil
+	}
+	wanted, arg := store.IntegerKeyRows(store.DialectOf(s.db), seqs)
+	rows, err := s.db.QueryContext(ctx, `WITH RECURSIVE wanted(seq) AS (`+wanted+`), line(seq,ref,depth) AS (
+		SELECT i.seq,i.parent_ref,1 FROM wanted JOIN plugin_items i ON i.seq=wanted.seq WHERE i.parent_ref<>''
+		UNION ALL SELECT line.seq,i.parent_ref,line.depth+1 FROM line JOIN plugin_items i ON i.item_ref=line.ref WHERE i.parent_ref<>'' AND line.depth<8)
+		SELECT line.seq,i.plugin_id,i.kind_key,i.fields FROM line JOIN plugin_items i ON i.item_ref=line.ref`, arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type ancestor struct {
+		seq          int64
+		plugin, kind string
+		fields       []byte
+	}
+	var above []ancestor
+	for rows.Next() {
+		var a ancestor
+		if err := rows.Scan(&a.seq, &a.plugin, &a.kind, &a.fields); err != nil {
+			return nil, err
+		}
+		above = append(above, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	names := map[[2]string][]string{}
+	blocked := map[core.RatingKey]bool{}
+	for _, a := range above {
+		kind := [2]string{a.plugin, a.kind}
+		if names[kind] == nil {
+			rec, err := s.GetKind(ctx, a.plugin, a.kind)
+			if err != nil {
+				return nil, err
+			}
+			names[kind] = projectedGenreFields(rec.Decl)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(a.fields, &fields); err != nil {
+			return nil, err
+		}
+		for _, own := range extractStringsFromFields(fields, names[kind]...) {
+			if slices.ContainsFunc(genres, func(genre string) bool { return strings.EqualFold(strings.TrimSpace(genre), own) }) {
+				for _, key := range items[a.seq] {
+					blocked[key] = true
+				}
+			}
+		}
+	}
+	if unknown := s.genresUnknownIn(ctx, ""); unknown.Plugin != "" {
+		unknown, err := s.unknownGenres(ctx, keys, unknown)
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range unknown {
+			blocked[key] = true
+		}
+	}
+	return blocked, nil
+}
+
+// UnknownGenres are titles of a plugin whose genres are not known yet. A viewer
+// with a blocked genre sees none of them.
+type UnknownGenres struct {
+	Plugin string         // "" for none
+	Tops   []core.ItemRef // the titles, each with all that stands below it
+	All    bool           // every title of the plugin
+}
+
+// SetGenresUnknown installs the source of the unknown genres of one kind of
+// titles, "" for any kind.
+func (s *Service) SetGenresUnknown(source func(ctx context.Context, kind string) UnknownGenres) {
+	s.genresUnknown = source
+}
+
+func (s *Service) genresUnknownIn(ctx context.Context, kind string) UnknownGenres {
+	if s.genresUnknown == nil {
+		return UnknownGenres{}
+	}
+	return s.genresUnknown(ctx, kind)
+}
+
+// where is the condition for these titles (alias i): the top, a season or album
+// below it, and what stands below that.
+func (u UnknownGenres) where() string {
+	of := "i.plugin_id=" + sqlString(u.Plugin)
+	if u.All {
+		return of
+	}
+	if len(u.Tops) == 0 {
+		return "0=1"
+	}
+	refs := make([]string, len(u.Tops))
+	for n, ref := range u.Tops {
+		refs[n] = sqlString(string(ref))
+	}
+	tops := "(" + strings.Join(refs, ",") + ")"
+	return "(" + of + " AND (i.item_ref IN " + tops + " OR i.parent_ref IN " + tops +
+		" OR i.parent_ref IN (SELECT mid.item_ref FROM plugin_items mid WHERE mid.parent_ref IN " + tops + ")))"
+}
+
+// or extends a condition for blocked genres (alias i) to these titles.
+func (u UnknownGenres) or(match string) string {
+	if u.Plugin == "" {
+		return match
+	}
+	return "(" + match + " OR " + u.where() + ")"
+}
+
+// HideGenres leaves out the titles that carry one of a viewer's blocked genres,
+// written in any case, under whatever name the plugin keeps them, and what
+// stands below such a title.
+func (s *Service) HideGenres(ctx context.Context, q *BrowseQuery, decl plugins.MediaKindMeta, genres []string) {
+	if len(genres) == 0 {
+		return
+	}
+	d, indexed, extra := store.DialectOf(s.db), s.titleGenresIndexed(ctx), extraTitleGenreFields(decl)
+	match, args := titleGenrePredicate(d, indexed, extra, genres, true)
+	match, args = orAncestor(match, args, decl)
+	unknown := s.genresUnknownIn(ctx, decl.Key)
+	match = unknown.or(match)
+	where, before := "NOT "+match, ""
+	if q.ProjectedVisibility != "" {
+		before = "(" + q.ProjectedVisibility + ") AND "
+	}
+	q.projectedCount = ""
+	if indexed && len(extra) == 0 {
+		// A page looks at its few items one by one. A total looks at all of
+		// them and compares with the blocked titles as a set. The arguments
+		// are the same ones in the same order.
+		set, _ := titleGenrePredicate(d, true, nil, genres)
+		blocked := strings.TrimPrefix(set, "i.item_ref IN ")
+		all := []string{set}
+		for n := min(len(decl.Levels)-1, maxAncestors); n > 0; n-- {
+			all = append(all, "i.parent_ref IN "+blocked)
+			blocked = "(SELECT up.item_ref FROM plugin_items up WHERE up.parent_ref IN " + blocked + ")"
+		}
+		q.projectedCount = before + "NOT (" + unknown.or(strings.Join(all, " OR ")) + ")"
+	}
+	q.ProjectedVisibility, q.ProjectedVisibilityArgs = before+where, append(slices.Clone(q.ProjectedVisibilityArgs), args...)
 }
 
 // indexed says plugin_title_genres holds every item's genres

@@ -54,6 +54,8 @@ type release struct {
 
 	discRecovery   atomic.Pointer[disc] // analysed layout recovered from a legacy vault plan
 	planGate       chan struct{}
+	planViewers    atomic.Int32                       // viewers waiting at planGate
+	planYield      atomic.Pointer[context.CancelFunc] // ends the background build that holds planGate
 	plan           *plan
 	planErr        error       // permanent rejection, cached
 	invalidatePlan atomic.Bool // a persistent layout failed; rebuild on the next open
@@ -145,12 +147,52 @@ func (r *release) ensurePlan(ctx context.Context, prio core.Priority, cacheID st
 func (r *release) ensurePlanWithCandidate(ctx context.Context, prio core.Priority, cacheID string, ready func([]*postedFile)) (*plan, error) {
 	// Opening reads headers too: let them find another listing's copy.
 	r.e.registerHomes(ctx, r, cacheID)
+	if prio == core.PriorityLive {
+		return r.buildPlan(ctx, prio, cacheID, ready, nil)
+	}
+	for {
+		// Background work gives way to a viewer who needs the same plan. The
+		// viewer goes on with the articles read so far; this caller then
+		// takes the viewer's plan.
+		build, yield := context.WithCancel(ctx)
+		p, err := r.buildPlan(build, prio, cacheID, ready, yield)
+		yielded := build.Err() != nil && ctx.Err() == nil
+		yield()
+		if err == nil || !yielded {
+			return p, err
+		}
+	}
+}
+
+// buildPlan builds the plan, or takes the one built meanwhile. yield ends a
+// background build (nil for a viewer).
+func (r *release) buildPlan(ctx context.Context, prio core.Priority, cacheID string, ready func([]*postedFile), yield context.CancelFunc) (*plan, error) {
+	if yield == nil {
+		r.planViewers.Add(1)
+		if running := r.planYield.Load(); running != nil {
+			(*running)()
+		}
+	}
+	var err error
 	select {
 	case r.planGate <- struct{}{}:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		err = ctx.Err()
+	}
+	if yield == nil {
+		r.planViewers.Add(-1)
+	}
+	if err != nil {
+		return nil, err
 	}
 	defer func() { <-r.planGate }()
+	if yield != nil {
+		r.planYield.Store(&yield)
+		defer r.planYield.Store(nil)
+		if r.planViewers.Load() > 0 {
+			yield()
+		}
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

@@ -699,7 +699,7 @@ func (s *Service) requestLink(ctx context.Context, c Candidate) (string, error) 
 	quota := s.quotaTill
 	s.mu.Unlock()
 	if s.now().Before(quota) {
-		return "", ErrQuota
+		return "", &refusedError{err: ErrQuota, until: quota, unasked: true}
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := s.login(ctx); err != nil {
@@ -756,9 +756,9 @@ func (s *Service) requestLink(ctx context.Context, c Candidate) (string, error) 
 				}
 			}
 			s.log.Warn("opensubtitles download quota exhausted", "resets", till.UTC().Format(time.RFC3339))
-			return "", ErrQuota
+			return "", &refusedError{err: ErrQuota, until: till}
 		case resp.StatusCode != http.StatusOK:
-			return "", fmt.Errorf("opensubtitles download: %s: %s", resp.Status, truncate(string(b), 200))
+			return "", refusedResponse(fmt.Errorf("opensubtitles download: %s: %s", resp.Status, truncate(string(b), 200)), resp, s.now())
 		}
 		var dr struct {
 			Link      string `json:"link"`

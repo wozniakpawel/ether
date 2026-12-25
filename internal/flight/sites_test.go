@@ -141,7 +141,7 @@ func TestKeepWaitSiteCancellation(t *testing.T) {
 		{"catalog/write_generation.go", "Add", []string{"g.folds <- struct{}{}", "default"}},
 		{"catalog/browse_tally.go", "foldLibraryTalliesLoop", []string{"<-c.writeGen.folds", "<-ctx.Done()", "<-release.C"}},
 		{"livetv/app_availability.go", "enqueueLocked", []string{"c.wake <- struct{}{}", "default"}},
-		{"livetv/app_availability.go", "runAppAvailability", []string{"<-s.appAvailability.wake", "<-s.appAvailabilityContext.Done()"}},
+		{"livetv/app_availability.go", "runAppAvailabilityChecks", []string{"<-s.appAvailability.wakeAwaited", "<-s.appAvailabilityContext.Done()"}},
 		{"livetv/app_availability.go", "WaitForAppAvailability", []string{"<-check.done", "<-ctx.Done()", "<-s.appAvailabilityDone"}},
 		{"livetv/auth.go", "loadSourceEntry", []string{"r := <-ch", "<-ctx.Done()"}},
 		{"livetv/broadcast_registry.go", "awaitLimit", []string{"<-change.done", "<-wait.Done()"}},

@@ -3,6 +3,7 @@ package livetv
 import (
 	"encoding/json"
 	"strconv"
+	"strings"
 )
 
 // A guide ID can describe more than one regional feed. Keep provider
@@ -30,13 +31,22 @@ func playlistIdentityOf(c Channel) *playlistIdentity {
 	if c.StreamURL != "" {
 		identity.Endpoint = stableID(identity.Family, c.StreamURL)
 	}
-	identity.Label = stableID(identity.Family, c.Name, c.TvgName, normGroup(c.Group))
+	identity.Label = stableID(identity.Family, c.sourceName(), c.TvgName, normGroup(c.Group))
 	input, _ := json.Marshal(struct {
 		Headers map[string]string
 		Archive *ChannelArchive
 	}{headers, c.Archive})
-	identity.Record = stableID(identity.Family, c.StreamURL, c.Name, c.TvgName, c.Group, c.ProviderNumber, c.Logo, string(input))
+	identity.Record = stableID(identity.Family, c.StreamURL, c.sourceName(), c.TvgName, c.Group, c.ProviderNumber, c.Logo, string(input))
 	return identity
+}
+
+// typedBeforeUpdate reports that the owner typed the stored channel's name under
+// a version that kept no ProviderName: the source still sends the row of the last
+// import, and yet the names differ.
+func typedBeforeUpdate(stored, row Channel) bool {
+	return stored.PlaylistIdentity != nil && row.PlaylistIdentity != nil &&
+		stored.PlaylistIdentity.Label == row.PlaylistIdentity.Label &&
+		strings.TrimSpace(stored.Name) != strings.TrimSpace(row.Name)
 }
 
 func (c *Channel) setPlaylistID(id string) {

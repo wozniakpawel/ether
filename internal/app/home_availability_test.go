@@ -286,10 +286,12 @@ func TestNewlyAvailableHomeRowsAcrossProtocols(t *testing.T) {
 			check(names, items)
 		})
 	}
-	t.Run("Plex publishes a newly ready movie on the next hubs read", func(t *testing.T) {
+	t.Run("Plex has a newly ready movie on the next Home it builds", func(t *testing.T) {
+		builds := 0
 		readMovieShelf := func() []string {
 			var body struct{ MediaContainer struct{ Hub []wireRow } }
-			read(a.Handler(), "/hubs", &body)
+			builds++ // each is another request
+			read(a.Handler(), fmt.Sprint("/hubs?build=", builds), &body)
 			for _, row := range body.MediaContainer.Hub {
 				if row.Title == want[1] {
 					var titles []string
@@ -500,25 +502,23 @@ func TestPlexMovieSectionRefreshesAfterRelevantWrites(t *testing.T) {
 		perfbudget.Exceeded(t, "section after a metadata refresh used %d queries, want at most 2", queries)
 	}
 
+	// The finished page is shown on, and the next one built has the new film.
 	newKey := publish(movie(5))
-	admitted, queries := read("")
+	shown, queries := read("")
 	if queries > 2 {
 		perfbudget.Exceeded(t, "admission rebuilt on the request: %d queries, want at most 2", queries)
 	}
-	if !slices.Contains(admitted, newKey.String()) {
-		if !a.quiesce(ctx, 5*time.Second) {
-			t.Fatal("section refresh did not finish")
-		}
-		admitted, _ = read("")
+	if !slices.Equal(shown, warm) {
+		t.Fatalf("section after an admission = %v, want %v", shown, warm)
 	}
-	truth, _ := read("&fixtureCold=1")
-	if !slices.Contains(admitted, newKey.String()) || len(admitted) != 5 || !slices.Equal(admitted, truth) {
-		t.Fatalf("refreshed section = %v, cold section = %v, expected title %s", admitted, truth, newKey)
+	admitted, _ := read("&fixtureCold=1")
+	if !slices.Contains(admitted, newKey.String()) || len(admitted) != 5 {
+		t.Fatalf("new section = %v, expected title %s", admitted, newKey)
 	}
 	if _, err := a.db.ExecContext(ctx, "UPDATE availability_gate SET closed=1 WHERE policy=? AND rating_key=?", gate.GatePolicy, newKey); err != nil {
 		t.Fatal(err)
 	}
-	revoked, _ := read("")
+	revoked, _ := read("&fixtureCold=1")
 	if slices.Contains(revoked, newKey.String()) || len(revoked) != 4 {
 		t.Fatalf("first section response after revocation = %v, revoked title %s", revoked, newKey)
 	}

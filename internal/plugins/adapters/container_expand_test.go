@@ -350,7 +350,7 @@ func TestExactArtistSearchKeepsStoredDiscographyWithoutExpanding(t *testing.T) {
 		return plugins.Response{Status: http.StatusOK, Body: []byte(`{"items":[]}`)}, nil
 	}
 	h.rt.mu.Unlock()
-	search, cancel := context.WithTimeout(core.WithLocalResponse(ctx), time.Second)
+	search, cancel := context.WithTimeout(core.WithLocalResponse(ctx), time.Minute)
 	titles, err := h.kc.Search(search, h.lib, "Fixture Artist", frontend.ItemQuery{}, 20)
 	searchErr := search.Err()
 	cancel()

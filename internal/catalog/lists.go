@@ -373,8 +373,14 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		} else {
 			limit = min(limit, PersonSearchLimit)
 		}
+		named := core.ExplicitSearch(ctx) && !externalID
+		if named && !localLibrary {
+			if err := c.markOutsideTitles(ctx, items, localKeys); err != nil {
+				return nil, err
+			}
+		}
 		sortTitlesForSearch(items)
-		if core.ExplicitSearch(ctx) && !externalID {
+		if named {
 			RankTitleNames(query, items)
 		}
 		if !unfiltered && !personID && core.ViewerSearch(ctx) {
@@ -412,6 +418,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 					if full, ok := loaded[t.Key]; ok && localKeys[t.Key] {
 						full.SearchScore = t.SearchScore
 						full.SearchExactName = t.SearchExactName
+						full.SearchOutside = t.SearchOutside
 						items[i] = full
 					}
 				}
@@ -425,6 +432,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 						full := st.t
 						full.SearchScore = t.SearchScore
 						full.SearchExactName = t.SearchExactName
+						full.SearchOutside = t.SearchOutside
 						items[i] = full
 					}
 				}
@@ -445,8 +453,8 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			for i, t := range items {
 				if full, ok := byRemote[t.Key]; ok {
 					full.SearchScore = t.SearchScore
-					full.SearchOutside = t.SearchOutside
 					full.SearchExactName = t.SearchExactName
+					full.SearchOutside = t.SearchOutside
 					items[i] = full
 				}
 			}
@@ -776,16 +784,20 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				names = matchName
 			}
 			candidateWindow := limit
+			if core.ExplicitSearch(ctx) {
+				// Titles from outside the library move down after this cut.
+				candidateWindow = max(3*limit, 30)
+			}
 			if core.ViewerSearch(ctx) && !unfiltered && limit <= searchCutMaxPage {
 				// Room for the weaker matches the page leaves out.
-				candidateWindow = limit + searchCutWindow
+				candidateWindow = max(candidateWindow, limit+searchCutWindow)
 			}
 			keys, indexScores, exactNames, requiresTitleRows := c.searchIx.searchKeyRanks(sq, wantMovie, wantTV, candidateWindow,
 				localLibrary || core.ScopedSearch(ctx), names)
 			scores, exact = indexScores, exactNames
 			doneLexicon()
 			if useRanked && !requiresTitleRows {
-				local, err = c.readRankedRoots(ctx, query, keys, scores, exact, limit)
+				local, err = c.readRankedRoots(ctx, keys, scores, limit)
 				rankedRoots = err == nil && c.writeGen.Load() == generation && c.tail.cur.Load() == nil &&
 					!c.TMDBConfigured() && len(c.sourceSearches(wantMovie, wantTV)) == 0
 				if rankedRoots {

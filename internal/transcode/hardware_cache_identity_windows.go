@@ -10,6 +10,26 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
+// displayDriverIdentity names an adapter with what its driver entry says. A
+// virtual display can lack the version or the whole entry. That is a fact about
+// it like any other and does not keep the other adapters from being recognized.
+func displayDriverIdentity(id, driver string) string {
+	facts := []string{id, driver}
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Control\Class\`+driver, registry.QUERY_VALUE)
+	if err != nil {
+		return strings.Join(append(facts, "no-entry"), ":")
+	}
+	defer key.Close()
+	for _, name := range []string{"DriverVersion", "DriverDate", "InfPath"} {
+		value, _, err := key.GetStringValue(name)
+		if err != nil {
+			value = "no-" + name
+		}
+		facts = append(facts, value)
+	}
+	return strings.Join(facts, ":")
+}
+
 // Enumerate present display adapters through SetupAPI. WMI and FFmpeg are
 // deliberately avoided here so validating a saved result launches no tools.
 func hardwareHostIdentity() ([]string, error) {
@@ -36,29 +56,12 @@ func hardwareHostIdentity() ([]string, error) {
 			return nil, err
 		}
 		value, err := windows.SetupDiGetDeviceRegistryProperty(devices, dev, windows.SPDRP_DRIVER)
-		if errors.Is(err, windows.ERROR_INVALID_DATA) {
+		driver, _ := value.(string)
+		if err != nil || driver == "" {
 			ids = append(ids, id+":no-driver")
 			continue
 		}
-		if err != nil {
-			return nil, err
-		}
-		driver, ok := value.(string)
-		if !ok || driver == "" {
-			return nil, fmt.Errorf("missing display driver key for %s", id)
-		}
-		key, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Control\Class\`+driver, registry.QUERY_VALUE)
-		if err != nil {
-			return nil, err
-		}
-		version, _, versionErr := key.GetStringValue("DriverVersion")
-		date, _, _ := key.GetStringValue("DriverDate")
-		inf, _, _ := key.GetStringValue("InfPath")
-		_ = key.Close()
-		if versionErr != nil {
-			return nil, versionErr
-		}
-		ids = append(ids, strings.Join([]string{id, driver, version, date, inf}, ":"))
+		ids = append(ids, displayDriverIdentity(id, driver))
 	}
 	slices.Sort(ids)
 	os := windows.RtlGetVersion()

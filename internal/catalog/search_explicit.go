@@ -16,6 +16,9 @@ import (
 const (
 	explicitTMDBSearchWait = 1500 * time.Millisecond
 	externalIDSearchWait   = 125 * time.Millisecond
+	// searchProviderWait is the most one search waits for the provider in all:
+	// for a place among the refreshes, the answer and its commit.
+	searchProviderWait = 2500 * time.Millisecond
 )
 
 type explicitTMDBRequestKey struct{}
@@ -33,9 +36,9 @@ func (c *Catalog) cachedExplicitTMDBSearch(ctx context.Context, key string, wait
 }
 
 // awaitExplicitTMDBSearch is cachedExplicitTMDBSearch for a title search the
-// viewer's response waits on: it returns TMDB's answer once the lookup ends,
-// however long the server takes to run it. The lookup's request timeout
-// (explicitTMDBSearchWait) still bounds a slow or unreachable TMDB.
+// viewer's response waits on: it returns TMDB's answer once the lookup ends, or
+// nothing after searchPatience. The lookup's request timeout
+// (explicitTMDBSearchWait) bounds a slow or unreachable TMDB.
 func (c *Catalog) awaitExplicitTMDBSearch(ctx context.Context, key string, fetch func(context.Context) ([]core.Title, error)) ([]core.Title, bool) {
 	return c.explicitTMDBSearch(ctx, key, fetch, func(lookup func(context.Context) (any, error)) (any, error) {
 		return c.awaitHydrationValue(withoutReadWaitBudget(core.WithoutLocalResponse(ctx)), key, lookup)

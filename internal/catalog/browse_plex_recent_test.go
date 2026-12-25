@@ -156,11 +156,11 @@ func TestPostgresPlexHomeRecentlyAddedRestrictedMovies(t *testing.T) {
 	check(2, 2)
 	checkReleased(2)
 	exec(`DELETE FROM catalog_owner_tags WHERE key=?`, parent)
-	check(0, 1, named) // A tag outside the movie library still suppresses the unnamed fallback.
+	check(0, 1, named)
 	exec(`DELETE FROM catalog_owner_tags WHERE key=?`, core.PluginKeyOffset+1)
-	check(0, 2, unnamed, named)
-	checkReleased(0, unnamed, named)
+	check(0, 1, named)
+	checkReleased(0, named)
 	exec(`DROP INDEX catalog_titles_latest_movie_label`)
-	checkReleased(0, unnamed, named)
-	check(0, 2, unnamed, named)
+	checkReleased(0, named)
+	check(0, 1, named)
 }

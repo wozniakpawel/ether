@@ -66,6 +66,8 @@ func TestMixedTitleFactsHydration(t *testing.T) {
 				{Key: show, Type: core.TypeShow}, {Key: movie, Type: core.TypeMovie}, {Key: empty, Type: core.TypeMovie}}
 			readCtx, stats := store.WithQueryStats(ctx)
 			stats.TrackAllStatements()
+			// Without the shared facts of shows, which a page has read before.
+			c.showVersionsAbsent = time.Now()
 			if err := c.hydrateStoredFacts(readCtx, items, tc.set|factAirAdded); err != nil {
 				t.Fatal(err)
 			}

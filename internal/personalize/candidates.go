@@ -131,8 +131,10 @@ type userModel struct {
 	// first: the quick rows of the first shared model there has ever been,
 	// served until the whole one is built (installFirstModel).
 	first bool
-	// partial: a first model whose rows are not all there yet.
+	// partial: a first model that would show only a few rows yet.
 	partial bool
+	// step counts the rows a first model has got since its draft.
+	step int
 	// rules is the modelRules the build ran with, 0 before they were recorded.
 	rules int
 }

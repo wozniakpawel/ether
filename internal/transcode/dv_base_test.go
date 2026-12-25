@@ -18,7 +18,11 @@ func TestNativePlexAppleTVUsesCopyOnlyHDR10Base(t *testing.T) {
 				t.Fatalf("base-layer decision: %+v", d)
 			}
 			args := buildArgs(baseSpec(info, d))
-			mustContain(t, args, "-c:v copy -bsf:v dovi_rpu=strip=1", "-c:a copy")
+			want := "-c:v copy -bsf:v filter_units=remove_types=62|63"
+			if container == ContainerMatroska {
+				want = "-c:v copy -bsf:v dovi_rpu=strip=1"
+			}
+			mustContain(t, args, want, "-c:a copy")
 			mustNotContain(t, args, "-strict unofficial", "libx265", "libx264", "-filter_complex", "tonemap")
 			attrs := HLSVariantAttributes(info, d)
 			if strings.Contains(attrs, "dvh1") || strings.Contains(attrs, "SUPPLEMENTAL-CODECS") || !strings.Contains(attrs, "VIDEO-RANGE=PQ") {
@@ -55,13 +59,13 @@ func TestPreserveDV81OnCapableFMP4HLSPlayer(t *testing.T) {
 			attrs := HLSVariantAttributes(info, d)
 			if tc.wantDV {
 				mustContain(t, args, "-tag:v hvc1", "strict=unofficial")
-				mustNotContain(t, args, "dovi_rpu=strip=1")
+				mustNotContain(t, args, "dovi_rpu", "filter_units")
 				if !strings.Contains(attrs, `SUPPLEMENTAL-CODECS="dvh1.08.06/db1p"`) ||
 					!strings.Contains(attrs, `CODECS="hvc1.`) || !strings.Contains(attrs, "VIDEO-RANGE=PQ") {
 					t.Fatal(attrs)
 				}
 			} else {
-				mustContain(t, args, "dovi_rpu=strip=1")
+				mustContain(t, args, "-bsf:v "+stripDolbyVisionFilter(tc.container, info.Video()))
 				if strings.Contains(attrs, "SUPPLEMENTAL-CODECS") {
 					t.Fatal(attrs)
 				}
@@ -83,7 +87,7 @@ func TestNativePlexAppleTVProfile7RemovesEnhancementLayer(t *testing.T) {
 				t.Fatalf("profile 7 must retain the HDR10 base: %+v", d)
 			}
 			args := buildArgs(baseSpec(info, d))
-			mustContain(t, args, "-c:v copy -bsf:v dovi_rpu=strip=1,filter_units=remove_types=62|63")
+			mustContain(t, args, "filter_units=remove_types=62|63")
 			mustNotContain(t, args, "libx265", "libx264", "-filter_complex", "tonemap")
 			attrs := HLSVariantAttributes(info, d)
 			if strings.Contains(attrs, "dvh1") || strings.Contains(attrs, "SUPPLEMENTAL-CODECS") || !strings.Contains(attrs, "VIDEO-RANGE=PQ") {
@@ -190,7 +194,7 @@ func TestUnsupportedDVProfileDeliversHDR10Base(t *testing.T) {
 			if d.Kind != core.DecisionRemux || !d.VideoCopy || !d.StripDolbyVision || d.ToneMap {
 				t.Fatalf("profile=%d container=%s: %+v", profile, container, d)
 			}
-			mustContain(t, buildArgs(baseSpec(info, d)), "dovi_rpu=strip=1")
+			mustContain(t, buildArgs(baseSpec(info, d)), stripDolbyVisionFilter(container, info.Video()))
 			attrs := HLSVariantAttributes(info, d)
 			if strings.Contains(attrs, "dvh1") || strings.Contains(attrs, "SUPPLEMENTAL-CODECS") || !strings.Contains(attrs, "VIDEO-RANGE=PQ") {
 				t.Fatal(attrs)

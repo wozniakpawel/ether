@@ -309,7 +309,7 @@ func snapshotBeforeUpgrade(ctx context.Context, db *sql.DB, path string, ms []mi
 			cleanup()
 			return false, err
 		}
-		background.snapshot.Store(&fencedSnapshot{path: path, mark: mark})
+		background.snapshot.Store(newFencedSnapshot(path, mark))
 		storeLog().Info("store: the pre-migrate snapshot will be copied in the background", "path", dst)
 		return false, nil
 	}

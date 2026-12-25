@@ -62,7 +62,7 @@ func TestPendingTuneCanBeInspectedAndStoppedWithoutWaitingForUpstream(t *testing
 	go func() { _, err := s.Tune(context.Background(), u, c.ID, core.ClientCaps{}); done <- err }()
 	select {
 	case <-entered:
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("tune did not reach upstream")
 	}
 	stopped := make(chan error, 1)
@@ -79,7 +79,7 @@ func TestPendingTuneCanBeInspectedAndStoppedWithoutWaitingForUpstream(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("monitor/stop blocked behind upstream I/O")
 	}
 	select {
@@ -87,7 +87,7 @@ func TestPendingTuneCanBeInspectedAndStoppedWithoutWaitingForUpstream(t *testing
 		if !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("stopped tune kept running")
 	}
 }

@@ -77,6 +77,44 @@ func TestHLSCopyReservesProviderCadenceBeforeFirstPlaylist(t *testing.T) {
 	}
 }
 
+type hangingRelay struct {
+	startingLiveRelay
+	closing, letGo, closed chan struct{}
+}
+
+func (h *hangingRelay) Close() error {
+	close(h.closing)
+	<-h.letGo
+	close(h.closed)
+	return nil
+}
+
+// An ffmpeg that hangs in a write to a slow disk can't be ended before that is through.
+// The producer that takes its place starts all the same, and the old one is ended.
+func TestRelayReplacementDoesNotWaitForAHangingProducer(t *testing.T) {
+	s := &Service{ctx: t.Context(), o: Options{Logger: slog.New(slog.DiscardHandler)}}
+	ss := &session{ctx: t.Context(), info: SessionInfo{ID: "slow-disk"}}
+	dec := core.Decision{Container: "mpegts", VideoCopy: true}
+	p := s.newRelayProducer(ss, core.MediaInfo{}, ss.caps, dec, relaySegment)
+	defer p.close()
+	old := &hangingRelay{closing: make(chan struct{}), letGo: make(chan struct{}), closed: make(chan struct{})}
+	canceled := false
+	if err := p.adopt("copy", old, func() { canceled = true }, core.MediaInfo{}, dec, relaySegment, true); err != nil {
+		t.Fatal(err)
+	}
+	next := &startingLiveRelay{}
+	if err := p.adopt("encode", next, func() {}, core.MediaInfo{}, core.Decision{Container: "mpegts", VideoCodec: "h264"}, relaySegment, true); err != nil {
+		t.Fatal(err)
+	}
+	// Here the old one still hangs.
+	if p.hls != core.HLSSession(next) || !canceled {
+		t.Fatalf("the new producer took over: %t, the old one was stopped: %t", p.hls == core.HLSSession(next), canceled)
+	}
+	<-old.closing
+	close(old.letGo)
+	<-old.closed
+}
+
 func TestVelaRelayCopyFallbackKeepsPlaylistMovingAfterFirstCut(t *testing.T) {
 	ctx := t.Context()
 	s := &Service{ctx: ctx, o: Options{Logger: slog.New(slog.DiscardHandler)}}

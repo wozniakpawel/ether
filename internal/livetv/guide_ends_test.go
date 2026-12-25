@@ -11,31 +11,24 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestLastProgrammeEndsMatchTheWholeGuide(t *testing.T) {
 	s := testService(t, Options{})
 	ctx := t.Context()
-	exec := func(q string, args ...any) {
+	programme := func(storage, channel string, start, end int64) {
 		t.Helper()
-		if _, err := s.o.DB.ExecContext(ctx, q, args...); err != nil {
+		if _, err := livetvtest.InsertAiring(ctx, s.o.DB, storage, channel, start, end, "{}"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	programme := func(storage, channel string, start, end int64) {
-		t.Helper()
-		exec(`INSERT INTO livetv_programmes(source_id, channel_id, start_ms, end_ms, data) VALUES(?,?,?,?,'{}')`, storage, channel, start, end)
-	}
 	now := guideTestNow.UnixMilli()
 	const hour = int64(3600_000)
-	// "staged" is served from a generation; its replaced and its unfinished
-	// generation, and rows under its own name, are not the guide.
-	exec(`INSERT INTO livetv_guide_generations(storage_id, source_id, active) VALUES('staged:1','staged',1),('staged:2','staged',0)`)
-	programme("staged:1", "news", now, now+2*hour)
-	programme("staged:1", "news", now-hour, now+3*hour) // ends last, does not start last
-	programme("staged:2", "news", now, now+90*hour)
-	programme("staged", "news", now, now+99*hour)
+	programme("long", "news", now, now+2*hour)
+	programme("long", "news", now-hour, now+3*hour) // ends last, does not start last
+	programme("removed:1:long", "news", now, now+99*hour)
 	// The same channel id in another source, and a guide that is over.
 	programme("plain", "news", now, now+hour)
 	programme("plain", "past", now-9*hour, now-8*hour)
@@ -43,10 +36,10 @@ func TestLastProgrammeEndsMatchTheWholeGuide(t *testing.T) {
 		programme("plain", fmt.Sprint("unused", i), now, now+hour)
 	}
 
-	keys := map[guideKey]bool{{"staged", "news"}: true, {"plain", "news"}: true, {"plain", "past"}: true,
-		{"plain", "no programmes"}: true, {"no such source", "news"}: true, {"staged:1", "news"}: true, {"", ""}: true}
+	keys := map[guideKey]bool{{"long", "news"}: true, {"plain", "news"}: true, {"plain", "past"}: true,
+		{"plain", "no programmes"}: true, {"no such source", "news"}: true, {"", ""}: true}
 	want := map[guideKey]int64{}
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, MAX(end_ms) FROM livetv_active_programmes GROUP BY source_id, channel_id`)
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT source_id, channel_id, MAX(end_ms) FROM livetv_active_airings GROUP BY source_id, channel_id`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,15 +61,14 @@ func TestLastProgrammeEndsMatchTheWholeGuide(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !maps.Equal(got, want) || len(got) != 3 || got[guideKey{"staged", "news"}] != now+3*hour {
+	if !maps.Equal(got, want) || len(got) != 3 || got[guideKey{"long", "news"}] != now+3*hour {
 		t.Fatalf("got %v, the whole guide says %v", got, want)
 	}
 
 	if store.DialectOf(s.o.DB) != store.SQLite {
 		return
 	}
-	plan, err := s.o.DB.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT MAX(p.end_ms) FROM livetv_programmes p WHERE p.source_id=`+
-		guideStorageFor("'plain'")+` AND p.channel_id='news'`)
+	plan, err := s.o.DB.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT `+guideForm{lean: true}.lastEnd("'plain'", "'news'"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +82,7 @@ func TestLastProgrammeEndsMatchTheWholeGuide(t *testing.T) {
 		}
 		steps.WriteString(detail + "\n")
 	}
-	if !strings.Contains(steps.String(), "COVERING INDEX livetv_programmes_guide_end") {
+	if !strings.Contains(steps.String(), "SEARCH p USING INDEX livetv_airings_channel (channel=? AND start_ms>?)") {
 		t.Fatalf("a channel's last programme is not read from the index:\n%s", steps.String())
 	}
 }

@@ -104,6 +104,14 @@ func (p *borrowed) TrickplayFailed(id string, request *core.TrickplayRequest) bo
 	return ok && failures.TrickplayFailed(id, request)
 }
 
+func (p *borrowed) StoredTrickplayIndex(src core.TrickplaySource) string {
+	stored, ok := p.TrickplayProvider.(core.StoredTrickplay)
+	if !ok {
+		return ""
+	}
+	return stored.StoredTrickplayIndex(src)
+}
+
 func (p *borrowed) RequestTrickplay(ctx context.Context, src core.TrickplaySource) {
 	o := p.owner
 	o.mu.Lock()

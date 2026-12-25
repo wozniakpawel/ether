@@ -36,7 +36,6 @@ var generators = []generator{
 	{KindNewThisWeek, (*builder).genNewThisWeek},
 	{KindComfort, (*builder).genComfort},
 	{KindDifferent, (*builder).genDifferent},
-	{KindShortOnTime, (*builder).genShortOnTime},
 	{KindFranchise, (*builder).genFranchise},
 	{KindLLM, (*builder).genLLM},
 	{KindTraktRecs, (*builder).genTrakt},
@@ -58,13 +57,16 @@ var generators = []generator{
 	// TV Shows → Recommended lenses (lenses_tv.go).
 	{KindNewSeasons, (*builder).genNewSeasons},
 	{KindFinishShow, (*builder).genFinishShow},
+	{KindNetwork, (*builder).genNetwork},
+	{KindStandalone, (*builder).genStandalone},
+	// These load the details their titles lack, one title after another. A
+	// server without any Home yet shows the rows above in the meantime.
+	{KindShortOnTime, (*builder).genShortOnTime},
 	{KindStartNew, (*builder).genStartNew},
 	{KindBinge, (*builder).genBinge},
 	{KindSticksLanding, (*builder).genSticksLanding},
 	{KindLimited, (*builder).genLimited},
 	{KindAiringTaste, (*builder).genAiringTaste},
-	{KindNetwork, (*builder).genNetwork},
-	{KindStandalone, (*builder).genStandalone},
 }
 
 func newRow(kind, id, title, reason string, items []candItem) *candRow {

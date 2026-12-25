@@ -270,7 +270,8 @@ func withHealthDeadline(ctx context.Context, minimum time.Duration, local bool) 
 
 // Opaque archives can spend the entire ordinary check identifying volumes.
 // Allow one absolute window for the Play, including discovery and checks of
-// backup copies, within the normal validation budget.
+// backup copies, within the normal validation budget. A ready copy does not
+// wait for its end (graceHedge, playStartHedge).
 const obfuscatedPlayBudget = 14 * time.Second
 
 func obfuscatedPlayDeadline(ctx context.Context, rel core.Release) time.Time {
@@ -296,19 +297,11 @@ func noteObfuscatedPlayCheck(ctx context.Context, id string) {
 	p.obfuscated[id] = true
 }
 
-// Called only while the lead is still checking. Equivalent Usenet copies
-// keep their existing hedge, while a worse route waits for the lead's verdict.
-func holdForObfuscatedLead(ctx context.Context, lead, backup candidate) bool {
-	if protocolOf(lead.rel) == protocolOf(backup.rel) && earlyEquivalent(lead, backup) {
-		return false
-	}
-	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
-	if p == nil {
-		return false
-	}
+// identifying reports whether the check of release id needed the longer window.
+func (p *unverifiedPool) identifying(id string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.obfuscated[lead.rel.ID]
+	return p.obfuscated[id]
 }
 
 func pastPlayDeadline(ctx context.Context) bool {

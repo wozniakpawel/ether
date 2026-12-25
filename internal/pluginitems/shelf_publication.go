@@ -85,7 +85,7 @@ func (s *Service) BrowseShelfPages(ctx context.Context, scope string, publish, r
 	q := queries[0]
 	rank := *q.ShelfPolicy
 	rank.LibraryPolicy, rank.ScopePolicy, rank.CollectionID = q.Policy, q.ScopePolicy, q.CollectionID
-	rank.TitleGenresIndexed = s.titleGenresIndexed(readCtx)
+	rank.TitleGenresIndexed, rank.GenresUnknown = s.titleGenresIndexed(readCtx), s.genresUnknownIn(readCtx, rank.Decl.Key)
 	program := shelfStaticProgram(store.DialectOf(s.db), rank)
 	scopeHash, _ := json.Marshal([]any{scope, program.hash, rank.Viewer.DigitalOnly, rank.Viewer.AllowUpcoming})
 	sum := sha256.Sum256(scopeHash)

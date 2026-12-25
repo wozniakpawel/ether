@@ -103,9 +103,9 @@ func TestRestrictedMovieLibraryCountUsesLiveLabelSet(t *testing.T) {
 			}
 		}
 	}
-	check(1, 2, 3)
+	check(1, 3) // The unnamed movie doesn't carry the label.
 	exec(`INSERT INTO catalog_owner_tags(key,tag) VALUES(?,'featured clips')`, core.PluginKeyOffset+1)
-	check(1, 3) // A tag outside the movie library disables the unnamed fallback.
+	check(1, 3) // Nor does a tag outside the movie library change that.
 	exec(`INSERT INTO catalog_owner_tags(key,tag) VALUES (1,'featured clips'),(50,'featured clips')`)
 	check(1, 3, 5) // The name and tag overlap on movie 1 and count it once.
 	exec(`UPDATE collections_members SET shared=1 WHERE spec_id=71 AND key=4`)
@@ -115,19 +115,19 @@ func TestRestrictedMovieLibraryCountUsesLiveLabelSet(t *testing.T) {
 	c.SetNow(func() time.Time { return now.Add(2 * time.Minute) })
 	check(1, 3, 4, 5, 6, 8)
 	exec(`DELETE FROM catalog_owner_tags WHERE tag='featured clips'`)
-	check(1, 2, 3, 4, 6, 8) // The unnamed movie returns and the tag-only movie drops out.
+	check(1, 3, 4, 6, 8) // The tag-only movie drops out.
 	exec(`UPDATE collections_members SET shared=0 WHERE spec_id=71 AND key=3`)
-	check(1, 2, 4, 6, 8)
+	check(1, 4, 6, 8)
 
 	exec(`UPDATE collections_members SET shared=1 WHERE spec_id=71 AND key=51`)
 	filter.IncludeCollectionNames = append(filter.IncludeCollectionNames, " Second Label ")
-	check(1, 2, 4, 6, 8, 11, 14)
+	check(1, 4, 6, 8, 11, 14)
 	filter.ExcludeCollectionNames = []string{" Blocked "}
 	exec(`INSERT INTO catalog_owner_tags(key,tag) VALUES (1,'blocked')`)
-	check(2, 4, 6, 8, 14)
+	check(4, 6, 8, 14)
 	exec(`DELETE FROM catalog_owner_tags WHERE tag='blocked'`)
 	exec(`UPDATE collections_members SET shared=0 WHERE spec_id=74 AND key=51`)
-	check(1, 2, 4, 6, 8, 11, 14)
+	check(1, 4, 6, 8, 11, 14)
 
 	// A pinned movie with an unknown release still has to pass the view's
 	// name rule. The PostgreSQL movie-name index cannot supply this row.
@@ -136,11 +136,11 @@ func TestRestrictedMovieLibraryCountUsesLiveLabelSet(t *testing.T) {
 	exec(`INSERT INTO resolver_pins(rating_key,release_id,release_json,pinned_at) VALUES (9,'test','{}',1)`)
 	pinned = true
 	c.SetPlaybackPins(func(key core.RatingKey) bool { return key == 9 })
-	check(1, 2, 4, 6, 8, 9, 11, 14)
+	check(1, 4, 6, 8, 9, 11, 14)
 	exec(`DELETE FROM resolver_pins WHERE rating_key=9`)
 	pinned = false
 	c.SetPlaybackPins(func(core.RatingKey) bool { return false })
-	check(1, 2, 4, 6, 8, 11, 14)
+	check(1, 4, 6, 8, 11, 14)
 }
 
 func TestRestrictedShowLibraryCountMatchesLiveAdmission(t *testing.T) {

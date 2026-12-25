@@ -36,7 +36,7 @@ type continuousEncoder struct {
 	hasRTXFailure bool
 	rtxFailed     continuousRTXAttemptKey
 	req           EncoderRequest
-	dir           string
+	dir           string // its own folder, or empty while it needs none (makeDir)
 	frames        chan RawFrame
 	writeMu       chan struct{}
 	tick          int64
@@ -180,16 +180,6 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 			release()
 		}
 	}()
-	dir, e := os.MkdirTemp(m.tempDir, "continuous-")
-	if e != nil {
-		return nil, e
-	}
-	clean := true
-	defer func() {
-		if clean {
-			os.RemoveAll(dir)
-		}
-	}()
 	if r.StartSeq < 0 {
 		r.StartSeq = 0
 	}
@@ -206,7 +196,6 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 	enc := &continuousEncoder{
 		continuousProcess: &continuousProcess{ctx: encCtx, cancel: encCancel, done: make(chan struct{}), stderr: newTailBuffer(24)},
 		req:               r,
-		dir:               dir,
 		frames:            make(chan RawFrame, depth),
 		writeMu:           make(chan struct{}, 1),
 		stream:            newContinuousFanout(),
@@ -215,11 +204,23 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 		slot:              slot,
 	}
 	enc.index = newContinuousSegmentIndex(enc)
+	if r.DVRCache == nil {
+		if e := enc.makeDir(); e != nil { // the store writes its files there
+			encCancel()
+			return nil, e
+		}
+	}
 	// Clients read the live window from memory, never from the disk.
-	enc.store, e = newBudgetedContinuousStore(dir, enc.index.memoryCount(), enc.index.kick, r.DVRCache, r.DVRWindow > 0)
+	enc.store, e = newBudgetedContinuousStore(enc.dir, enc.index.memoryCount(), enc.index.kick, r.DVRCache, r.DVRWindow > 0)
 	if e != nil {
 		encCancel()
+		_ = os.RemoveAll(enc.dir)
 		return nil, e
+	}
+	enc.store.onDestroy = func() {
+		if enc.dir != "" {
+			_ = removeAllRetry(enc.dir)
+		}
 	}
 	defer func() {
 		if !ok {
@@ -232,7 +233,6 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 	if e != nil {
 		return nil, e
 	}
-	enc.store.onDestroy = func() { _ = removeAllRetry(dir) }
 
 	cleanup := sync.OnceFunc(func() {
 		release()
@@ -432,7 +432,6 @@ func (m *Manager) StartEncoder(ctx context.Context, r EncoderRequest) (Continuou
 		}
 	}()
 	ok = true
-	clean = false
 	return enc, nil
 }
 
@@ -693,6 +692,23 @@ func (e *continuousEncoder) OpeningDiagnostic() string {
 		}
 	}
 	return tail(logredact.String(diagnostic), 1500)
+}
+
+// makeDir makes the encoder's own folder if it has none. Most need none: a disk that
+// is busy with a database can take half a minute for one, and a viewer waits meanwhile.
+func (e *continuousEncoder) makeDir() (err error) {
+	if e.dir == "" {
+		e.dir, err = os.MkdirTemp(e.m.tempDir, "continuous-")
+	}
+	return err
+}
+
+// workDir is the folder its programs run in.
+func (e *continuousEncoder) workDir() string {
+	if e.dir == "" {
+		return e.m.tempDir
+	}
+	return e.dir
 }
 
 func (e *continuousEncoder) Close() error {

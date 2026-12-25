@@ -370,7 +370,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		OnBuilt:    a.refreshPersonalHomes,
 		// Background training waits while anyone is streaming.
 		Busy: func() bool {
-			if a.playback != nil && len(a.playback.Sessions()) > 0 {
+			if a.somebodyWatches() {
 				return true
 			}
 			return len(a.placedViewingSessions()) > 0

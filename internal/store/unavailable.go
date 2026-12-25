@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"io"
@@ -10,6 +11,8 @@ import (
 	"syscall"
 
 	"github.com/jackc/pgx/v5/pgconn"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/braedonsaunders/ether/internal/sockerr"
 )
@@ -53,6 +56,27 @@ func IsUnavailable(err error) bool {
 	msg := err.Error()
 	return strings.Contains(msg, "conn closed") || strings.Contains(msg, "connection reset") ||
 		strings.Contains(msg, "broken pipe") || strings.Contains(msg, "unexpected EOF")
+}
+
+// IsTemporary reports a database that could not answer this time: unreachable,
+// locked by another writer, or closing. It judges errors of the database only;
+// any other time-out looks the same.
+func IsTemporary(err error) bool {
+	if errors.Is(err, sql.ErrConnDone) || IsUnavailable(err) {
+		return true
+	}
+	var sqliteErr *sqlite.Error
+	if errors.As(err, &sqliteErr) {
+		code := sqliteErr.Code() & 0xff
+		return code == sqlite3.SQLITE_BUSY || code == sqlite3.SQLITE_LOCKED
+	}
+	// database/sql does not export its closed-DB error.
+	for current := err; current != nil; current = errors.Unwrap(current) {
+		if current.Error() == "sql: database is closed" {
+			return true
+		}
+	}
+	return false
 }
 
 // unavailableCode classifies PostgreSQL SQLSTATEs that mean "the server is

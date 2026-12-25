@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/hoststat"
+	"github.com/braedonsaunders/ether/internal/logfile"
 	"github.com/braedonsaunders/ether/internal/playback"
 )
 
@@ -173,6 +174,7 @@ func (w *watchdog) armForceExit() {
 	}
 	time.AfterFunc(grace, func() {
 		w.log.Error("watchdog: shutdown did not finish; forcing exit", "grace", grace)
+		logfile.Flush()
 		exit()
 	})
 }

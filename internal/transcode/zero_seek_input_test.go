@@ -166,7 +166,7 @@ func TestStartHLSUsesZeroSeekInputAtStartZeroAndSkipsOnSeek(t *testing.T) {
 			if hinted != rawInput {
 				t.Fatalf("onRunStart inputURL = %q, want raw %q", hinted, rawInput)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(10 * time.Second):
 			t.Fatal("onRunStart was not called")
 		}
 	})

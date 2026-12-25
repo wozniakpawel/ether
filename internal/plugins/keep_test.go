@@ -137,78 +137,89 @@ func TestKeepTunnelAdmission(t *testing.T) {
 	}
 }
 
-// Keep never queues ahead of a viewer and never takes an origin's last slot.
-// With one slot there is none it may take, so it is refused at once.
-func TestKeepFetchReserve(t *testing.T) {
+// Keep and a plugin's jobs never queue ahead of a viewer and never take an
+// origin's last slot. With one slot there is none Keep may take, so it is
+// refused at once; a job, which nothing repeats, takes its turn.
+func TestBackgroundFetchReserve(t *testing.T) {
 	for _, limit := range []int{0, 1, 2, 6} {
-		for _, direct := range []bool{false, true} {
-			t.Run(fmt.Sprintf("limit=%d/direct=%t", limit, direct), func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					l := newFetchHostLimiter(limit)
-					keep, play := core.WithKeptBackground(t.Context()), core.WithExplicitPlay(t.Context())
-					const target = "https://upstream.invalid/search"
-					acquire := func(ctx context.Context) (func(), error) {
-						if direct {
-							return l.acquireKey(ctx, fetchHostKey(target))
-						}
-						return l.Acquire(ctx, target)
+		testFetchReserve(t, "Keep", limit, core.WithKeptBackground)
+		testFetchReserve(t, "a job", limit, wasm.WithBackgroundCall)
+	}
+}
+
+func testFetchReserve(t *testing.T, who string, limit int, background func(context.Context) context.Context) {
+	t.Helper()
+	for _, direct := range []bool{false, true} {
+		t.Run(fmt.Sprintf("%s/limit=%d/direct=%t", who, limit, direct), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				l := newFetchHostLimiter(limit)
+				keep, play := background(t.Context()), core.WithExplicitPlay(t.Context())
+				const target = "https://upstream.invalid/search"
+				acquire := func(ctx context.Context) (func(), error) {
+					if direct {
+						return l.acquireKey(ctx, fetchHostKey(target))
 					}
-					if l.limit == 1 {
-						if _, err := acquire(keep); !errors.Is(err, core.ErrWaitingForSlot) {
-							t.Fatal("Keep with one slot:", err)
-						}
-						viewer, err := acquire(play)
-						if err != nil {
-							t.Fatal(err)
-						}
-						viewer()
-						return
+					return l.Acquire(ctx, target)
+				}
+				if l.limit == 1 {
+					release, err := acquire(keep)
+					if core.KeepWork(keep) != errors.Is(err, core.ErrWaitingForSlot) {
+						t.Fatal(who, "with one slot:", err)
 					}
-					var held []func()
-					for range l.limit - 1 {
-						release, err := acquire(keep)
-						if err != nil {
-							t.Fatal(err)
-						}
-						held = append(held, release)
-					}
-					defer func() {
-						for _, release := range held {
-							release()
-						}
-					}()
-					waiting, cancel := context.WithCancel(keep)
-					defer cancel()
-					got := make(chan func(), 1)
-					go func() {
-						release, err := acquire(waiting)
-						if err != nil {
-							t.Error(err)
-						}
-						got <- release
-					}()
-					synctest.Wait()
-					if len(got) != 0 {
-						t.Fatal("Keep took the viewer slot")
+					if err == nil {
+						release()
 					}
 					viewer, err := acquire(play)
 					if err != nil {
 						t.Fatal(err)
 					}
 					viewer()
-					synctest.Wait()
-					if len(got) != 0 {
-						t.Fatal("Keep took the last free slot")
+					return
+				}
+				var held []func()
+				for range l.limit - 1 {
+					release, err := acquire(keep)
+					if err != nil {
+						t.Fatal(err)
 					}
-					held[0]()
-					release := <-got
-					if release == nil {
-						t.Fatal("Keep did not recover")
+					held = append(held, release)
+				}
+				defer func() {
+					for _, release := range held {
+						release()
 					}
-					release()
-				})
+				}()
+				waiting, cancel := context.WithCancel(keep)
+				defer cancel()
+				got := make(chan func(), 1)
+				go func() {
+					release, err := acquire(waiting)
+					if err != nil {
+						t.Error(err)
+					}
+					got <- release
+				}()
+				synctest.Wait()
+				if len(got) != 0 {
+					t.Fatal(who, "took the viewer slot")
+				}
+				viewer, err := acquire(play)
+				if err != nil {
+					t.Fatal(err)
+				}
+				viewer()
+				synctest.Wait()
+				if len(got) != 0 {
+					t.Fatal(who, "took the last free slot")
+				}
+				held[0]()
+				release := <-got
+				if release == nil {
+					t.Fatal(who, "did not recover")
+				}
+				release()
 			})
-		}
+		})
 	}
 }
 

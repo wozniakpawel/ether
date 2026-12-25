@@ -44,6 +44,13 @@ func TestPlexTapRetriesSelectedSourceAfterPayloadCleanup(t *testing.T) {
 			}
 			return nil
 		}
+		var reported atomic.Int32
+		h.m.deps.OnPlayTracks = func(_ *core.Title, _ *core.User, _ core.ClientCaps, rel core.Release, info core.MediaInfo) {
+			if rel.ID != release.ID || len(info.Streams) != 3 {
+				t.Errorf("reported the tracks of %q: %+v", rel.ID, info.Streams)
+			}
+			reported.Add(1)
+		}
 		caps := defaultCaps("plezy-payload")
 		caps.Protocol, caps.Product = "plex", "Plezy"
 		ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), 4*time.Second)
@@ -58,6 +65,10 @@ func TestPlexTapRetriesSelectedSourceAfterPayloadCleanup(t *testing.T) {
 		h.resolver.mu.Lock()
 		resolves := h.resolver.calls
 		h.resolver.mu.Unlock()
+		synctest.Wait()
+		if reported.Load() != 1 {
+			t.Fatalf("the tracks were reported %d times", reported.Load())
+		}
 		if opens.Load() != 2 || resolves != 1 {
 			t.Fatalf("open attempts=%d resolves=%d, want two opens of one resolution", opens.Load(), resolves)
 		}

@@ -44,7 +44,8 @@ func hardwareHostIdentity() ([]string, error) {
 		code := path(dev, "IOService", &raw[0])
 		release(dev)
 		if code != 0 {
-			return nil, fmt.Errorf("reading graphics accelerator path: %d", code)
+			devices = append(devices, fmt.Sprintf("unnamed accelerator: %d", code))
+			continue
 		}
 		entry, _, _ := bytes.Cut(raw[:], []byte{0})
 		devices = append(devices, string(entry))

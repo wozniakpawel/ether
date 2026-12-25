@@ -346,7 +346,12 @@ func (s *Service) ArrPlaybackFacts(ctx context.Context, rel core.Release) (core.
 		info, _ := stack.mediaInfo()
 		return info, true
 	}
-	probe, _ := ParseProbe(file.Probe)
+	probe, ok := ParseProbe(file.Probe)
+	if !ok {
+		// Arr described another version of this file. Its own facts are not
+		// stored yet, so this play reads them like any other local file's.
+		return core.MediaInfo{}, false
+	}
 	info := probe.ClientMediaInfo(file.Size)
 	info.UnmappedEpisodeTimeline = len(file.Episodes) > 1
 	return info, true

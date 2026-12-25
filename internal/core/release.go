@@ -281,6 +281,12 @@ func (r Release) GrantedLocalFile() bool {
 	return ok && strings.HasPrefix(kind, "file:")
 }
 
+// OwnLocalFile identifies a file in the owner's Local folders. A file that a
+// plugin serves from its folder is that plugin's source, not one of these.
+func (r Release) OwnLocalFile() bool {
+	return strings.HasPrefix(r.GUID, "local-file:") && r.GrantedLocalFile()
+}
+
 // AddonStreamRef lets playback ask the same source for the same stream
 // without saving the add-on's signed media URL as the stream identity.
 type AddonStreamRef struct {
@@ -359,6 +365,11 @@ func (r Release) UsenetEpisodePack() bool {
 // PreFetchContentIDPrefix namespaces Usenet pre-fetch content identities
 // ("pre:<sizeBucket>|<poster>|<uploadDay>").
 const PreFetchContentIDPrefix = "pre:"
+
+// UploadContentIDPrefix namespaces UploadContentID. What was stored under
+// PreFetchContentIDPrefix instead is not looked up any more: it also named other
+// films and episodes.
+const UploadContentIDPrefix = "upload:"
 
 // NormalizeReleasePoster normalizes a Usenet poster string for content identity matching.
 func NormalizeReleasePoster(poster string) string {
@@ -608,6 +619,28 @@ func (r Release) PreFetchContentID() string {
 	return r.ScopedContentID(PreFetchContentIDFor(r.Size, r.Poster, ts))
 }
 
+// UploadContentID names r's Usenet upload across indexers before its NZB is known,
+// for what is remembered about it (a missing article, a passed check, its tracks).
+// Many uploads share the size, the poster and the day of PreFetchContentID, above
+// all the episodes of a series. That does within the copies of one title; here what
+// the release's own name says counts as well. It is "" when the name does not say
+// which film or episode it is, and for a season pack.
+func (r Release) UploadContentID() string {
+	info, day := r.Info, r.UsenetDate
+	if day.IsZero() {
+		day = r.PubDate
+	}
+	title := normalizedReleaseIdentity(info.Title)
+	rough, ok := strings.CutPrefix(PreFetchContentIDFor(r.Size, r.Poster, day), PreFetchContentIDPrefix)
+	episode := len(info.Episodes)+len(info.AbsoluteEpisodes) > 0 || info.AirDate != ""
+	film := info.Year > 0 && len(info.Seasons) == 0
+	if !ok || r.Protocol != ProtocolUsenet || info.FullSeason || title == "" || !episode && !film {
+		return ""
+	}
+	return r.ScopedContentID(fmt.Sprintf("%s%s|%s|%d|%v%v%v%s|%d%s", UploadContentIDPrefix, rough, title, info.Year,
+		info.Seasons, info.Episodes, info.AbsoluteEpisodes, info.AirDate, info.Height, info.VideoCodec))
+}
+
 // EffectiveContentID returns r's message-ID content identity once known,
 // falling back to PreFetchContentID before fetching.
 func (r Release) EffectiveContentID() string {
@@ -644,8 +677,8 @@ func (r Release) ProbeContentKeys() []string {
 	if hash := strings.ToLower(strings.TrimSpace(r.InfoHash)); hash != "" {
 		add(r.ScopedContentID("bt:" + hash))
 	}
-	if pre := r.PreFetchContentID(); pre != "" {
-		add(pre)
+	if upload := r.UploadContentID(); upload != "" {
+		add(upload)
 	}
 	if len(out) == 0 && r.ID != "" {
 		add(r.ScopedContentID("rel:" + r.ID))
@@ -679,7 +712,10 @@ type Resolution struct {
 	// VerifiedAlternates carries the payloads of checked alternates. Treat it as read-only.
 	VerifiedAlternates map[string][]byte `json:"-"`
 	FailedReleases     []string          `json:"-"` // concrete release IDs rejected during this resolve
-	ResolvedAt         time.Time         `json:"resolvedAt"`
+	// AudioSettled marks the release a queue's preparation kept after no file it
+	// opened had the viewer's language. The Play of that press takes it as it is.
+	AudioSettled bool      `json:"-"`
+	ResolvedAt   time.Time `json:"resolvedAt"`
 	// PreferenceFailed is the owner's preferred release (a pin with fallback)
 	// that this resolve tried and could not use before ranking took over.
 	PreferenceFailed string `json:"-"`

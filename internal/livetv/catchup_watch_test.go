@@ -11,6 +11,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 )
 
 type catchUpWatchTestHost interface {
@@ -43,7 +44,7 @@ func catchUpWatchFixture(t *testing.T, now time.Time) (*Service, Channel, catchU
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = s.o.DB.ExecContext(t.Context(), "INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data,title_key) VALUES(?,?,?,?,?,?)", guideSource(ch), ch.GuideID, start.UnixMilli(), p.End.UnixMilli(), raw, programmeTitleKey(p.Item.Title)); err != nil {
+		if _, err = livetvtest.InsertAiring(t.Context(), s.o.DB, guideSource(ch), ch.GuideID, start.UnixMilli(), p.End.UnixMilli(), raw); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -202,7 +203,7 @@ func insertRatedCatchUpProgramme(t *testing.T, s *Service, ch Channel, title, ra
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.o.DB.ExecContext(t.Context(), "INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data,title_key) VALUES(?,?,?,?,?,?)", guideSource(ch), ch.GuideID, start.UnixMilli(), p.End.UnixMilli(), raw, programmeTitleKey(p.Item.Title)); err != nil {
+	if _, err = livetvtest.InsertAiring(t.Context(), s.o.DB, guideSource(ch), ch.GuideID, start.UnixMilli(), p.End.UnixMilli(), raw); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -368,10 +369,11 @@ func TestCatchUpWatchGuards(t *testing.T) {
 	if err := s.DeleteSource(t.Context(), guideSource(ch)); err != nil {
 		t.Fatalf("delete source: %v", err)
 	}
-	waitGuideCleanup(t, s)
-	var left int
-	if err := s.o.DB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM livetv_catchup_watch").Scan(&left); err != nil || left != 0 {
-		t.Fatalf("deleting the source left watch rows: %d, %v", left, err)
+	// What was watched goes in the background, with the source's guide.
+	for left := 1; left != 0; time.Sleep(time.Millisecond) {
+		if err := s.o.DB.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM livetv_catchup_watch").Scan(&left); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -415,7 +417,7 @@ func TestCatchUpWatchPrune(t *testing.T) {
 			t.Fatalf("progress %s: %v", id, err)
 		}
 	}
-	if _, err := s.o.DB.ExecContext(t.Context(), "DELETE FROM livetv_programmes WHERE source_id=? AND channel_id=? AND start_ms=?", guideSource(ch), ch.GuideID, now.Add(-5*time.Hour).UnixMilli()); err != nil {
+	if _, err := s.o.DB.ExecContext(t.Context(), "DELETE FROM livetv_airings WHERE channel=(SELECT id FROM livetv_airing_channels WHERE source_id=? AND guide_id=?) AND start_ms=?", guideSource(ch), ch.GuideID, now.Add(-5*time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
 	}
 	prune := func(at time.Time) int64 {
@@ -424,7 +426,7 @@ func TestCatchUpWatchPrune(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		n, err := pruneCatchUpWatch(t.Context(), tx, guideSource(ch), at)
+		n, err := pruneCatchUpWatch(t.Context(), tx, guideForm{lean: true}, guideSource(ch), at)
 		if err != nil {
 			_ = tx.Rollback()
 			t.Fatal(err)

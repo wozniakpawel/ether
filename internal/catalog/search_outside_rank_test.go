@@ -137,3 +137,74 @@ func TestConsoleSearchKeepsKnownTitlesAboveOutsideNamesakes(t *testing.T) {
 		}
 	}
 }
+
+// The titles a search found are stored, and later searches find them in the
+// stored index as well. That does not put them into the library: the order stays.
+func TestSearchKeepsItsOrderOnceTheFoundTitlesAreStored(t *testing.T) {
+	c := outsideSearchCatalog(t)
+	c.setTailIndex(rankingTail([]core.Title{{Key: core.MovieKey(9000), Type: core.TypeMovie, Title: "Unrelated", Year: 1990}}))
+	c.SetTMDB(buttonSearchTMDB{})
+	first := outsideSearchPage(t, c, core.WithColdSearch(t.Context()), "button")
+	if err := c.upsertMany(t.Context(), first.Items, upsertOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	again := outsideSearchPage(t, c, core.WithColdSearch(t.Context()), "button")
+	if got, want := pageTitles(again), pageTitles(first); !slices.Equal(got, want) || again.Total != first.Total || again.ExactTitlePrefix != first.ExactTitlePrefix {
+		t.Errorf("then: %q, %d titles, %d exact\nfirst: %q, %d titles, %d exact", got, again.Total, again.ExactTitlePrefix, want, first.Total, first.ExactTitlePrefix)
+	}
+	var pages []string
+	for offset := 0; offset < 25; offset += 5 {
+		page, _, err := c.StoredRootSearchPage(core.WithColdSearch(t.Context()), "button", []core.MediaType{core.TypeMovie},
+			[]core.Filter{{Type: core.TypeMovie}}, core.SearchPageOrder{}, offset, 5, nil, nil, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pages = append(pages, pageTitles(page)...)
+	}
+	if want := pageTitles(again); !slices.Equal(pages, want) {
+		t.Errorf("page by page: %q\nat once: %q", pages, want)
+	}
+	// A film the owner has a file of, or has put into a library by hand, is in it,
+	// however little known.
+	for _, source := range []string{"local:1", core.ManualMembershipSource(1)} {
+		if _, err := c.db.Exec(`DELETE FROM libraries_catalogue_members WHERE key=?`, int64(core.MovieKey(5001))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.db.Exec(`INSERT INTO libraries_catalogue_members(source_id,key) VALUES(?,?)`, source, int64(core.MovieKey(5001))); err != nil {
+			t.Fatal(err)
+		}
+		owned := outsideSearchPage(t, c, core.WithColdSearch(t.Context()), "buttons")
+		if owned.Items[0].Key != core.MovieKey(5001) {
+			t.Errorf("%s: the owner's Buttons is not first: %q %v", source, pageTitles(owned)[:3], owned.Items[0].Key)
+		}
+	}
+}
+
+// Until an upgrade has built the stored index, the index in memory answers. It
+// holds the titles a search has found like the library's own.
+func TestSearchInMemoryKeepsKnownTitleOnceTheFoundTitlesAreStored(t *testing.T) {
+	c := outsideSearchCatalog(t)
+	c.setTailIndex(rankingTail([]core.Title{{Key: core.MovieKey(9000), Type: core.TypeMovie, Title: "Unrelated", Year: 1990}}))
+	c.SetTMDB(buttonSearchTMDB{})
+	search := func(query string, limit int) []core.Title {
+		t.Helper()
+		items, err := c.Search(core.WithExplicitSearch(t.Context()), query, []core.MediaType{core.TypeMovie}, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return items
+	}
+	for round := range 3 {
+		items := search("button", 20)
+		at := slices.IndexFunc(items, func(t core.Title) bool { return t.Key == core.MovieKey(1) })
+		if at < 0 || at > 12 {
+			t.Errorf("search %d: Benjamin Button is at %d of %q", round+1, at, pageTitles(core.CanonicalSearchPage{Items: items}))
+		}
+		if home := search("home", 20); home[0].Key != core.MovieKey(5) {
+			t.Errorf("search %d: the library's own Home is not first: %q", round+1, home[0].Title)
+		}
+		if err := c.upsertMany(t.Context(), items, upsertOpts{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

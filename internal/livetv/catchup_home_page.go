@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -56,17 +57,21 @@ func (h liveTVHost) catchUpHomePage(ctx context.Context, viewer *core.User, q fr
 		return page, core.ErrNotAvailable
 	}
 	policy = "(" + key + "=0 OR (" + policy + "))"
-	window := `p.source_id=` + guideStorageFor("a.source") + ` AND p.channel_id=a.guide AND p.start_ms>=a.earliest`
+	form, err := h.s.guideForm(ctx)
+	if err != nil {
+		return page, err
+	}
+	window := form.join("a.source", "a.guide") + ` AND p.start_ms>=a.earliest`
 	eligible := catchUpGuidePredicate(dialect) + " AND " + policy
 	// The airings a page is chosen from, and what narrows them before the
 	// viewer's policy does.
-	airings, started := `archive a JOIN livetv_programmes p ON `+window, ""
+	airings, started := `archive a JOIN `+window, ""
 	args := []any{string(archive)}
 	if q.InProgress {
 		channelID := `substr(w.programme_id,1,LENGTH(w.programme_id)-1-LENGTH(CAST(w.start_ms AS TEXT)))`
 		airings = `livetv_catchup_watch w
 			JOIN archive a ON a.id=` + channelID + `
-			JOIN livetv_programmes p ON ` + window + ` AND p.start_ms=w.start_ms`
+			JOIN ` + window + ` AND p.start_ms=w.start_ms`
 		started = `w.user_id=? AND w.offset_ms>0 AND `
 		args = append(args, viewer.ID)
 	}
@@ -81,16 +86,21 @@ func (h liveTVHost) catchUpHomePage(ctx context.Context, viewer *core.User, q fr
 	}
 	eligible += caps
 	policyArgs = append(policyArgs, capArgs...)
+	if len(view.policy.blockedGenres) > 0 {
+		blocked, blockedArgs := guideGenreIn(dialect, view.policy.blockedGenres)
+		eligible += " AND NOT " + blocked
+		policyArgs = append(policyArgs, blockedArgs...)
+	}
 	kind := frontend.TypeEpisode
 	order := "start_ms DESC,airing" + idCollation
 	var selected string
 	switch {
 	case q.InProgress:
-		selected = `SELECT a.id,p.data,w.last_viewed_ms,w.programme_id AS airing FROM ` + airings + `
+		selected = `SELECT a.id,` + form.data() + ` AS data,w.last_viewed_ms,w.programme_id AS airing FROM ` + airings + `
 			WHERE ` + started + eligible
 		order = "last_viewed_ms DESC,airing DESC"
 	case q.Recursive:
-		selected = `SELECT a.id,p.data,p.start_ms,a.id || '-' || CAST(p.start_ms AS TEXT) AS airing
+		selected = `SELECT a.id,` + form.data() + ` AS data,p.start_ms,a.id || '-' || CAST(p.start_ms AS TEXT) AS airing
 			FROM ` + airings + ` WHERE ` + eligible
 	default:
 		kind = frontend.TypeShow
@@ -98,7 +108,7 @@ func (h liveTVHost) catchUpHomePage(ctx context.Context, viewer *core.User, q fr
 		// show. Older eligible airings can still represent a show.
 		selected = `SELECT candidates.* FROM (
 			SELECT eligible.*, ROW_NUMBER() OVER (PARTITION BY title_key ORDER BY ` + order + `) AS rank_in_show
-			FROM (SELECT a.id,p.data,p.start_ms,p.title_key,a.id || '-' || CAST(p.start_ms AS TEXT) AS airing
+			FROM (SELECT a.id,` + form.data() + ` AS data,p.start_ms,p.title_key,a.id || '-' || CAST(p.start_ms AS TEXT) AS airing
 				FROM ` + airings + ` WHERE ` + eligible + `) eligible
 		) candidates WHERE rank_in_show=1`
 	}
@@ -135,4 +145,19 @@ func (h liveTVHost) catchUpHomePage(ctx context.Context, viewer *core.User, q fr
 		return frontend.CatchUpPage{}, err
 	}
 	return page, h.s.fillCatchUpWatch(ctx, viewer, page.Items, nil)
+}
+
+// guideGenreIn matches guide rows (p) whose programme names one of the genres.
+func guideGenreIn(dialect store.Dialect, genres []string) (string, []any) {
+	folded := make([]string, len(genres))
+	for i, genre := range genres {
+		folded[i] = strings.ToLower(strings.TrimSpace(genre))
+	}
+	values := "json_each(p.data,'$.item.genres') g"
+	if dialect == store.Postgres {
+		item := "CAST(p.data AS json)->'item'->'genres'"
+		values = "json_array_elements_text(CASE WHEN json_typeof(" + item + ")='array' THEN " + item + " ELSE '[]'::json END) g(value)"
+	}
+	match, args := store.FoldInSQL(dialect, "TRIM(g.value)", folded)
+	return "EXISTS (SELECT 1 FROM " + values + " WHERE " + match + ")", args
 }

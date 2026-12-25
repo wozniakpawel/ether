@@ -2,7 +2,6 @@ package livetv
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -233,7 +232,11 @@ func (s *Service) unexpiredGuideProgrammes(ctx context.Context, sourceID string,
 	if len(used) == 0 {
 		return nil, nil
 	}
-	rows, err := s.o.DB.QueryContext(ctx, `SELECT data FROM livetv_programmes WHERE source_id=`+guideStorageParam()+` AND end_ms>?`, sourceID, now.UnixMilli())
+	form, err := s.guideForm(ctx)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.o.DB.QueryContext(ctx, `SELECT `+form.guide()+`,`+form.data()+` FROM `+form.sourceRows()+` AND p.end_ms>?`, sourceID, now.UnixMilli())
 	if err != nil {
 		return nil, err
 	}
@@ -241,11 +244,13 @@ func (s *Service) unexpiredGuideProgrammes(ctx context.Context, sourceID string,
 	var programmes []Programme
 	for rows.Next() {
 		var b []byte
-		if err := rows.Scan(&b); err != nil {
+		var guide string
+		if err := rows.Scan(&guide, &b); err != nil {
 			return nil, err
 		}
 		var p Programme
-		if json.Unmarshal(b, &p) == nil {
+		if decodeAiring(b, &p) == nil {
+			p.ChannelID = guide
 			if _, ok := used[p.ChannelID]; ok {
 				programmes = append(programmes, p)
 			}

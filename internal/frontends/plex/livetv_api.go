@@ -690,7 +690,7 @@ func (s *Server) liveGuideMetadataCapture(r *http.Request, captured *[]frontend.
 		until = time.Unix(n, 0)
 	}
 	gridKey := strings.Join(q["channelGridKey"], ",")
-	programmeID := chi.URLParam(r, "programme")
+	programmeID := s.movedProgrammeID(chi.URLParam(r, "programme"))
 	detailID, noGuideDetail := strings.CutPrefix(programmeID, noGuideProgrammePrefix)
 	if id := detailID; id != "" {
 		dash := strings.LastIndexByte(id, '-')
@@ -769,7 +769,7 @@ func (s *Server) liveGuideMetadataCapture(r *http.Request, captured *[]frontend.
 	out := []model.Metadata{}
 	now := s.now()
 	for _, p := range ps {
-		if id := chi.URLParam(r, "programme"); id != "" && p.ID != id {
+		if programmeID != "" && p.ID != programmeID {
 			continue
 		}
 		c := byID[p.ChannelID]
@@ -780,6 +780,15 @@ func (s *Server) liveGuideMetadataCapture(r *http.Request, captured *[]frontend.
 		}
 	}
 	return out, nil
+}
+
+// movedProgrammeID is the ID now of a programme that an app knows from a guide it
+// fetched earlier.
+func (s *Server) movedProgrammeID(id string) string {
+	if live, ok := s.svc().liveTV.(frontend.LiveTVProgrammeMover); ok && id != "" {
+		return live.MovedProgrammeID(id)
+	}
+	return id
 }
 
 const noGuideProgrammePrefix = "no-guide-"

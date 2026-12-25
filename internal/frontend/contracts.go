@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -2299,6 +2300,13 @@ func FindroidSheetOffer(offer TrickplayOffer) TrickplayOffer {
 // SourceTrickplay uses a part's already authorized playback source.
 type SourceTrickplay interface {
 	SourceTrickplay(context.Context, *PlaySession, bool, *time.Duration) bool
+}
+
+// SourceStoredTrickplay opens the complete preview index already stored for a
+// part's authorized local source. Without a file or an error, the part has none
+// and keeps Ether's own index until playback ends.
+type SourceStoredTrickplay interface {
+	SourceStoredTrickplay(*PlaySession) (*os.File, error)
 }
 
 // ItemTrickplayBIF serves the provider’s coarse index for the authorized playing

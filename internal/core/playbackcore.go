@@ -17,3 +17,9 @@ type RemuxRequirer interface {
 type PlaybackDecisionRecorder interface {
 	SetDecision(sessionID string, d Decision)
 }
+
+// DirectAudioRecorder is told which audio track an app was given for the original
+// file it is about to play by itself. No delivery decision says so.
+type DirectAudioRecorder interface {
+	SetDirectAudio(sessionID string, stream int)
+}

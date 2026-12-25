@@ -32,7 +32,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -102,6 +101,13 @@ func check() error {
 		return err
 	}
 	var problems []string
+	workflow, err := os.ReadFile(workflowPath)
+	if err != nil {
+		return err
+	}
+	if err := checkLimits(string(workflow)); err != nil {
+		return err
+	}
 	matrix, err := readMatrix(workflowPath)
 	if err != nil {
 		return err
@@ -194,6 +200,21 @@ func patternText(p *pattern) string {
 	return p.text
 }
 
+// checkLimits fails when a go test command of the workflow has a time limit of its
+// own, or none, which is Go's ten minutes. A limit near the normal time of a part
+// fails on a slow runner; GO_TEST_LIMIT is the one for all, against hanging.
+func checkLimits(workflow string) error {
+	number := 0
+	for text := range strings.Lines(workflow) {
+		number++
+		text = strings.TrimSpace(text)
+		if strings.Contains(text, " go test ") && !strings.HasPrefix(text, "#") && !strings.Contains(text, `-timeout "$GO_TEST_LIMIT"`) {
+			return fmt.Errorf("%s:%d: a go test needs -timeout \"$GO_TEST_LIMIT\", the one limit for all: %s", workflowPath, number, text)
+		}
+	}
+	return nil
+}
+
 func readTable(path string) ([]*line, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -207,23 +228,19 @@ func readTable(path string) ([]*line, error) {
 		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
 			continue
 		}
-		noRace := len(fields) == 7 && fields[0] == "linux" && fields[2] != "custom" && fields[6] == "no-race"
-		if len(fields) != 6 && !noRace {
-			return nil, fmt.Errorf("%s:%d: expected six fields (os shard timeout packages run skip) and an optional Linux no-race flag", path, number)
+		noRace := len(fields) == 6 && fields[0] == "linux" && fields[5] == "no-race"
+		custom := len(fields) == 6 && fields[5] == "custom"
+		if len(fields) != 5 && !noRace && !custom {
+			return nil, fmt.Errorf("%s:%d: expected five fields (os shard packages run skip) and an optional flag, custom or on Linux no-race", path, number)
 		}
-		l := &line{number: number, os: fields[0], shard: fields[1], custom: fields[2] == "custom", noRace: noRace, packages: strings.Split(fields[3], ",")}
+		l := &line{number: number, os: fields[0], shard: fields[1], custom: custom, noRace: noRace, packages: strings.Split(fields[2], ",")}
 		if _, ok := runners[l.os]; !ok {
 			return nil, fmt.Errorf("%s:%d: unknown os %q", path, number, l.os)
 		}
-		if !l.custom {
-			if _, err := time.ParseDuration(fields[2]); err != nil {
-				return nil, fmt.Errorf("%s:%d: timeout: %w", path, number, err)
-			}
-		}
-		if l.run, err = parsePattern(fields[4]); err != nil {
+		if l.run, err = parsePattern(fields[3]); err != nil {
 			return nil, fmt.Errorf("%s:%d: -run: %w", path, number, err)
 		}
-		if l.skip, err = parsePattern(fields[5]); err != nil {
+		if l.skip, err = parsePattern(fields[4]); err != nil {
 			return nil, fmt.Errorf("%s:%d: -skip: %w", path, number, err)
 		}
 		lines = append(lines, l)

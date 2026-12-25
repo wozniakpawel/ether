@@ -190,6 +190,14 @@ func (m *Manager) startRawDecoderFor(st *hardwareState, ctx context.Context, r D
 		cmd.hardwareLoad.amdUHDDecode = st.feat.amdVAAPIUHDHEVC(st.hw, r.InputVideo)
 		cmd.hardwareRejectedParameters = d.unsupportedHardwareDecode
 	}
+	if library != nil && len(library.graph.input) > 0 && r.DecodeOwner != "" && st.feat.amdVAAPIUHDHEVC(st.hw, r.InputVideo) {
+		cmd.hardwareBackend = st.hw.Name
+		cmd.hardwareDecodeOnly, cmd.hardwareTry = true, true
+		cmd.hardwareLoad.amdUHDDecode = true
+		cmd.hardwareOwner = hardwareOwner{manager: m, session: r.DecodeOwner}
+		// A film that breaks off says nothing about the card.
+		cmd.hardwareRejectedParameters = func() bool { return true }
+	}
 	p, e := m.startContinuousCommand(ctx, cmd, true, sockets, nil, func(line string) {
 		if !r.Live {
 			return

@@ -104,7 +104,7 @@ func (m *Manager) noteStalledRangeRead(g *generation, offset, length int64) {
 	if read := g.deadReadAttempt.Load(); read != nil && offset <= read.offset && offset+length >= read.offset+read.length {
 		g.deadReadAttempt.CompareAndSwap(read, nil)
 	}
-	if g.res == nil || g.res.Release.Protocol != core.ProtocolUsenet {
+	if !g.waitsSilently() {
 		return
 	}
 	key := stalledReleaseKey{g.sess.ident.key, g.releaseID()}

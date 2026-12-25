@@ -13,6 +13,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 // readGPUs reports every GPU this platform can describe: NVIDIA through
@@ -24,9 +26,9 @@ import (
 func readGPUs(ctx context.Context) ([]GPU, error) {
 	var gpus []GPU
 	if smi, err := exec.LookPath("nvidia-smi"); err == nil {
-		out, err := exec.CommandContext(ctx, smi,
+		out, err := encguard.Guard(exec.CommandContext(ctx, smi,
 			"--query-gpu=name,utilization.gpu,utilization.encoder,utilization.decoder,memory.used,memory.total",
-			"--format=csv,noheader,nounits").Output()
+			"--format=csv,noheader,nounits")).Output()
 		if err == nil {
 			gpus = append(gpus, parseNvidiaSMI(out)...)
 		}

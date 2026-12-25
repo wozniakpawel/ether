@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/usenet/nntptest"
@@ -331,28 +332,30 @@ func TestBodyEndlessLineIsBounded(t *testing.T) {
 
 func TestDialDoesNotRestartDeadlineOrRepeatIPv4(t *testing.T) {
 	t.Run("stalled dial respects single deadline", func(t *testing.T) {
-		var networks []string
-		start := time.Now()
-		_, err := Dial(context.Background(), DialOptions{
-			Host:    "aunews.frugalusenet.com",
-			Port:    563,
-			Timeout: 50 * time.Millisecond,
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				networks = append(networks, network)
-				<-ctx.Done()
-				return nil, ctx.Err()
-			},
+		synctest.Test(t, func(t *testing.T) {
+			var networks []string
+			start := time.Now()
+			_, err := Dial(context.Background(), DialOptions{
+				Host:    "aunews.frugalusenet.com",
+				Port:    563,
+				Timeout: 50 * time.Millisecond,
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					networks = append(networks, network)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			})
+			elapsed := time.Since(start)
+			if err == nil {
+				t.Fatal("expected deadline error")
+			}
+			if len(networks) != 1 || networks[0] != "tcp" {
+				t.Fatalf("networks = %v, want single [tcp] dial", networks)
+			}
+			if elapsed != 50*time.Millisecond {
+				t.Fatalf("dial restarted deadline: elapsed = %s, want 50ms", elapsed)
+			}
 		})
-		elapsed := time.Since(start)
-		if err == nil {
-			t.Fatal("expected deadline error")
-		}
-		if len(networks) != 1 || networks[0] != "tcp" {
-			t.Fatalf("networks = %v, want single [tcp] dial", networks)
-		}
-		if elapsed > 90*time.Millisecond {
-			t.Fatalf("dial restarted deadline: elapsed = %s, want ~50ms", elapsed)
-		}
 	})
 
 	t.Run("IPv4 literal does not repeat tcp4", func(t *testing.T) {

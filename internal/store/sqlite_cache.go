@@ -24,6 +24,8 @@ const (
 	// database/sql retires quiet connections in its idle cleaner.
 	sqliteIdleConns    = 16
 	sqliteConnIdleTime = 5 * time.Minute
+	// sqliteKeptConns of the read/write pool stay open while nobody asks.
+	sqliteKeptConns = 3
 	// sqliteCacheBudgetFloor and Cap bound the server-wide page-cache
 	// budget. The floor keeps a tiny or unsized host usable; the cap
 	// leaves the rest of RAM to the heap and the OS page cache behind

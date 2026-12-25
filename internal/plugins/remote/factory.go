@@ -35,7 +35,7 @@ type Factory struct {
 	TrustedLAN func(pluginID string) bool
 	// LocalHosts returns the owner-granted local network hosts for one plugin.
 	LocalHosts func(pluginID string) []string
-	CheckHost  func(string) error
+	CheckURL   func(*url.URL) error
 	// Credential returns the credential Ether presents to the plugin
 	// on URL calls, or "" for none (plain Stremio add-ons).
 	Credential func(pluginID string) string
@@ -80,7 +80,7 @@ func (f *Factory) RuntimeFactory() plugins.RuntimeFactory {
 			}
 			opts := URLOptions{
 				Base:                 base,
-				CheckHost:            f.CheckHost,
+				CheckURL:             f.CheckURL,
 				AllowPublicRedirects: inst.Manifest.IsStremioOnly(),
 				Plain:                inst.Manifest.IsStremioOnly(),
 				Guard:                f.Guard,

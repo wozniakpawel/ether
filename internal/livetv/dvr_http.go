@@ -278,6 +278,7 @@ func (s *Service) dvrScheduleOnce(ctx context.Context, owner *core.User, req dvr
 
 // dvrFindProgramme looks a guide programme up by ID in the planner's window.
 func (s *Service) dvrFindProgramme(ctx context.Context, u *core.User, id string) (dvr.Programme, error) {
+	id = s.MovedProgrammeID(id)
 	cut := strings.LastIndexByte(id, '-')
 	if cut <= 0 {
 		return dvr.Programme{}, core.ErrNotFound

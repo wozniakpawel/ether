@@ -219,6 +219,7 @@ func testDeps(d Deps) Deps {
 		d.Host.TitleNames = &frontend.TitleNameSearch{
 			Matcher: catalog.TitleNameMatcher,
 			Ranker:  catalog.RankTitleNames,
+			Leader:  catalog.TitleNameLeads,
 		}
 	}
 	return d

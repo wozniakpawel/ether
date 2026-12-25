@@ -210,7 +210,7 @@ func (l *Library) Deps() plex.Deps {
 		Host: frontend.Host{
 			Sessions:     sessions.NewLocalRuntime(sessions.LocalRuntimeDeps{Playback: l.Playback(), Transcoder: l.Transcoder(), Logger: l.opts.Logger}),
 			Experience:   l.Experience(),
-			TitleNames:   &frontend.TitleNameSearch{Matcher: catalogsearch.TitleNameMatcher, Ranker: catalogsearch.RankTitleNames},
+			TitleNames:   &frontend.TitleNameSearch{Matcher: catalogsearch.TitleNameMatcher, Ranker: catalogsearch.RankTitleNames, Leader: catalogsearch.TitleNameLeads},
 			Identity:     frontend.BindAuth(l.Auth()),
 			Capabilities: frontend.BindClientRules(resolver.ApplyClientRulesForMedia),
 			HostConfig: func() config.Config {

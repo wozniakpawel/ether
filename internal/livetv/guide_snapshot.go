@@ -406,6 +406,10 @@ func (s *Service) warmSingleVirtualChannel(ctx context.Context, c Channel, epoch
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	var err error
+	if c.lengths, err = s.channelLengths(ctx, c.ID, epoch); err != nil {
+		return err
+	}
 	if c.Personal == nil {
 		if compiled == nil {
 			compiled = &guideCompileCache{}

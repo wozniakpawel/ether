@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/livetv/livetvtest"
 )
 
 func TestForeignAndUncertifiedAdultLiveTVEnforcement(t *testing.T) {
@@ -105,8 +106,7 @@ func TestOnNowRatingLimitFiltersCurrentAndNextAndShowsTrustedRating(t *testing.T
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := s.o.DB.ExecContext(ctx, `INSERT INTO livetv_programmes(source_id,channel_id,start_ms,end_ms,data) VALUES(?,?,?,?,?)`,
-				guideSource(channel), channel.GuideID, start.UnixMilli(), programme.End.UnixMilli(), data); err != nil {
+			if _, err := livetvtest.InsertAiring(ctx, s.o.DB, guideSource(channel), channel.GuideID, start.UnixMilli(), programme.End.UnixMilli(), data); err != nil {
 				t.Fatal(err)
 			}
 		}

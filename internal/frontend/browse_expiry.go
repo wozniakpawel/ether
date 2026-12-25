@@ -32,11 +32,12 @@ func (h Host) TrackBrowseExpiry(ctx context.Context) (context.Context, *response
 // The probe uses the start of the read so a transition during rendering
 // cannot give an already-obsolete body a later deadline.
 func (h Host) TrackScopedBrowseExpiry(ctx context.Context) (context.Context, *responseexpiry.Expiry) {
-	if h.BrowseBoundary == nil {
-		return responseexpiry.Track(ctx, nil)
+	var probe func(context.Context) (time.Time, error)
+	if h.BrowseBoundary != nil {
+		now := h.BrowseClock()
+		probe = func(ctx context.Context) (time.Time, error) { return h.BrowseBoundary(ctx, now) }
 	}
-	now := h.BrowseClock()
-	return responseexpiry.Track(ctx, func(ctx context.Context) (time.Time, error) {
-		return h.BrowseBoundary(ctx, now)
-	})
+	ctx, expiry := responseexpiry.Track(ctx, probe)
+	expiry.Clock = h.BrowseClock
+	return ctx, expiry
 }

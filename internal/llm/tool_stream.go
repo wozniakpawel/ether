@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,12 @@ var (
 	errToolArguments     = errors.New("the model sent incomplete or invalid tool arguments")
 	errToolConflict      = errors.New("the model sent conflicting tool arguments")
 )
+
+// madeUpCallID names a call for services that do not. The name has to be new in
+// the whole conversation, because the console and the history go by it.
+func madeUpCallID(index int) string {
+	return fmt.Sprintf("call_%d_%s", index, rand.Text()[:8])
+}
 
 type streamedToolCall struct {
 	id, name, fallbackID string
@@ -158,7 +165,7 @@ func (s *toolStream) finish(scanErr error) error {
 			call.id = call.fallbackID
 		}
 		if call.id == "" {
-			call.id = fmt.Sprintf("call_%d", index)
+			call.id = madeUpCallID(index)
 		}
 		if call.name == "" || ids[call.id] {
 			return errors.New("the model sent an invalid tool call")

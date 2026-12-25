@@ -125,6 +125,7 @@ type OwnerTagSource interface {
 
 type Service struct {
 	ownerTags             OwnerTagSource
+	pluginAncestors       PluginAncestors
 	ownerCollectionLabels bool
 	catalogBrowseAllowed  func(context.Context, *core.User, *core.Title) bool
 	catalogAllowed        func(context.Context, *core.User, *core.Title) bool // installed once before request serving
@@ -384,6 +385,12 @@ func (s *Service) SetOwnerTags(src OwnerTagSource) {
 	s.ownerTags = src
 }
 
+// PluginAncestors reports which plugin titles stand below one, a show for its
+// episodes, that carries one of the genres.
+type PluginAncestors func(context.Context, []core.RatingKey, []string) (map[core.RatingKey]bool, error)
+
+func (s *Service) SetPluginAncestors(src PluginAncestors) { s.pluginAncestors = src }
+
 // OwnerTags is the installed owner tag source, nil when there is none.
 func (s *Service) OwnerTags() OwnerTagSource {
 	if s == nil {
@@ -627,8 +634,13 @@ func (s *Service) PolicyAllowedContext(ctx context.Context, u *core.User, t *cor
 	if batch.of(u) && batch.tags != nil {
 		tags = batch.tags
 	}
-	if !AllowedWithPolicyTags(u, t, s.ForUser(u), tags) || batch.of(u) && batch.facts.blocks(t) {
+	policy := s.ForUser(u)
+	if !AllowedWithPolicyTags(u, t, policy, tags) || batch.of(u) && batch.facts.blocks(t) {
 		return false
+	}
+	if t.Key.IsPluginKey() && len(policy.BlockedGenres) > 0 && s.pluginAncestors != nil &&
+		(!batch.of(u) || !batch.facts.covers([]core.Title{*t}, policy)) && s.readPolicyFacts(ctx, policy, []core.Title{*t}).blocks(t) {
+		return false // the genre stands on the show above this episode
 	}
 	compiled := shareFilterFor(t, s.compiledFor(u))
 	if ownerSetsRating(u) {

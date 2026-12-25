@@ -642,9 +642,6 @@ func (p *searchPreparation) readyResultsWithin(round *sourceRound, window time.D
 				continue
 			}
 			capped := false
-			if lead >= 0 && holdForObfuscatedLead(p.ctx, p.ranked[lead], c) {
-				continue
-			}
 			if lead >= 0 && !p.svc.immediateCachedHedge(p.ranked[lead], c, margin) {
 				over := false
 				if equivalentHedge(p.ranked[lead], c, margin) {
@@ -1040,23 +1037,63 @@ func (p *searchPreparation) recoverSearchPanic(operation string, report func(err
 	}
 }
 
+// arrivalPublisher publishes what the sources of a search deliver, beside the
+// search. One write runs at a time and the next takes everything that came
+// meanwhile: a source can hand over its rows one by one.
+type arrivalPublisher struct {
+	mu      sync.Mutex
+	waiting []core.Release
+	running bool
+	wg      sync.WaitGroup
+}
+
+func (a *arrivalPublisher) add(batch []core.Release, publish func([]core.Release)) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.waiting = append(a.waiting, batch...)
+	if a.running {
+		return
+	}
+	a.running = true
+	a.wg.Go(func() {
+		for {
+			a.mu.Lock()
+			next := a.waiting
+			a.waiting = nil
+			a.running = len(next) > 0
+			a.mu.Unlock()
+			if len(next) == 0 {
+				return
+			}
+			publish(next)
+		}
+	})
+}
+
 func (p *searchPreparation) searchLive(ctx context.Context, indexer core.StreamingIndexer, req core.SearchRequest, ls *liveSearch) ([]core.Release, bool, error) {
 	defer p.reportPreferredDebridHold()
-	autoTap := !p.disabled && core.PlexTapPreparation(ctx) && playbackSearch(ctx) &&
-		core.IsAutoVersionSelector(p.req.Prefer) && !p.req.PreferredOnly
+	// A film starts while the numbers of its new copies wait for the database.
+	// One index of a very large library holds SQLite's only writer for seconds.
+	play := !p.disabled && playbackSearch(ctx)
 	var round *sourceRound
+	var arrivals arrivalPublisher // of a play
 	onArrived := func(searchCtx context.Context, batch []core.Release) {
 		defer p.recoverSearchPanic("publish arriving sources", nil)
 		batch = p.svc.stripNativeLocalFiles(batch)
 		if len(batch) == 0 {
 			return
 		}
-		if autoTap {
-			// The private Auto slate can be ranked and checked while the
-			// search worker waits to publish the batch's selectable Parts.
+		if play {
+			// The private slate can be ranked and checked while the batch's
+			// selectable Parts wait, and so can the source go on.
 			round.noteRows(batch)
 			p.arrived(batch)
-			ls.publishBatch(searchCtx, p.svc, batch)
+			norm := p.svc.normalizeSearchResults(req, slices.Clone(batch))
+			ls.notePlay(norm)
+			arrivals.add(norm, func(norm []core.Release) {
+				defer p.recoverSearchPanic("publish arriving sources", nil)
+				ls.publishBatch(searchCtx, norm, p.svc.publishPlayParts)
+			})
 			return
 		}
 		ls.add(p.svc, batch)
@@ -1102,6 +1139,7 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 		defer p.svc.bgWG.Done()
 		defer cancel()
 		defer p.svc.finishLiveSearch(ls, nil)
+		defer arrivals.wg.Wait()
 		sent := false
 		defer p.recoverSearchPanic("progressive search", func(err error) {
 			if !sent {
@@ -1111,28 +1149,45 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 		r, cutoff, e := p.searchPlaybackSources(searchCtx, indexer, req, func(batch []core.Release) { onArrived(searchCtx, batch) })
 		r = p.svc.stripNativeLocalFiles(filterOutPlaceholders(r))
 		var norm, published []core.Release
+		var final searchCacheEntry
 		if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
 			norm = p.svc.normalizeSearchResults(req, r)
+			incomplete, gapUntil := p.svc.searchCoverage(coverage, norm)
+			scope := ""
+			if incomplete && cutoff {
+				scope = p.shareKey
+			}
+			final = searchCacheEntry{
+				req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
+				incomplete: incomplete, incompleteScope: scope, gapUntil: gapUntil,
+			}
+		}
+		if play {
+			var private *searchCacheEntry
+			if final.results != nil {
+				private = &searchCacheEntry{}
+				*private = final
+				private.results = slices.Clone(norm)
+			}
+			ls.endPlay(private)
+			done <- answer{r, e}
+			sent = true
+			arrivals.wg.Wait() // the final answer comes after them
+			p.svc.publishPlayParts(searchCtx, req.ItemKey, norm)
 		}
 		func() {
 			publishMu.Lock()
 			defer publishMu.Unlock()
 			if e == nil && searchCtx.Err() == nil && !ls.isCanceled() {
-				incomplete, gapUntil := p.svc.searchCoverage(coverage, norm)
-				scope := ""
-				if incomplete && cutoff {
-					scope = p.shareKey
-				}
-				published = p.svc.publishSearchAnswer(ctx, ls, searchCacheEntry{
-					req: req, results: norm, private: core.PrivateHashesFrom(searchCtx).Hashes(),
-					incomplete: incomplete, incompleteScope: scope, gapUntil: gapUntil,
-				})
+				published = p.svc.publishSearchAnswer(ctx, ls, final)
 			}
 			finished = true
 		}()
 		p.svc.finishLiveSearch(ls, published)
-		done <- answer{r, e}
-		sent = true
+		if !sent {
+			done <- answer{r, e}
+			sent = true
+		}
 		if searchCtx.Err() == nil && !ls.isCanceled() {
 			p.noteSourceAnswers(searchCtx, round, req, norm, cutoff)
 		}
@@ -1177,11 +1232,11 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 				ls.markKeepRunning()
 				p.svc.logger().Info(why, "candidates", len(ready), "elapsed", time.Since(p.firstArrival()),
 					"pending_sources", round.recordHandoff())
-				// Auto can use its private candidates immediately. Cache only
+				// A film can use its private candidates immediately. Cache only
 				// the published snapshot, and leave publication in progress to
 				// the search worker if it is already writing the final answer.
 				locked := publishMu.TryLock()
-				if !locked && !autoTap {
+				if !locked && !play {
 					publishMu.Lock()
 					locked = true
 				}
@@ -1191,7 +1246,7 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 						req: req, results: batch,
 						private: core.PrivateHashesFrom(searchCtx).Hashes(), incomplete: true,
 					}
-					if autoTap {
+					if play {
 						entry.results = p.svc.stripNativeLocalFiles(entry.results)
 						p.svc.storePublishedSearchCacheEntry(entry, ls.write)
 					} else {
@@ -1202,7 +1257,7 @@ func (p *searchPreparation) searchLive(ctx context.Context, indexer core.Streami
 				if locked {
 					publishMu.Unlock()
 				}
-				if autoTap && ctx.Err() != nil {
+				if play && ctx.Err() != nil {
 					return nil, false, ctx.Err()
 				}
 				p.live = ls
@@ -1302,10 +1357,10 @@ func (p *searchPreparation) waitForPlaySearch(ctx context.Context, ls *liveSearc
 		round := ls.sourceRound
 		var results []core.Release
 		if rev != seen {
-			results = slices.Clone(ls.all)
+			results = ls.playRowsLocked()
 		}
 		ls.mu.Unlock()
-		if done {
+		if done || answer != nil {
 			p.logSlateDecline("shared search completed")
 			if answer != nil {
 				out := *answer
@@ -1325,7 +1380,7 @@ func (p *searchPreparation) waitForPlaySearch(ctx context.Context, ls *liveSearc
 			return p.followPlaySearch(ls, ready), nil
 		}
 		if overdue && (len(results) > 0 || !p.search.AnimeEpisode() || p.search.AnimeNames() == nil) {
-			if snap, _, _, _ := ls.snapshot(); len(snap) > 0 && p.canUsePartial(ctx, snap) {
+			if snap, _, _ := ls.playSnapshot(); len(snap) > 0 && p.canUsePartial(ctx, snap) {
 				p.logSlateDecline("play deadline")
 				return p.followPlaySearch(ls, snap), nil
 			}
@@ -1337,7 +1392,7 @@ func (p *searchPreparation) waitForPlaySearch(ctx context.Context, ls *liveSearc
 		case <-ticker.C:
 		case <-deadline.C:
 			overdue = true
-			if snap, _, _, _ := ls.snapshot(); len(snap) > 0 && p.canUsePartial(ctx, snap) {
+			if snap, _, _ := ls.playSnapshot(); len(snap) > 0 && p.canUsePartial(ctx, snap) {
 				p.logSlateDecline("play deadline")
 				return p.followPlaySearch(ls, snap), nil
 			}
@@ -1390,7 +1445,7 @@ func (p *searchPreparation) nextResults(ctx context.Context, seen []core.Release
 		ids[r.ID] = true
 	}
 	for {
-		results, _, done, changed := p.live.snapshot()
+		results, done, changed := p.live.playSnapshot()
 		extra := slices.DeleteFunc(results, func(r core.Release) bool { return ids[r.ID] })
 		if len(extra) > 0 || done || !wait || ctx.Err() != nil {
 			return extra

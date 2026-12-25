@@ -20,11 +20,7 @@ func CollectionLabelBatchSQL(d store.Dialect, labels []string, deny, ownerCollec
 	tagMatch, tagArgs := tagProbe([]string{"tag_keys.key"}, labels)
 	ctes = tagged + " AS MATERIALIZED (SELECT key FROM tag_keys WHERE " + tagMatch + ")"
 	cteArgs = tagArgs
-	tags := func(keys, labels []string) (string, []any) {
-		if len(keys) == 0 {
-			// The empty-name fallback depends on tags anywhere in the library.
-			return tagProbe(nil, labels)
-		}
+	tags := func(keys, _ []string) (string, []any) {
 		return "(" + keys[0] + " IN (SELECT key FROM " + tagged + ") OR " +
 			keys[1] + " IN (SELECT key FROM " + tagged + "))", nil
 	}

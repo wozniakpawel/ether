@@ -3,6 +3,7 @@ package playback
 import (
 	"context"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,25 +35,28 @@ func TestReserveWarmsNinetySecondsWithoutDelayingPlay(t *testing.T) {
 	t.Fatal("no 90-second reserve requested")
 }
 
-func TestDetailReserveUsesMediaDuration(t *testing.T) {
-	h := newHarness(t, []*fakeRelease{mkv("A", 100_000_000, 100*time.Second)}, []string{"A"})
-	if !h.m.Prewarm(t.Context(), owner, movieKey, defaultCaps("detail-reserve"), core.PrewarmOptions{Reason: core.PrewarmDetail}) {
-		t.Fatal("warm skipped")
-	}
-	waitWarm(t, h, owner.ID, "detail-reserve", movieKey)
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		h.engine.mu.Lock()
-		calls := append([]prefetchCall(nil), h.engine.prefetch...)
-		h.engine.mu.Unlock()
-		for _, c := range calls {
-			if c.Length == 25_000_000 {
-				return
-			}
+// The opening of a title page is about 25 seconds, or the size the owner chose.
+func TestDetailReserveUsesMediaDurationOrTheChosenSize(t *testing.T) {
+	for _, tc := range []struct{ chosen, want int64 }{{0, 25_000_000}, {40 << 20, 40 << 20}} {
+		h := newHarness(t, []*fakeRelease{mkv("A", 100_000_000, 100*time.Second)}, []string{"A"}, func(h *harness, _ *Options) { h.cfg.Cache.DetailBytes = tc.chosen })
+		if !h.m.Prewarm(t.Context(), owner, movieKey, defaultCaps("detail-reserve"), core.PrewarmOptions{Reason: core.PrewarmDetail}) {
+			t.Fatal("warm skipped")
 		}
-		time.Sleep(time.Millisecond)
+		waitWarm(t, h, owner.ID, "detail-reserve", movieKey)
+		var lengths []int64
+		eventually(t, "the opening", func() bool {
+			h.engine.mu.Lock()
+			defer h.engine.mu.Unlock()
+			lengths = lengths[:0]
+			for _, c := range h.engine.prefetch {
+				lengths = append(lengths, c.Length)
+			}
+			return len(lengths) != 0
+		})
+		if !slices.Contains(lengths, tc.want) {
+			t.Fatalf("chosen %d: warmed %v, want %d", tc.chosen, lengths, tc.want)
+		}
 	}
-	t.Fatal("detail warming did not request 25 seconds")
 }
 
 func TestSwapLatencyWindowIsBoundedAndExpiresOldSamples(t *testing.T) {

@@ -4,6 +4,7 @@ import type { FieldError } from "./types";
 import { getLocale, t, tn } from "../i18n";
 import {
   formatBytes,
+  formatClockTime,
   formatDate,
   formatDateTime,
   formatNumber,
@@ -185,7 +186,21 @@ export function usenetProblem(state: unknown, lastError?: unknown): string | nul
   return t("Could not connect to this provider. Check the host and port.");
 }
 
-export function usenetHealth(v: unknown, debrid?: unknown, indexers?: unknown): HealthItem {
+/** The server plays folders of the owner's or Live TV and needs no account. */
+export function hasOwnMedia(v: unknown): boolean {
+  return isPlainObject(v) && (v.folders === true || v.liveTV === true);
+}
+
+function noneEnabled(rows: unknown): boolean {
+  return !Array.isArray(rows) || !rows.some((row) => isPlainObject(row) && row.enabled !== false);
+}
+
+export function usenetHealth(
+  v: unknown,
+  debrid?: unknown,
+  indexers?: unknown,
+  own?: unknown,
+): HealthItem {
   const base = {
     id: "usenet" as const,
     label: "Usenet",
@@ -196,6 +211,15 @@ export function usenetHealth(v: unknown, debrid?: unknown, indexers?: unknown): 
   if (!Array.isArray(v))
     return { ...base, level: "unknown", summary: t("Not reported"), details: [] };
   const providers = v.filter(isPlainObject);
+  if (providers.length === 0 && !debridOn(debrid) && hasOwnMedia(own) && noneEnabled(indexers))
+    return {
+      ...base,
+      label: t("Sources"),
+      href: "/sources",
+      level: "off",
+      summary: t("No debrid account or Usenet provider yet"),
+      details: [],
+    };
   if (providers.length === 0)
     return debridOn(debrid)
       ? { ...base, level: "off", summary: t("Not used · streaming through debrid"), details: [] }
@@ -351,7 +375,12 @@ function debridOn(v: unknown): boolean {
  * section it also warns when debrid is on but no enabled indexer returns
  * torrents: every play would then fail with nothing to stream.
  */
-export function indexersHealth(v: unknown, debrid?: unknown, now = new Date()): HealthItem {
+export function indexersHealth(
+  v: unknown,
+  debrid?: unknown,
+  now = new Date(),
+  unneeded = false,
+): HealthItem {
   const base = {
     id: "indexers" as const,
     label: t("Indexers"),
@@ -362,6 +391,8 @@ export function indexersHealth(v: unknown, debrid?: unknown, now = new Date()): 
   if (!Array.isArray(v))
     return { ...base, level: "unknown", summary: t("Not reported"), details: [] };
   const rows = v.filter(isPlainObject);
+  if (rows.length === 0 && unneeded)
+    return { ...base, level: "off", summary: t("No indexers configured"), details: [] };
   if (rows.length === 0)
     return toSetUp({ ...base, level: "error", summary: t("No indexers configured"), details: [] });
   const enabled = rows.filter((r) => r.enabled !== false);
@@ -601,7 +632,12 @@ export function catalogHealth(v: unknown, now = new Date()): HealthItem {
       details,
     };
   }
-  if (!last) return toSetUp({ ...base, level: "warn", summary: t("Not synced yet"), details });
+  if (!last) {
+    // Titles arrive while the first sync still runs. A catalogue that has
+    // some is in use, and nothing is left for the owner to set up.
+    if (movies + shows > 0) return { ...base, level: "ok", summary: details[0]!, details };
+    return toSetUp({ ...base, level: "warn", summary: t("Not synced yet"), details });
+  }
   const ageDays = (now.getTime() - last.getTime()) / 86400000;
   const level: HealthLevel = ageDays > 3 ? "warn" : "ok";
   return {
@@ -1007,7 +1043,9 @@ export function databaseHealth(v: unknown, now = new Date()): HealthItem | null 
   const steps = num(upgrade.steps);
   const done = Math.min(num(upgrade.done), steps);
   const counts = { done: formatNumber(done, 0), steps: formatNumber(steps, 0) };
-  const longest = upgradeStep(upgrade.longestEstimate);
+  // An index that waits until nobody is watching is what the update is about now.
+  const waits = isPlainObject(upgrade.step) && str(upgrade.step.waitingViewersUntil) !== "";
+  const longest = waits ? null : upgradeStep(upgrade.longestEstimate);
   const step = longest
     ? { ...longest, label: t("Longest estimated step") }
     : upgradeStep(upgrade.step);
@@ -1067,6 +1105,11 @@ export function databaseHealth(v: unknown, now = new Date()): HealthItem | null 
  */
 export function upgradeStep(v: unknown): HealthStep | null {
   if (!isPlainObject(v)) return null;
+  const viewersUntil = parseTime(v.waitingViewersUntil);
+  if (viewersUntil) {
+    const time = formatClockTime(viewersUntil);
+    return { label: t("Waits until nobody is watching, {time} at the latest", { time }) };
+  }
   const label = upgradeActivityLabel(str(v.activity));
   if (!label) return null;
   const name = str(v.index) || str(v.table) || str(v.migration);
@@ -1100,6 +1143,36 @@ export function upgradeStep(v: unknown): HealthStep | null {
   else if (elapsed >= 60)
     step.timing = t("Current work started {time} ago", { time: upgradeDuration(elapsed) });
   return step;
+}
+
+/** Why an old SQLite file is larger than what is in it, from "shrink" of the database status. */
+export function databaseShrink(v: unknown): string {
+  const shrink = isPlainObject(v) && isPlainObject(v.shrink) ? v.shrink : {};
+  const size = formatBytes(shrink.reclaimableBytes);
+  const need = formatBytes(shrink.needBytes);
+  switch (shrink.state) {
+    case "waiting":
+      return t(
+        "This file could be {size} smaller. Ether shrinks it by itself at night when nobody uses the server.",
+        { size },
+      );
+    case "disk":
+      return t(
+        "This file could be {size} smaller. Ether needs {need} free on this drive for that, and then does it by itself.",
+        { size, need },
+      );
+    case "temp":
+      return t(
+        "This file could be {size} smaller. Ether needs {need} free in the temporary folder for that, and then does it by itself.",
+        { size, need },
+      );
+    case "busy":
+      return t(
+        "This file could be {size} smaller. Ether has tried on {days} nights, but the server was in use each time. It keeps trying.",
+        { size, days: formatNumber(num(shrink.days), 0) },
+      );
+  }
+  return "";
 }
 
 function upgradeDuration(seconds: number): string {
@@ -1415,8 +1488,13 @@ export function computeHealth(
   const s = sections ?? {};
   const plexOn = opts?.plexEnabled !== false;
   const items: HealthItem[] = [
-    usenetHealth(s.providers, s.debrid, s.indexers),
-    indexersHealth(s.indexers, s.debrid, now),
+    usenetHealth(s.providers, s.debrid, s.indexers, s["own-media"]),
+    indexersHealth(
+      s.indexers,
+      s.debrid,
+      now,
+      hasOwnMedia(s["own-media"]) && noneEnabled(s.providers) && !debridOn(s.debrid),
+    ),
     cacheHealth(s.cache),
     catalogHealth(s.catalog, now),
     databaseHealth(s.database, now),

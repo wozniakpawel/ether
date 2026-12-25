@@ -99,21 +99,25 @@ func (m *Manager) scheduleCooldownTimerLocked(now time.Time) {
 
 // workingHardwareEncoder evaluates current hardware encoder usability without
 // mutating tracked health state or invoking onChange callbacks.
-func (m *Manager) workingHardwareEncoder() bool {
+func (m *Manager) workingHardwareEncoder() bool { return len(m.workingHardware()) > 0 }
+
+// workingHardware lists the devices that can encode now: none that has failed
+// and rests.
+func (m *Manager) workingHardware() []*hardwareState {
 	if m == nil {
-		return false
+		return nil
 	}
 	st := m.currentHardware()
 	if st == nil || st.detectErr != "" {
-		return false
+		return nil
 	}
 	now := m.now()
 	m.mu.Lock()
 	if m.closed || m.cfg.VideoEncodeBlocked() || m.cfg.VideoTranscodingOff() {
 		m.mu.Unlock()
-		return false
+		return nil
 	}
-	var candidates []core.HWAccel
+	var working []*hardwareState
 	for _, dev := range st.devices() {
 		if dev == nil || dev.hw.Name == "" || dev.hw.Name == AccelNone || len(dev.hw.Encoders) == 0 {
 			continue
@@ -121,17 +125,29 @@ func (m *Manager) workingHardwareEncoder() bool {
 		if until, failed := m.hwFailed[routeFor(dev.hw)]; failed && now.Before(until) {
 			continue
 		}
-		candidates = append(candidates, dev.hw)
+		working = append(working, dev)
 	}
 	gate := m.hardwareGateLocked()
 	m.mu.Unlock()
-	for _, hw := range candidates {
-		if gate != nil && gate.coolingDown(hw) {
-			continue
-		}
-		return true
+	return slices.DeleteFunc(working, func(dev *hardwareState) bool { return gate != nil && gate.coolingDown(dev.hw) })
+}
+
+// ToneMapsOnProcessor reports that the processor would decode this film or take
+// the HDR out of its picture for d: no graphics card encodes now, or none of
+// those that do has all of it on the card. It answers from what is known about
+// the hardware; a card that was not tried yet counts as the processor.
+func (m *Manager) ToneMapsOnProcessor(info core.MediaInfo, d core.Decision) bool {
+	if m == nil || !m.HardwareDetected() {
+		return false
 	}
-	return false
+	return !slices.ContainsFunc(m.workingHardware(), func(st *hardwareState) bool {
+		spec := runSpec{Info: info, Decision: d, Accel: st.hw, Features: st.feat}
+		if !spec.usesHW() {
+			return false
+		}
+		plan := planVideo(spec, info.Video())
+		return plan.err == nil && hasHardwareDecode(plan.inputArgs) && hardwareToneGraph(plan)
+	})
 }
 
 // refreshHardwareHealth updates tracked hardware health state (pruning expired
@@ -197,6 +213,7 @@ func (m *Manager) recordHardwareFailure(hw core.HWAccel) bool {
 			if routeFor(st.hw) == route {
 				m.invalidateHardwareFactsLocked()
 				m.hwDetect.faultEpoch++
+				m.hwDetect.faultRoute = route
 				break
 			}
 		}

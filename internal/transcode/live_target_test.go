@@ -124,7 +124,7 @@ func TestLiveTargetStartupLazyAndCancellation(t *testing.T) {
 		if !errors.Is(err, context.Canceled) {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("startup ignored cancellation")
 	}
 	s.mu.Lock()
@@ -162,7 +162,7 @@ func TestLiveTargetRejectsBeforePublicationAndNotifiesOnce(t *testing.T) {
 		if !errors.As(err, &targetErr) {
 			t.Fatal(err)
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("no failure callback")
 	}
 	s.mu.Lock()

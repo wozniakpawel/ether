@@ -113,14 +113,14 @@ func TestPlexShareUnescapesMultiValueAllowAndDeny(t *testing.T) {
 	}
 }
 
-func TestPlexShareEmptyCollectionIsNoop(t *testing.T) {
+func TestPlexShareTitleWithoutCollection(t *testing.T) {
 	s := shareService(t, PlexShare{
 		FilterMovies:     "label=Kids",
 		FilterTelevision: "label!=Hidden",
 	})
 	u := &core.User{ID: 9}
-	if !s.Allowed(u, &core.Title{Type: core.TypeMovie}) {
-		t.Fatal("allow-label must not hide a title without a collection name")
+	if s.Allowed(u, &core.Title{Type: core.TypeMovie}) {
+		t.Fatal("allow-label must hide a title that can't be shown to carry it")
 	}
 	if !s.Allowed(u, &core.Title{Type: core.TypeShow}) {
 		t.Fatal("deny-label must not hide a title without a collection name")

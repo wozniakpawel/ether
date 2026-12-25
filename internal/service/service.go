@@ -30,6 +30,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/logfile"
 	ksvc "github.com/kardianos/service"
 )
 
@@ -509,6 +510,7 @@ func (p *program) terminate(code int) {
 		p.exit(code)
 		return
 	}
+	logfile.Flush()
 	os.Exit(code)
 }
 

@@ -30,8 +30,16 @@ const broadcastPrewarm = 20 * time.Second
 const programmePrewarm = 3 * time.Minute
 const broadcastStall = 1500 * time.Millisecond
 
+// filmHold is how long the last picture of a film or episode stands while it is
+// opened again. Most open sooner. Then the screen says that it is reconnecting.
+const filmHold = 10 * time.Second
+
 // broadcastMostLate is how far a 4K title may run behind the schedule.
 const broadcastMostLate = 10 * time.Second
+
+// reducedMostLate is the same for a 4K copy shown at 1080p. The graphics card
+// is usually busy then: a copy that keeps falling behind gives way sooner.
+const reducedMostLate = 5 * time.Second
 
 // broadcastStallReport is a pipeline delay worth naming in the log: a
 // quarter of the client's margin at 2 s segments.
@@ -74,6 +82,7 @@ const broadcastDVR = 30 * time.Minute
 // broadcastPlan is immutable. Open performs blocking resolution away from the
 // frame clock. Its release closes the playback/provider reservation exactly once.
 type broadcastPlan struct {
+	airing                 Programme // what it airs, as the channel's plan has it
 	blockID                string
 	mediaKey               core.RatingKey
 	sourceOffset           time.Duration
@@ -110,11 +119,12 @@ type broadcastRendition struct {
 	// Below is guarded by broadcast.mu, except health, which only the
 	// rendition's watcher uses.
 	grant    *transcode.ChannelGrant
-	own      pictureStep // what it is for, and never exceeds
-	now      pictureStep // what it encodes
-	busy     bool        // now is held down because the server could not keep up
-	limits   map[int]int // bitrate limits of the viewers on it, and how many have each
-	stepSeq  int64       // first segment of the current bitrate
+	own      pictureStep             // what it is for, and never exceeds
+	now      pictureStep             // what it encodes
+	busy     bool                    // now is held down because the server could not keep up
+	limits   map[int]int             // bitrate limits of the viewers on it, and how many have each
+	alone    map[*broadcastLease]int // lower limits their viewers get once nobody else watches
+	stepSeq  int64                   // first segment of the current bitrate
 	change   *stepChange
 	failures int
 	retryAt  time.Time // no change before this
@@ -134,7 +144,7 @@ type broadcastInput struct {
 	wallStart               time.Time
 	parkedDuration          atomic.Int64
 	fpsNum, fpsDen          int
-	shifts                  bool          // a late picture moves this input's clock
+	mostLate                time.Duration // a late picture moves this input's clock, up to this
 	shifted                 time.Duration // by this much so far
 	overlays                *programmeOverlays
 	started                 time.Time
@@ -238,7 +248,7 @@ func (i *broadcastInput) run(plan broadcastPlan) {
 				// A 4K decoder is hardly faster than the film. Dropping pictures
 				// until it is on time again would stop the film for seconds, so
 				// the film goes on where it is, a little behind the schedule.
-				if !i.shifts || i.shifted+late > broadcastMostLate {
+				if i.shifted+late > i.mostLate {
 					frame.ReleaseVideo()
 					continue
 				}
@@ -903,6 +913,12 @@ func (b *broadcast) releaseRendition(id string, attached *broadcastRendition, li
 func (b *broadcast) leaveLocked(r *broadcastRendition, limit int) {
 	r.viewers--
 	b.unlimitLocked(r, limit)
+	if r.viewers == 1 {
+		for l, kbps := range r.alone {
+			go l.limitTo(kbps, pictureStep{}) // false for one that left
+		}
+		r.alone = nil
+	}
 	if r.viewers <= 0 && len(b.renditions) > 1 {
 		b.noteRenditionSeqLocked(r)
 		delete(b.renditions, r.id)
@@ -1831,7 +1847,7 @@ func (b *broadcast) step(now time.Time) bool {
 	}
 	concealLive := false
 	havePicture := !b.freshAt.IsZero() || liveProgramme && !b.liveFreshAt.IsZero()
-	if frame.Video == nil && !introActive && havePicture && (pictureAge < b.holdStalled() || current.programme && current.mediaKey != 0) {
+	if frame.Video == nil && !introActive && havePicture && (pictureAge < b.holdStalled() || current.programme && current.mediaKey != 0 && pictureAge < filmHold) {
 		frame.SetVideoFrom(b.lastFrame)
 		frame.PolicyTags = b.lastFrame.PolicyTags
 		mode = "hold"
@@ -2241,7 +2257,12 @@ func newSharedBroadcastInput(parent context.Context, plan broadcastPlan, d trans
 		input.wallStart = decoder.wallStart
 		input.fpsNum = decoder.format.FPSNum
 		input.fpsDen = decoder.format.FPSDen
-		input.shifts = plan.mediaKey != 0 && format.LargePicture()
+		switch {
+		case plan.mediaKey != 0 && format.LargePicture():
+			input.mostLate = broadcastMostLate
+		case decoder.reducedUHD:
+			input.mostLate = reducedMostLate
+		}
 	}
 	return input
 }
@@ -2370,5 +2391,5 @@ func broadcastLead(p broadcastPlan) time.Duration {
 
 // A prepared stand-in already owns this slot; a guide update must not reopen it.
 func (in *broadcastInput) matchesProgramme(plan broadcastPlan) bool {
-	return in != nil && in.policy != nil && plan.programme && in.plan.start.Equal(plan.start) && in.plan.end.Equal(plan.end) && in.policy.programme.Item.Key == plan.mediaKey && in.policy.programme.sourceOffset == plan.sourceOffset
+	return in != nil && in.policy != nil && plan.programme && in.plan.start.Equal(plan.start) && in.policy.programme.Item.Key == plan.mediaKey && in.policy.programme.sourceOffset == plan.sourceOffset
 }

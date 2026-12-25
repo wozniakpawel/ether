@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sync"
 
+	"github.com/braedonsaunders/ether/internal/encguard"
 	"github.com/braedonsaunders/ether/internal/localmedia/scan"
 )
 
@@ -41,7 +42,7 @@ func (s *Service) fileOpener(ctx context.Context, root Root) func(string) (*os.F
 	return func(full string) (*os.File, error) {
 		if rel, err := filepath.Rel(root.Path, full); err == nil && filepath.IsLocal(rel) {
 			if library, err := os.OpenRoot(root.Path); err == nil {
-				f, err := library.Open(rel)
+				f, err := encguard.KeepOpen(library.Open(rel))
 				_ = library.Close()
 				if err == nil {
 					return f, nil

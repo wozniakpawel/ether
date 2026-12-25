@@ -265,6 +265,13 @@ func TestChannelPageInvalidatesAcrossServices(t *testing.T) {
 	if _, err := first.ImportSource(ctx, src); err != nil {
 		t.Fatal(err)
 	}
+	look := func() {
+		t.Helper()
+		if _, err := second.readGuideEnds(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	look()
 	before, err := second.ChannelPage(ctx, ChannelPageQuery{Filter: "missing"})
 	if err != nil || before.Total != 1 || before.Channels[0].Name != "Before" {
 		t.Fatalf("initial page: %+v %v", before, err)
@@ -274,6 +281,7 @@ func TestChannelPageInvalidatesAcrossServices(t *testing.T) {
 	if _, err := first.ImportSource(ctx, src); err != nil {
 		t.Fatal(err)
 	}
+	look()
 	after, err := second.ChannelPage(ctx, ChannelPageQuery{})
 	if err != nil || after.Total != 2 || after.Channels[0].Name != "After" || after.Counts.Missing != 0 {
 		t.Fatalf("stale page after remote import: %+v %v", after, err)
@@ -297,7 +305,7 @@ func TestSummaryGuideRetainsUnavailableChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.healthMu.Lock()
-	s.channelHealth = map[string]sweepResult{c.ID: {signature: sweepSignature(c), available: false}}
+	s.goneChannels = map[string]string{c.ID: inputsSignature(c)}
 	s.healthMu.Unlock()
 	viewer := &core.User{ID: 7}
 	for _, u := range []*core.User{viewer, ownerUser()} {
@@ -363,6 +371,13 @@ func TestGuideOnlyImportInvalidatesRemoteCoverage(t *testing.T) {
 	if _, err := first.SaveChannel(ctx, c); err != nil {
 		t.Fatal(err)
 	}
+	look := func() {
+		t.Helper()
+		if _, err := second.readGuideEnds(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	look()
 	before, err := second.ChannelPage(ctx, ChannelPageQuery{Filter: "missing"})
 	if err != nil || before.Total != 1 {
 		t.Fatal(before, err)
@@ -370,6 +385,7 @@ func TestGuideOnlyImportInvalidatesRemoteCoverage(t *testing.T) {
 	if _, err = first.ImportSource(ctx, Source{ID: "epg", Name: "Guide", Guide: xmltvFixture(3, "a")}); err != nil {
 		t.Fatal(err)
 	}
+	look()
 	after, err := second.ChannelPage(ctx, ChannelPageQuery{Filter: "missing"})
 	if err != nil || after.Total != 0 {
 		t.Fatal(after, err)
@@ -488,6 +504,7 @@ func TestAllowedChannelsSkipsColdVirtualGuide(t *testing.T) {
 			delete(s.virtualGuide.entries, pinned.ID)
 			s.virtualGuide.inflight = map[string]*virtualGuideFlight{virtual.ID: flight, pinned.ID: flight}
 			clear(s.virtualGuide.channelDemand)
+			s.virtualGuide.ratingBounds = nil
 			s.virtualGuide.mu.Unlock()
 			released := false
 			release := func() {
@@ -503,6 +520,23 @@ func TestAllowedChannelsSkipsColdVirtualGuide(t *testing.T) {
 			}
 			defer release()
 
+			// The bound takes the rating of every title the channels can air.
+			// Without an age limit nothing reads it.
+			for name, u := range viewers {
+				if u.MaxContentRating != "" {
+					continue
+				}
+				list(u)
+				if _, err := s.PermittedChannels(ctx, u, []string{virtual.ID}); err != nil {
+					t.Fatal(err)
+				}
+				s.virtualGuide.mu.RLock()
+				bounds := s.virtualGuide.ratingBounds
+				s.virtualGuide.mu.RUnlock()
+				if bounds != nil {
+					t.Fatalf("%s: the ratings of the channels' titles were read", name)
+				}
+			}
 			for name, u := range viewers {
 				got := list(u)
 				if iptv == "" || !got[iptv] {

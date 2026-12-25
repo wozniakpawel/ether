@@ -1,6 +1,7 @@
 package quality
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -73,5 +74,24 @@ func TestCompactVersionMenuLabelsDifferentialFactsAndBudget(t *testing.T) {
 	}
 	if TypicalVersionBitrateKbps(rows[1].Variant, "4k") <= 0 || TypicalVersionBitrateKbps(rows[4].Variant, "sd") <= 0 {
 		t.Fatal("TypicalVersionBitrateKbps must always return a positive rate")
+	}
+}
+
+// Rows with nothing to tell them apart read as versions, never as a bare
+// number: the app puts the resolution next to the name itself.
+func TestCompactVersionMenuLabelsNameRepeatedRows(t *testing.T) {
+	row := func(id string, info core.ReleaseInfo) VersionMenuRow {
+		return VersionMenuRow{Variant: core.ReleaseVariant{ID: id, Release: core.Release{ID: id, Size: 6 << 30, Info: info}}, ResolutionSuffix: "1080"}
+	}
+	web := core.ReleaseInfo{Height: 1080, Source: core.SourceWEBDL, AudioCodec: "eac3", Channels: "5.1"}
+	unknown := core.ReleaseInfo{Height: 1080}
+	for name, rows := range map[string][]VersionMenuRow{
+		"same copy posted again": {row("a", web), row("b", web), row("c", web)},
+		"copies not known yet": {row(core.VersionSelectorPrefix+"tier-1080", unknown), row(core.VersionSelectorPrefix+"tier-1080-2", unknown),
+			row(core.VersionSelectorPrefix+"tier-1080-3", unknown)},
+	} {
+		if got, want := CompactVersionMenuLabels(rows, "en"), []string{"", "Version 2", "Version 3"}; !slices.Equal(got, want) {
+			t.Errorf("%s: %q, want %q", name, got, want)
+		}
 	}
 }

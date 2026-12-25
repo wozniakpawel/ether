@@ -287,17 +287,18 @@ func (s *Service) RefreshVOD(ctx context.Context, id string) (err error) {
 	if err = c.Get(ctx, "get_vod_categories", nil, &cats); err != nil {
 		return err
 	}
-	// Stage streamed documents before taking database locks. This keeps a
-	// slow provider from blocking source edits, and uses bounded memory.
+	// Stage streamed documents, their names read, before taking database locks.
+	// This keeps a slow provider from blocking source edits, and uses bounded
+	// memory. Reading 100,000 names takes seconds, and SQLite has one writer.
 	staged, err := os.CreateTemp("", "ether-vod-index-*")
 	if err != nil {
 		return err
 	}
 	defer func() { staged.Close(); os.Remove(staged.Name()) }()
 	type entry struct {
-		Kind string
-		ID   string
-		Item xtream.Item
+		Kind, ID, Title, Data string
+		TMDB                  int64
+		Year, Rank, Adult     int
 	}
 	enc := json.NewEncoder(staged)
 	for _, kind := range []string{"movie", "series"} {
@@ -313,7 +314,24 @@ func (s *Service) RefreshVOD(ctx context.Context, id string) (err error) {
 			if n, e := strconv.ParseUint(string(value), 10, 64); e != nil || n == 0 {
 				return errors.New("Provider sent an invalid media listing")
 			}
-			return enc.Encode(entry{kind, string(value), v})
+			info := releaseparse.Parse(v.Name)
+			title := releaseparse.NormalizeTitle(info.Title)
+			if title == "" {
+				title = releaseparse.NormalizeTitle(v.Name)
+			}
+			identity := vodListIdentity(v)
+			b, _ := json.Marshal(v)
+			row := entry{Kind: kind, ID: string(value), Title: title, Data: string(b), TMDB: identity.tmdb, Year: identity.year, Rank: 1}
+			if kind == "movie" && v.Extension != "" {
+				row.Rank = 2
+				if xtream.PlayableContainer(v.Extension) {
+					row.Rank = 0
+				}
+			}
+			if v.Adult.Bool() {
+				row.Adult = 1
+			}
+			return enc.Encode(row)
 		}); err != nil {
 			return err
 		}
@@ -355,26 +373,7 @@ func (s *Service) RefreshVOD(ctx context.Context, id string) (err error) {
 		if err != nil {
 			return err
 		}
-		v := row.Item
-		info := releaseparse.Parse(v.Name)
-		title := releaseparse.NormalizeTitle(info.Title)
-		if title == "" {
-			title = releaseparse.NormalizeTitle(v.Name)
-		}
-		identity := vodListIdentity(v)
-		b, _ := json.Marshal(v)
-		rank := 1
-		if row.Kind == "movie" && v.Extension != "" {
-			rank = 2
-			if xtream.PlayableContainer(v.Extension) {
-				rank = 0
-			}
-		}
-		isAdult := 0
-		if v.Adult.Bool() {
-			isAdult = 1
-		}
-		if _, err = stage.ExecContext(ctx, row.Kind, row.ID, identity.tmdb, title, identity.year, vodRevision(row.Kind, row.ID, b), string(b), rank, isAdult); err != nil {
+		if _, err = stage.ExecContext(ctx, row.Kind, row.ID, row.TMDB, row.Title, row.Year, vodRevision(row.Kind, row.ID, []byte(row.Data)), row.Data, row.Rank, row.Adult); err != nil {
 			return err
 		}
 	}

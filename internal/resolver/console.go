@@ -1422,7 +1422,7 @@ WHERE h.rating_key=? AND h.release_id<>'' AND h.resolved_at>=? AND h.background=
 				rows.Close()
 				return err
 			}
-			for _, key := range []string{id, content, prefetch} {
+			for _, key := range []string{id, content, storedUploadID(prefetch)} {
 				if key != "" {
 					keys[key] = struct{}{}
 				}

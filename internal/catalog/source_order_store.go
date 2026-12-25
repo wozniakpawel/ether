@@ -412,11 +412,23 @@ func (c *Catalog) pendingOrderedSeasons(order core.EpisodeOrder, seasons []order
 }
 
 func (c *Catalog) startOrderedSeasonLoad(ctx context.Context, show *core.Title, order core.EpisodeOrder, pending []orderSeason) *hydration {
+	needed := slices.ContainsFunc(pending, func(season orderSeason) bool { return season.fetched <= 0 })
 	key := orderFetchKey{show.Key, order, -1}
+	places := newSeasonPlaces(ctx)
+	defer places.stop()
 	c.hydrateMu.Lock()
-	if job := c.orderedSeasonLoads[key]; job != nil {
-		c.hydrateMu.Unlock()
-		return job
+	for {
+		if job := c.orderedSeasonLoads[key]; job != nil {
+			c.hydrateMu.Unlock()
+			return job
+		}
+		if len(c.orderedSeasonLoads) < seasonLoadLimit || !needed {
+			break
+		}
+		if err := places.waitLocked(ctx, c); err != nil {
+			c.hydrateMu.Unlock()
+			return nil
+		}
 	}
 	if len(c.orderedSeasonLoads) >= seasonLoadLimit || ctx.Err() != nil || !c.beginBackground() {
 		c.hydrateMu.Unlock()
@@ -429,7 +441,7 @@ func (c *Catalog) startOrderedSeasonLoad(ctx context.Context, show *core.Title, 
 	c.orderedSeasonLoads[key] = job
 	c.hydrateMu.Unlock()
 	storedShow := cloneTitle(*show)
-	if slices.ContainsFunc(pending, func(season orderSeason) bool { return season.fetched <= 0 }) {
+	if needed {
 		ctx = store.WithSQLiteWriterTurn(ctx)
 	} else {
 		// Every season is there already, only older than it should be.
@@ -443,6 +455,7 @@ func (c *Catalog) startOrderedSeasonLoad(ctx context.Context, show *core.Title, 
 			c.hydrateMu.Lock()
 			delete(c.orderedSeasonLoads, key)
 			close(job.done)
+			c.signalHydrationChangeLocked()
 			c.hydrateMu.Unlock()
 		}()
 		// The orchestrator owns a bounded background slot and joins each

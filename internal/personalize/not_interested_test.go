@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/notinterested"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -342,5 +343,18 @@ func TestFallbackHubFiltersExcludedAndHiddenTitles(t *testing.T) {
 	hub, ok := h.e.HubItemsFor(context.Background(), &core.User{ID: 92}, hubContext(testNow, core.DeviceTV), "home.fallback", 1)
 	if !ok || len(hub.Items) != 1 || hub.Items[0].Key != keys[2] {
 		t.Fatalf("fallback: %+v, found %t", hub, ok)
+	}
+}
+
+// Without the titles a viewer doesn't want to see there is no page. Nobody may
+// keep the empty one.
+func TestPageWithoutKnownExclusionsIsNotKept(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.NotInterested = func(context.Context, *core.User) ([]NotInterestedSignal, error) { return nil, errors.New("busy") }
+	})
+	ctx, expiry := responseexpiry.Track(t.Context(), nil)
+	hubs, _ := h.e.HomeCandidatesFor(ctx, &core.User{ID: 7}, hubContext(testNow, core.DeviceTV), 12)
+	if len(hubs) != 0 || responseexpiry.Valid(expiry.Until(), h.e.now()) {
+		t.Errorf("%d rows, kept until %s", len(hubs), expiry.Until())
 	}
 }

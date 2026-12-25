@@ -43,7 +43,7 @@ func shelfViewerRefs(ctx context.Context, q queryer, viewer int64) ([]shelfViewe
 // two policies disagree about, and a program that merely compiles to
 // different text after an upgrade rewrites none.
 func (s *Service) PublishShelfAdmission(ctx context.Context, viewer int64, lib, view core.LibraryID, rank TitleRankPolicy) error {
-	rank.TitleGenresIndexed = s.titleGenresIndexed(ctx)
+	rank.TitleGenresIndexed, rank.GenresUnknown = s.titleGenresIndexed(ctx), s.genresUnknownIn(ctx, rank.Decl.Key)
 	if viewer <= 0 {
 		return nil
 	}

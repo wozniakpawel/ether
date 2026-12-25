@@ -112,7 +112,11 @@ func TestUpgradeScanReleasesWALHold(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		_, err := CheckDatabase(ctx, db, CheckLimits{WALGrowth: activeWALLimit, Busy: func() bool {
-			once.Do(func() { close(entered) })
+			// Asked from the scan's own thread, not from the watch beside it, which
+			// may ask before the scan has its snapshot.
+			if _, scanning := scanThreads.Load(upgradeThreadID()); scanning {
+				once.Do(func() { close(entered) })
+			}
 			return true // a client makes this scan pause with its snapshot pinned
 		}})
 		done <- err

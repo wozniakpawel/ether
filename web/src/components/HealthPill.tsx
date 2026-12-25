@@ -20,6 +20,8 @@ export interface HealthVerdict {
   level: HealthLevel;
   label: string;
   openProblems?: number;
+  /** The label counts items of the health detail, not recorded problems. */
+  countsItems?: boolean;
   /** A sentence for the detail drawer when the label alone is not enough. */
   hint?: string;
 }
@@ -58,6 +60,7 @@ export function healthVerdict(
     return {
       level: problems.some((h) => h.level === "error") ? "error" : "warn",
       label: tn(problems.length, "{count} to fix", "{count} to fix"),
+      countsItems: true,
     };
   }
   if (items.some((h) => h.level === "unknown" && countsOverall(h))) {
@@ -68,6 +71,7 @@ export function healthVerdict(
     return {
       level: "unknown",
       label: tn(setupGaps.length, "{count} thing to set up", "{count} things to set up"),
+      countsItems: true,
     };
   }
   // "Operational" means no participating failure. It does not mean TLS was verified.

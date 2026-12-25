@@ -7,10 +7,16 @@ import (
 	"time"
 )
 
-// journalSizeLimit bounds retained WAL after a full checkpoint and subsequent
-// writer reuse. It is not a peak-size bound: pinned readers and a large active
-// transaction can exceed it. Bulk writers separately observe WaitWALBudget.
+// journalSizeLimit is the WAL budget of bulk writers (WaitWALBudget), and the size
+// over which the runtime checkpointer truncates the file.
 const journalSizeLimit = 64 << 20
+
+// retainedWAL is how much of a used-up WAL SQLite keeps when the next writer begins
+// it from the top. Frames don't end where the system's pages do, so writing over an
+// old one reads its page from the disk first if it is no longer in memory. With 64 MB
+// kept, a commit on a busy hard disk stood in line once for every page it wrote. A
+// file that grows reads nothing.
+const retainedWAL = 1 << 20
 
 // upkeepSpaceLimit is how long one pass may return free pages: at the 50 MB/s
 // its steps and pauses allow, 90 GB.

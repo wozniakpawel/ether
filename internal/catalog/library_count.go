@@ -85,7 +85,7 @@ func (c *Catalog) countLabelledLibrary(ctx context.Context, f core.Filter, cfg c
 		if !part.deny && f.Type == core.TypeMovie {
 			// Seek sparse grants by key and run the complete browse policy
 			// only on the union of those grants and the stored name matches.
-			names, nameArgs := movieLibraryCountNames(dialect, f, conditions, part.labels, label.TagKeys)
+			names, nameArgs := movieLibraryCountNames(dialect, f, conditions, part.labels)
 			ctes = append(ctes, movieLibraryCountCandidates(dialect, label, names))
 			bind = append(bind, nameArgs...)
 			from = `library_count_candidates candidate
@@ -139,7 +139,7 @@ func (c *Catalog) libraryCountLabels(dialect store.Dialect, labels []string, den
 			label.Predicate += " AND NOT (" + memberMatch + ")"
 		}
 	} else {
-		label.Predicate = "(" + nameMatch + " OR (TRIM(t.collection_name)='' AND NOT EXISTS (SELECT 1 FROM " + tags + ")) OR " + tagMatch
+		label.Predicate = "(" + nameMatch + " OR " + tagMatch
 		if memberMatch != "" {
 			label.Predicate += " OR " + memberMatch
 		}
@@ -148,7 +148,7 @@ func (c *Catalog) libraryCountLabels(dialect store.Dialect, labels []string, den
 	return label
 }
 
-func movieLibraryCountNames(dialect store.Dialect, f core.Filter, conditions, labels []string, tags string) (string, []any) {
+func movieLibraryCountNames(dialect store.Dialect, f core.Filter, conditions, labels []string) (string, []any) {
 	folded := foldedMovieLabels(labels)
 	// The existing PostgreSQL name index covers adult=0 and known releases.
 	// Only use those bounds when the compiled browse policy already requires
@@ -157,7 +157,7 @@ func movieLibraryCountNames(dialect store.Dialect, f core.Filter, conditions, la
 		(slices.Contains(conditions, "(t.release_known=1 AND (t.released_ts<=? OR (t.type='movie' AND ?<>0)))") ||
 			slices.Contains(conditions, "t.release_known=1 AND t.released_ts<=?")) {
 		values := strings.Repeat("(CAST(? AS TEXT)),", len(labels)-1) + "(CAST(? AS TEXT))"
-		names := "SELECT name FROM (VALUES " + values + ") labels(name) UNION SELECT '' WHERE NOT EXISTS (SELECT 1 FROM " + tags + ")"
+		names := "SELECT name FROM (VALUES " + values + ") labels(name)"
 		args := make([]any, len(folded))
 		for i, value := range folded {
 			args[i] = value
@@ -176,7 +176,7 @@ func movieLibraryCountNames(dialect store.Dialect, f core.Filter, conditions, la
 		bounds += " AND t.browsable=1"
 	}
 	return `SELECT t.key FROM catalog_titles t WHERE ` + bounds +
-			" AND (" + match + " OR (NOT EXISTS (SELECT 1 FROM " + tags + ") AND TRIM(t.collection_name)=''))",
+			" AND (" + match + ")",
 		append([]any{int(contentrating.EnforceLevelOf(f.MaxContentRating))}, args...)
 }
 

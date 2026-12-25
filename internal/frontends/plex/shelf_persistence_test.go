@@ -9,7 +9,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -366,4 +370,93 @@ func TestShelfPersistenceWriteContention(t *testing.T) {
 	}
 	waitShelfWrites(t, f.srv)
 	t.Logf("queue dropped=%d (bounded at %d pending plus one active batch)", f.srv.shelfWriter.dropped.Load(), shelfPendingLimit)
+}
+
+// An app has a row open when Ether starts anew. The next page comes from the list it
+// began with, and only as long as the viewer may see the library of the row.
+func TestStoredShelfKeepsItsRowAndLibraryAfterRestart(t *testing.T) {
+	f, db, _ := persistenceFixture(t)
+	f.srv.testAuth().users["kid"] = core.User{ID: 3, Username: "kid", AllowedLibraries: []core.LibraryID{1}}
+	get := func(path string) (int, model.MediaContainer) {
+		t.Helper()
+		r := httptest.NewRequest("GET", path, nil)
+		r.Header.Set("Accept", "application/json")
+		r.Header.Set("X-Plex-Token", "kid")
+		r.Header.Set("X-Plex-Client-Identifier", "app")
+		w := httptest.NewRecorder()
+		f.srv.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			return w.Code, model.MediaContainer{}
+		}
+		return w.Code, decodeShelfContainer(t, w.Body.Bytes())
+	}
+	const id = "collection.persistence.0"
+	_, page := get("/hubs/sections/1")
+	waitShelfWrites(t, f.srv)
+	var hub model.Hub
+	for _, h := range page.Hub {
+		if h.HubIdentifier == id {
+			hub = h
+		}
+	}
+	shelf := regexp.MustCompile(`etherShelf=[0-9a-f]+`).FindString(hub.Key)
+	if shelf == "" || !strings.Contains(hub.HubKey, shelf) {
+		t.Fatalf("the row has no stored list: %q, %q", hub.Key, hub.HubKey)
+	}
+	const window = "&X-Plex-Container-Start=100&X-Plex-Container-Size=5"
+	asks := map[string]string{
+		"row":        hub.Key + window,
+		"identifier": "/hubs/items?identifier=" + id + "&" + shelf + window,
+		"titles":     hub.HubKey,
+	}
+	keys := func(c model.MediaContainer) (out []string) {
+		for _, m := range c.Metadata {
+			out = append(out, m.RatingKey)
+		}
+		return out
+	}
+	before := map[string][]string{}
+	for name, ask := range asks {
+		code, c := get(ask)
+		if code != http.StatusOK || len(c.Metadata) == 0 {
+			t.Fatalf("%s: %d, %d titles", name, code, len(c.Metadata))
+		}
+		before[name] = keys(c)
+	}
+	restart := func() {
+		f.srv.shelfMu.Lock()
+		clear(f.srv.shelfGenerations)
+		f.srv.shelfMu.Unlock()
+	}
+
+	// What the row holds now is not what the app began with.
+	f.srv.setRecommender(&fakeRecommender{section: map[core.MediaType][]core.Hub{}})
+	restart()
+	for name, ask := range asks {
+		code, c := get(ask)
+		if code != http.StatusOK || !slices.Equal(keys(c), before[name]) {
+			t.Errorf("%s after the restart: %d %v, want %v", name, code, keys(c), before[name])
+		}
+	}
+
+	// The row belongs to a library that this viewer does not see.
+	if _, err := db.Exec(`UPDATE plex_shelf_generations SET hub_section=2`); err != nil {
+		t.Fatal(err)
+	}
+	restart()
+	for name, ask := range asks {
+		if code, c := get(ask); code != http.StatusNotFound {
+			t.Errorf("%s of a library out of reach: %d, %d titles", name, code, len(c.Metadata))
+		}
+	}
+	if _, err := db.Exec(`UPDATE plex_shelf_generations SET hub_section=1`); err != nil {
+		t.Fatal(err)
+	}
+	f.srv.testAuth().users["kid"] = core.User{ID: 3, Username: "kid", AllowedLibraries: []core.LibraryID{2}}
+	restart()
+	for name, ask := range asks {
+		if code, c := get(ask); code != http.StatusNotFound {
+			t.Errorf("%s after the library was taken away: %d, %d titles", name, code, len(c.Metadata))
+		}
+	}
 }

@@ -225,6 +225,17 @@ func TestPostgresHotPlans(t *testing.T) {
 	defer perfGatePostgres(t, ctx, dir, "plans", pgURL)()
 	pg, schema := plansConn(t, dir)
 	defer pg.Close()
+	// A server that has synced has a row here for every series whose episodes ever
+	// changed. The generated library has only the table's own, and one row, however
+	// often it is multiplied below, is read as a whole.
+	for _, q := range []string{
+		`INSERT INTO catalog_show_version(key,version) SELECT key,1 FROM catalog_titles WHERE type='show' ON CONFLICT(key) DO NOTHING`,
+		`ANALYZE catalog_show_version`,
+	} {
+		if _, err := pg.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	batchDiscover := map[string]int{
 		"movies all titleSort p1": 4,

@@ -1057,3 +1057,100 @@ func TestDatabaseMoveOnlineFailureKeepsSQLite(t *testing.T) {
 	clients.halt(t)
 	logSwitch(t, h.logs.String())
 }
+
+// The move copies the finished schema, so it isn't accepted before that.
+func TestDatabaseMoveWaitsForAnUpdate(t *testing.T) {
+	if waits := moveWaitsFor(store.OnlineUpgradeStatus{Steps: 2, Done: 1}); !strings.Contains(waits, "finishing an update") {
+		t.Fatalf("while an update runs the move answers %q", waits)
+	}
+	if waits := moveWaitsFor(store.OnlineUpgradeStatus{}); waits != "" {
+		t.Fatalf("without an update the move answers %q", waits)
+	}
+}
+
+// The old SQLite file is the way back: complete as it was at the switch, and
+// Ether starts on it again after one change in config.json, without
+// PostgreSQL. Without the file a server on PostgreSQL goes on.
+func TestDatabaseMoveKeepsTheWayBack(t *testing.T) {
+	h := newMoveHarness(t, moveTarget(t))
+	h.start()
+	a := h.waitApp()
+	h.signIn(a)
+	w := newTableWriter(t, a.db)
+	w.seed(t, 30)
+	h.startMove()
+	if info := h.waitMove(); info.Move.State != "complete" {
+		t.Fatalf("move: %+v", info.Move)
+	}
+	h.waitApp()
+	h.stop()
+	path := filepath.Join(h.dir, "ether.db")
+	atSwitch, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A day on PostgreSQL doesn't touch the file.
+	h.start()
+	b := h.waitApp()
+	if h.info().Engine != "postgres" {
+		t.Fatal("not on PostgreSQL after a restart")
+	}
+	if err := b.cfg.Update(func(c *config.Config) error { c.Server.FriendlyName = "after"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	h.stop()
+	if after, err := os.Stat(path); err != nil || after.Size() != atSwitch.Size() || !after.ModTime().Equal(atSwitch.ModTime()) {
+		t.Fatalf("the SQLite file changed on PostgreSQL: %v, %v", after, err)
+	}
+
+	config := filepath.Join(h.dir, "config.json")
+	onPostgres, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var settings map[string]any
+	if err := json.Unmarshal(onPostgres, &settings); err != nil {
+		t.Fatal(err)
+	}
+	settings["database"] = map[string]any{"driver": "sqlite"}
+	back, _ := json.Marshal(settings)
+	if err := os.WriteFile(config, back, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	c := h.waitApp()
+	if info := h.info(); info.Engine != "sqlite" { // with the owner's session from before
+		t.Fatalf("after the way back: %+v", info)
+	}
+	var check string
+	if err := c.db.QueryRow(`PRAGMA integrity_check`).Scan(&check); err != nil || check != "ok" {
+		t.Fatalf("the old file: %q, %v", check, err)
+	}
+	for {
+		installed, err := store.MoveCaptureInstalled(context.Background(), c.db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !installed {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := c.db.Exec(`CREATE TABLE way_back(id INTEGER)`); err != nil {
+		t.Fatalf("the old file doesn't take writes: %v", err)
+	}
+	h.stop()
+
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		_ = os.Remove(path + suffix)
+	}
+	if err := os.WriteFile(config, onPostgres, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h.start()
+	h.waitApp()
+	if h.info().Engine != "postgres" {
+		t.Fatal("PostgreSQL doesn't start without the old file")
+	}
+}

@@ -216,7 +216,8 @@ const (
 
 // RowPlacement is where, when and for whom a row shows.
 type RowPlacement struct {
-	// Mode is pinned or auto (unpinned). Viewer overrides can also hide.
+	// Mode is pinned, auto (unpinned) or hide. A row hidden on the page is
+	// hidden for everyone, except a viewer whose own placement shows it.
 	Mode string `json:"mode"`
 	// Position is the 1-based slot of a pinned row.
 	Position int       `json:"position,omitempty"`
@@ -347,7 +348,7 @@ func (p *RowPage) ValidateStructure() error {
 		if err := r.Look.validate(); err != nil {
 			return fmt.Errorf("rows[%d]: %w", i, err)
 		}
-		if err := r.Placement.validate(false, max(50, len(p.Rows))); err != nil {
+		if err := r.Placement.validate(max(50, len(p.Rows))); err != nil {
 			return fmt.Errorf("rows[%d]: %w", i, err)
 		}
 	}
@@ -379,7 +380,7 @@ func (p *RowPage) ValidateStructure() error {
 				}
 			}
 			if o.Placement != nil {
-				if err := o.Placement.validate(true, max(50, len(p.Rows))); err != nil {
+				if err := o.Placement.validate(max(50, len(p.Rows))); err != nil {
 					return fmt.Errorf("variants[%d].rows[%d]: %w", i, j, err)
 				}
 			}
@@ -417,9 +418,9 @@ func (l RowLook) validate() error {
 	return nil
 }
 
-func (pl RowPlacement) validate(viewer bool, maxPin int) error {
-	if pl.Mode != PlacementPinned && pl.Mode != PlacementAuto && !(viewer && pl.Mode == PlacementHide) {
-		return fmt.Errorf("placement: choose pinned or unpinned")
+func (pl RowPlacement) validate(maxPin int) error {
+	if pl.Mode != PlacementPinned && pl.Mode != PlacementAuto && pl.Mode != PlacementHide {
+		return fmt.Errorf("placement: choose pinned, unpinned or hidden")
 	}
 	if pl.Mode == PlacementPinned && (pl.Position < 1 || pl.Position > maxPin) {
 		return fmt.Errorf("placement: a pinned row needs a position from 1 to %d", maxPin)

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/encguard"
 )
 
 // Collect the selected VA driver and OS hardware identity off the request path.
@@ -18,7 +19,7 @@ func capabilityDeviceIdentity(ctx context.Context, r Runner, ffmpeg string, hw c
 	switch runtime.GOOS {
 	case "linux":
 		if hw.Name == AccelNVENC {
-			out, err := exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=uuid,pci.device_id,driver_version", "--format=csv,noheader").Output()
+			out, err := encguard.Guard(exec.CommandContext(ctx, "nvidia-smi", "--query-gpu=uuid,pci.device_id,driver_version", "--format=csv,noheader")).Output()
 			if err == nil {
 				return hw.Name + ":" + hw.Device + ":" + strings.TrimSpace(string(out))
 			}

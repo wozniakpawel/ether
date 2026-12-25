@@ -1142,7 +1142,7 @@ export default function Cache() {
                           ? t(
                               "2–64 MiB for detail pages. Larger windows use more bandwidth; startup still depends on the source and client.",
                             )
-                          : t("Automatic: about 40 seconds of the source, capped at 256 MiB.")
+                          : t("Automatic: about 25 seconds of the source, capped at 256 MiB.")
                       }
                       control={
                         <span className="flex flex-wrap items-center gap-2">

@@ -241,6 +241,31 @@ func TestDownloadedSubtitleStaysListedPlex(t *testing.T) {
 	}})
 }
 
+// A Play begins the search when its file's tracks are known. The menu that is
+// written later joins it.
+func TestPlexPlayBeginsTheSubtitleSearchBeforeItsMenu(t *testing.T) {
+	automaticSubtitleBrokerFlow(t, "plex", automaticSubtitleFixture{mounted: func(ctx context.Context, a *App, viewer *core.Viewer, item core.RatingKey, stopProvider func() (int32, int32)) {
+		title, err := a.catalog.Get(ctx, item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		media := core.MediaInfo{Container: "mp4", Size: 100, Streams: []core.StreamInfo{
+			{Index: 0, Type: "video", Codec: "h264"}, {Index: 1, Type: "subtitle", Codec: "subrip", Language: "en"}}}
+		release := core.Release{ID: "copy", Name: "Automatic.Fixture.2000.720p"}
+		a.beginPlayTracks(title, viewer, core.ClientCaps{ClientID: "device", Protocol: "plex"}, release, media)
+		requested := time.Now()
+		info := subtitleSurface{app: a}.ProjectSourceTracks(ctx, frontend.SourceTrackRequest{
+			Access: frontend.SessionAccess{Viewer: viewer, Device: core.Device{ID: "device"}, Protocol: "plex"}, Title: title, Media: media,
+			ReleaseID: release.ID, ReleaseName: release.Name, RequestedAt: requested, SourceOpenedAt: requested})
+		if !slices.ContainsFunc(info.Streams, func(st core.StreamInfo) bool { return st.Language == "nl" && st.Default }) {
+			t.Fatalf("no Dutch in the menu: %+v", info.Streams)
+		}
+		if searches, downloads := stopProvider(); searches != 1 || downloads != 0 {
+			t.Fatalf("%d searches, %d downloads", searches, downloads)
+		}
+	}})
+}
+
 // A search result lasts an hour. A longer film keeps the track it plays while
 // the next search runs, unless the viewer's rules no longer ask for it.
 func TestPlexKeepsPlayingSubtitleAfterSearchExpires(t *testing.T) {

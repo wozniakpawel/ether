@@ -67,10 +67,14 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		discCacheDir = filepath.Join(a.cache.Directory(), "disc-menus")
 	}
 	return sessions.NewBroker(sessions.BrokerDeps{SurfacePolicy: sessionPolicy,
-		PublishDeviceID: func(ctx context.Context, deviceID string) {
-			if _, err := deviceIDs.Compact(ctx, "emby", "device", deviceID); err != nil {
-				a.log.Warn("publish Emby session device ID", "error", err)
-			}
+		// The answer to a Play doesn't need the number, and a new one is a write.
+		// It waits beside the answer when something holds the database.
+		PublishDeviceID: func(_ context.Context, deviceID string) {
+			a.background.Start(func(ctx context.Context) {
+				if _, err := deviceIDs.Compact(ctx, "emby", "device", deviceID); err != nil && ctx.Err() == nil {
+					a.log.Warn("publish Emby session device ID", "error", err)
+				}
+			})
 		},
 		DiscCacheDir:      discCacheDir,
 		ResolveTitleAlias: a.catalog.ResolveTitleAlias,

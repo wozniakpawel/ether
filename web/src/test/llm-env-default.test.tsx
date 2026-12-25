@@ -72,3 +72,20 @@ it("switches from Built in to an owner-chosen provider and saves it", async () =
   expect(fake.state.config.llm.builtIn).toBeUndefined();
   await waitFor(() => expect(screen.queryByText("Built in")).toBeNull());
 });
+
+it("limits the tokens of one answer, for the built-in model too", async () => {
+  const { fake } = renderApp("/services/llm", { envBuiltInAI: true });
+
+  fireEvent.click(await screen.findByRole("button", { name: "More options: Language model" }));
+  const field = await screen.findByLabelText("Token limit per answer");
+  expect(field).toHaveValue(null);
+  expect(field).toHaveAttribute("placeholder", "No limit");
+  fireEvent.change(field, { target: { value: "8000" } });
+  fireEvent.click(screen.getByRole("button", { name: /Save changes/ }));
+  await waitFor(() => expect(fake.state.config.llm.answerTokens).toBe(8000));
+  expect(fake.state.config.llm.builtIn).toBe(true);
+
+  fireEvent.change(field, { target: { value: "" } });
+  fireEvent.click(await screen.findByRole("button", { name: /Save changes/ }));
+  await waitFor(() => expect(fake.state.config.llm.answerTokens).toBe(0));
+});

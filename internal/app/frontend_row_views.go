@@ -86,6 +86,9 @@ func (a *App) velaHomeRowsRevision(ctx context.Context, viewer *core.User) strin
 }
 
 func (a *App) homeRowsRevision(ctx context.Context, viewer *core.User, protocol core.Protocol) string {
+	if frontend.OmitHomeRowsRevision(ctx) {
+		return ""
+	}
 	rev := a.availabilityHomeRowsRevision(ctx, viewer)
 	if protocol == "vela" && a.livetv != nil && a.cfg.Read().LiveTV.AppsOffered() {
 		liveCtx := core.WithLiveApp(ctx, "vela")

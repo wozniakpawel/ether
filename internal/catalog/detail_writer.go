@@ -285,7 +285,7 @@ func (c *Catalog) execTitleUpdate(ctx context.Context, keys []core.RatingKey, sh
 // Keep the publication header with the final chunk. An empty season publishes
 // its header on its own.
 func (c *Catalog) upsertSeasonChunks(ctx context.Context, titles []core.Title, o upsertOpts, publish *upsertItem, after func(context.Context, *sql.Tx) error) error {
-	write := func(titles []core.Title, last bool) error {
+	write := func(ctx context.Context, titles []core.Title, last bool) error {
 		items := make([]upsertItem, 0, len(titles)+1)
 		for _, t := range titles {
 			items = append(items, upsertItem{t: t, o: o})
@@ -304,16 +304,11 @@ func (c *Catalog) upsertSeasonChunks(ctx context.Context, titles []core.Title, o
 		})
 	}
 	if len(titles) == 0 && publish != nil {
-		return write(nil, true)
+		return write(ctx, nil, true)
 	}
-	for start := 0; start < len(titles); {
-		end := min(start+seasonWriteRows, len(titles))
-		if err := write(titles[start:end], end == len(titles)); err != nil {
-			return err
-		}
-		start = end
-	}
-	return nil
+	return c.writePaced(ctx, len(titles), seasonWriteRows, nil, func(ctx context.Context, start, end int) error {
+		return write(ctx, titles[start:end], end == len(titles))
+	})
 }
 
 // writeProviderEpisodeAir keeps the provider date separate from release

@@ -20,6 +20,12 @@ func (v VersionSlotSelector) ID() string {
 	return VersionSelectorPrefix + base64.RawURLEncoding.EncodeToString(b)
 }
 
+// NamesResolution reports a configured row that stands for a resolution of the
+// profile. Plex always lists these rows right after Auto, filled or not.
+func (v VersionSlotSelector) NamesResolution() bool {
+	return v.Kind == "tier" && v.Ordinal == 0 || v.Kind == "resolution"
+}
+
 func ParseVersionSlotSelector(id string) (VersionSlotSelector, bool) {
 	var v VersionSlotSelector
 	if !strings.HasPrefix(id, VersionSelectorPrefix) || len(id) > 256 {

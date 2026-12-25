@@ -22,6 +22,11 @@ func WithLibraryVisibilityScope(ctx context.Context, f Filter) context.Context {
 	return context.WithValue(ctx, libraryVisibilityScopeKey{}, f)
 }
 
+// WithoutLibraryVisibilityScope reads for every library of a page at once.
+func WithoutLibraryVisibilityScope(ctx context.Context) context.Context {
+	return context.WithValue(ctx, libraryVisibilityScopeKey{}, nil)
+}
+
 func LibraryVisibilityScope(ctx context.Context) (Filter, bool) {
 	f, ok := ctx.Value(libraryVisibilityScopeKey{}).(Filter)
 	return f, ok

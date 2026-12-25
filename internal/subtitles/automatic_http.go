@@ -12,6 +12,28 @@ import (
 type automaticHTTPKey struct{}
 type automaticTerminalPauseKey struct{}
 
+// refusedError is a service's clear refusal: it sent no file and counted none.
+type refusedError struct {
+	err     error
+	until   time.Time // when it can be asked again, if it said so
+	unasked bool      // it was still resting and got no request
+}
+
+func (e *refusedError) Error() string { return e.err.Error() }
+func (e *refusedError) Unwrap() error { return e.err }
+
+// refusedResponse marks err as a refusal when response is one.
+func refusedResponse(err error, response *http.Response, now time.Time) error {
+	if response.StatusCode != http.StatusTooManyRequests && response.StatusCode != http.StatusServiceUnavailable {
+		return err
+	}
+	refused := &refusedError{err: err}
+	if wait, ok := retryafter.Parse(response.Header.Get("Retry-After"), now, automaticLongestRest); ok {
+		refused.until = now.Add(wait)
+	}
+	return refused
+}
+
 const automaticStatusTimeout = 2 * time.Second
 
 func automaticBudget(ctx context.Context) *AutomaticBudget {
