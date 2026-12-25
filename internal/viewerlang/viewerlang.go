@@ -34,21 +34,29 @@ var ErrLanguage = errors.New("not a language")
 const reloadAfter = 15 * time.Second
 
 // Store reads the choices from memory: every page a viewer opens asks for one.
+// The database is read outside the lock, by one caller at a time. Pages that
+// arrive meanwhile use the choices from the read before.
 type Store struct {
 	db     *sql.DB
 	server func() string
 	gen    atomic.Uint64
+	query  func(context.Context) (map[int64]string, error) // read; tests replace it
 
-	mu      sync.Mutex
-	choices map[int64]string
-	readAt  time.Time
-	changed func()
+	mu       sync.Mutex
+	choices  map[int64]string
+	readAt   time.Time // when the last read ended
+	reading  bool      // a caller is reading the database
+	sequence uint64    // reads begun
+	applied  uint64    // the read the choices are from
+	changed  func()
 }
 
 // New returns a store. server is the catalogue language; a viewer who chose
 // that same language needs no translation.
 func New(db *sql.DB, server func() string) *Store {
-	return &Store{db: db, server: server}
+	s := &Store{db: db, server: server}
+	s.query = s.read
+	return s
 }
 
 // OnChange registers a callback for a changed set of choices.
@@ -107,10 +115,7 @@ func (s *Store) Set(ctx context.Context, viewer int64, tag string) (string, erro
 	if err != nil {
 		return "", err
 	}
-	s.mu.Lock()
-	s.readAt = time.Time{}
-	s.mu.Unlock()
-	s.load(ctx)
+	s.reload(ctx)
 	return tag, nil
 }
 
@@ -145,21 +150,38 @@ func (s *Store) other(tag string) string {
 	return tag
 }
 
-// load returns the current choices. A failed read keeps the last ones. The
-// returned map is replaced, never written.
+// load returns the current choices. When they are older than reloadAfter the
+// caller reads them again, unless another caller already does. The returned
+// map is replaced, never written.
 func (s *Store) load(ctx context.Context) map[int64]string {
 	s.mu.Lock()
-	if time.Since(s.readAt) < reloadAfter {
+	if s.reading || time.Since(s.readAt) < reloadAfter {
 		defer s.mu.Unlock()
 		return s.choices
 	}
+	s.reading = true
+	s.mu.Unlock()
+	return s.reload(ctx)
+}
+
+// reload reads the choices from the database, without holding the lock, and
+// returns the current ones. A failed read keeps the last ones.
+func (s *Store) reload(ctx context.Context) map[int64]string {
+	s.mu.Lock()
+	s.sequence++
+	sequence := s.sequence
+	s.mu.Unlock()
+	next, err := s.query(context.WithoutCancel(ctx))
+	s.mu.Lock()
+	s.reading = false
 	s.readAt = time.Now()
-	previous := s.choices
-	next, err := s.read(context.WithoutCancel(ctx))
-	if err != nil {
-		s.mu.Unlock()
-		return previous
+	if err != nil || sequence <= s.applied {
+		// A read that began later has already been stored.
+		defer s.mu.Unlock()
+		return s.choices
 	}
+	s.applied = sequence
+	previous := s.choices
 	same := len(next) == len(previous)
 	for id, tag := range next {
 		same = same && previous[id] == tag
