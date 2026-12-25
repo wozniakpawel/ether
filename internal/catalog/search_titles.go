@@ -171,6 +171,7 @@ func (c *Catalog) PrepareSearch(ctx context.Context) error {
 		case <-ctx.Done():
 		}
 	}
+	c.awaitTranslatedNames(ctx)
 	return ctx.Err()
 }
 

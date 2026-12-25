@@ -84,10 +84,18 @@ func TestViewerReadsAndSearchesTitlesInTheirLanguage(t *testing.T) {
 			Items []struct{ Name, Overview, SortName string }
 		}
 		call("/Items?"+q.Encode(), `, Token="`+signed.AccessToken+`"`, "", &page)
+		if len(page.Items) == 0 {
+			return "", "", ""
+		}
 		if len(page.Items) != 1 {
 			t.Fatalf("%s searched %q and got %+v, want the one film", name, term, page.Items)
 		}
 		return page.Items[0].Name, page.Items[0].Overview, page.Items[0].SortName
+	}
+	// The viewer who reads English is not shown the film for its Polish
+	// name, which they never see.
+	if name, _, _ := search("english", "Oblatywacz"); name != "" {
+		t.Errorf("English viewer found %q by the Polish name", name)
 	}
 	name, overview, sortName := search("english", "The Test Pilot")
 	if name != film.Title || overview != film.Summary {

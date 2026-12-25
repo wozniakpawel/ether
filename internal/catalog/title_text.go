@@ -54,18 +54,26 @@ func (c *Catalog) TitleTextGeneration() uint64 {
 	return c.titleText.gen.Load()
 }
 
+// What a node tells the others about stored text: that some changed, or that
+// the name of a film or show did, which search reads.
+const (
+	titleTextHint  = "text"
+	titleTextNames = "names"
+)
+
 // SetTitleTextBus connects the nodes of a cluster: text one of them stores
-// changes the generation on all of them, so none keeps the pages it cached
-// or the names it searches from before. Nil disconnects.
+// changes the generation on all of them, so none keeps the pages it cached,
+// and a changed name makes each read the names it searches again. Nil
+// disconnects.
 func (c *Catalog) SetTitleTextBus(bus clusterbus.Bus) {
 	if c == nil {
 		return
 	}
 	s := &c.titleText
-	iv := clusterbus.NewInvalidator(bus, "title_text", c.log, func(context.Context, []string, bool) {
+	iv := clusterbus.NewInvalidator(bus, "title_text", c.log, func(_ context.Context, hints []string, all bool) {
 		s.gen.Add(1)
-		if s.followed != nil {
-			s.followed()
+		if all || slices.Contains(hints, titleTextNames) {
+			c.translatedNamesChanged()
 		}
 	})
 	s.mu.Lock()
@@ -76,14 +84,19 @@ func (c *Catalog) SetTitleTextBus(bus clusterbus.Bus) {
 }
 
 // titleTextChanged follows a committed change of stored text, here and on
-// the other nodes.
-func (c *Catalog) titleTextChanged() {
+// the other nodes. names says that the name of a film or show changed.
+func (c *Catalog) titleTextChanged(names bool) {
 	s := &c.titleText
 	s.gen.Add(1)
+	hint := titleTextHint
+	if names {
+		hint = titleTextNames
+		c.translatedNamesChanged()
+	}
 	s.mu.Lock()
 	bus := s.bus
 	s.mu.Unlock()
-	bus.Notify("")
+	bus.Notify(hint)
 }
 
 // translatedText picks one language out of TMDB's translations. The locale's
@@ -152,9 +165,13 @@ func titleTextRows(titles []core.Title) []titleTextRow {
 // titleTextBatch keeps one statement well under every driver's parameter cap.
 const titleTextBatch = 100
 
+// titleTextWrite says what a write changed: any text, and the name of a film
+// or show, which search reads.
+type titleTextWrite struct{ text, names bool }
+
 // writeTitleTexts stores rows inside the caller's transaction and reports
-// whether any text changed.
-func writeTitleTexts(ctx context.Context, tx *sql.Tx, rows []titleTextRow, now int64) (bool, error) {
+// what changed.
+func writeTitleTexts(ctx context.Context, tx *sql.Tx, rows []titleTextRow, now int64) (titleTextWrite, error) {
 	// The last row of a key wins, and keys lock in one order on PostgreSQL.
 	seen := map[string]map[core.RatingKey]bool{}
 	unique := make([]titleTextRow, 0, len(rows))
@@ -173,8 +190,14 @@ func writeTitleTexts(ctx context.Context, tx *sql.Tx, rows []titleTextRow, now i
 		}
 		return int(min(max(a.key-b.key, -1), 1))
 	})
-	changed := false
+	var wrote titleTextWrite
 	for part := range slices.Chunk(unique, titleTextBatch) {
+		if !wrote.names {
+			var err error
+			if wrote.names, err = titleNamesChange(ctx, tx, part); err != nil {
+				return titleTextWrite{}, err
+			}
+		}
 		args := make([]any, 0, len(part)*6)
 		for _, row := range part {
 			args = append(args, row.Language, int64(row.key), row.Title, row.Summary, row.Tagline, int64(0))
@@ -184,21 +207,73 @@ func writeTitleTexts(ctx context.Context, tx *sql.Tx, rows []titleTextRow, now i
 			ON CONFLICT(language,key) DO UPDATE SET title=excluded.title,summary=excluded.summary,tagline=excluded.tagline
 			WHERE title_text.title<>excluded.title OR title_text.summary<>excluded.summary OR title_text.tagline<>excluded.tagline`, args...)
 		if err != nil {
-			return false, err
+			return titleTextWrite{}, err
 		}
 		n, err := result.RowsAffected()
 		if err != nil {
-			return false, err
+			return titleTextWrite{}, err
 		}
-		changed = changed || n > 0
+		wrote.text = wrote.text || n > 0
 		for language, keys := range groupKeys(part) {
 			args := append([]any{now, language}, keys...)
 			if _, err := tx.ExecContext(ctx, `UPDATE title_text SET checked_at=? WHERE language=? AND key IN (`+marks(len(keys))+`)`, args...); err != nil {
-				return false, err
+				return titleTextWrite{}, err
 			}
 		}
 	}
-	return changed, nil
+	return wrote, nil
+}
+
+// titleNamesChange reports whether rows would change the stored name of a
+// film or show: the names search is asked for. It reads them before the
+// write, one statement a language.
+func titleNamesChange(ctx context.Context, tx *sql.Tx, rows []titleTextRow) (bool, error) {
+	names := map[string]map[core.RatingKey]string{}
+	for _, row := range rows {
+		if kind := row.key.Kind(); kind != core.KindMovie && kind != core.KindShow {
+			continue
+		}
+		if names[row.Language] == nil {
+			names[row.Language] = map[core.RatingKey]string{}
+		}
+		names[row.Language][row.key] = row.Title
+	}
+	changed := false
+	for language, wanted := range names {
+		args := make([]any, 0, len(wanted)+1)
+		args = append(args, language)
+		for key := range wanted {
+			args = append(args, int64(key))
+		}
+		stored, err := tx.QueryContext(ctx, `SELECT key,title FROM title_text WHERE language=? AND key IN (`+marks(len(wanted))+`)`, args...)
+		if err != nil {
+			return false, err
+		}
+		for stored.Next() {
+			var key int64
+			var name string
+			if err := stored.Scan(&key, &name); err != nil {
+				stored.Close()
+				return false, err
+			}
+			changed = changed || wanted[core.RatingKey(key)] != name
+			delete(wanted, core.RatingKey(key))
+		}
+		err = stored.Err()
+		stored.Close()
+		if err != nil {
+			return false, err
+		}
+		// What is left is new. A new row without a name changes nothing a
+		// search could find.
+		for _, name := range wanted {
+			changed = changed || name != ""
+		}
+		if changed {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func groupKeys(rows []titleTextRow) map[string][]any {

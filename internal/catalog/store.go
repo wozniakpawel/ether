@@ -1521,7 +1521,7 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 	var aliasLocks sourceAliasLocks
 	packedKeys := packedWriteKeys(titles)
 	texts := titleTextRows(titles)
-	var textChanged bool
+	var textWrote titleTextWrite
 	const networkBatchMin = 4
 	tryNetworkBatch := anyShows && len(items) >= networkBatchMin
 	// A tracked chunk classifies each write from the rows it read first.
@@ -1724,7 +1724,7 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 			}
 		}
 		if len(texts) > 0 {
-			if textChanged, err = writeTitleTexts(ctx, tx, texts, now); err != nil {
+			if textWrote, err = writeTitleTexts(ctx, tx, texts, now); err != nil {
 				return err
 			}
 		}
@@ -1763,8 +1763,8 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 		}
 	}
 	c.writeGen.Add(1)
-	if textChanged {
-		c.titleTextChanged()
+	if textWrote.text {
+		c.titleTextChanged(textWrote.names)
 	}
 	c.publishSourceAliases(ctx, aliases, titles)
 	if len(fresh) > 0 {

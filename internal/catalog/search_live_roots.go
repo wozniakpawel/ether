@@ -71,12 +71,9 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 		}
 	}
 	rows = c.reloadSearchRows(ctx, rows)
-	// Stored titles the query names in a language a viewer reads. The stored
-	// index does not hold those names (title_text_search.go).
-	translated, err := c.translatedSearchRoots(ctx, sq, movie, show, limit)
-	if err != nil {
-		return nil, err
-	}
+	// Stored titles the query names in the language its viewer reads. The
+	// stored index does not hold those names (title_text_search.go).
+	translated := c.translatedSearchRoots(ctx, sq, movie, show, limit)
 	keys := make([]core.RatingKey, 0, len(out)+len(rows)+len(translated))
 	for _, group := range [][]core.Title{out, rows, translated} {
 		for _, title := range group {

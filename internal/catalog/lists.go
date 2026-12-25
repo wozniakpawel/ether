@@ -784,6 +784,11 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			keys, indexScores, exactNames, requiresTitleRows := c.searchIx.searchKeyRanks(sq, wantMovie, wantTV, candidateWindow,
 				localLibrary || core.ScopedSearch(ctx), names)
 			scores, exact = indexScores, exactNames
+			// Titles named in the language the viewer reads
+			// (title_text_search.go). Their rows are read like the others.
+			var translated bool
+			keys, translated = c.addTranslatedKeys(ctx, sq, wantMovie, wantTV, candidateWindow, keys, scores, exact)
+			requiresTitleRows = requiresTitleRows || translated
 			doneLexicon()
 			if useRanked && !requiresTitleRows {
 				local, err = c.readRankedRoots(ctx, keys, scores, limit)

@@ -69,10 +69,10 @@ type titleTextState struct {
 	next      time.Time // when the next request may start
 	watched   atomic.Pointer[func() bool]
 
-	bus      *clusterbus.Invalidator // SetTitleTextBus
-	followed func()                  // tests only: another node's change was applied
+	bus *clusterbus.Invalidator // SetTitleTextBus
 
-	names translatedNames // title_text_search.go
+	language atomic.Pointer[func(context.Context) string] // SetViewerLanguage
+	names    translatedNames                              // title_text_search.go
 }
 
 func (s *titleTextState) init() {
@@ -581,16 +581,15 @@ func (c *Catalog) storeTitleTexts(ctx context.Context, rows []titleTextRow) erro
 	if len(rows) == 0 {
 		return nil
 	}
-	var changed bool
+	var wrote titleTextWrite
 	err := c.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		changed, err = writeTitleTexts(ctx, tx, rows, c.now().Unix())
+		wrote, err = writeTitleTexts(ctx, tx, rows, c.now().Unix())
 		return err
 	})
-	if err != nil || !changed {
+	if err != nil || !wrote.text {
 		return err
 	}
-	c.titleTextChanged()
-	c.noteTranslatedNames(ctx, rows)
+	c.titleTextChanged(wrote.names)
 	return nil
 }

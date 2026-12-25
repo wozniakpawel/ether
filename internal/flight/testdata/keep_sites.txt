@@ -30,6 +30,7 @@ catalog.showTurn.taken outside Writes of one series wait for each other, bounded
 catalog.tailState.loaded outside Indexed year checks bypass long-tail search loading.
 catalog.tierMigrationState.wake outside Keep must not start catalogue background work.
 catalog.titleTextState.wake outside The background fill of titles in viewers' languages waits for this signal; requests only signal it without blocking.
+catalog.translatedNames.reading outside Only PrepareSearch waits for the read of names in viewers' languages; a search starts it in the background and never waits.
 catalogue.refreshResult.done outside Marketplace index fetches and plugin update refreshes do not run in Keep search or release scoring.
 debrid.Engine.backgroundRange outside No media streaming, acquisition or add claims during matching.
 debrid.Engine.clearingDisk outside No media streaming, acquisition or add claims during matching.
