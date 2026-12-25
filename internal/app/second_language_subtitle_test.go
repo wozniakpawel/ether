@@ -37,6 +37,54 @@ func (v *subtitleViewer) access() frontend.SessionAccess {
 	return frontend.SessionAccess{Viewer: v.viewer, Device: core.Device{ID: "device"}, Protocol: "jellyfin"}
 }
 
+// playedCopy is what a search needs to know of the copy a play opened.
+type playedCopy struct {
+	release string
+	source  subtitles.PreparedTrackSource
+	streams []core.StreamInfo
+}
+
+func (v *subtitleViewer) copyOf(play playAnswer) playedCopy {
+	v.t.Helper()
+	ps, ok := v.a.playback.Session(v.a.frontends.broker.PlayIDFor(play.play))
+	if !ok || ps.Resolution == nil {
+		v.t.Fatal("the play has no source")
+	}
+	return playedCopy{release: ps.Resolution.Release.Name, streams: ps.Info.Streams,
+		source: subtitles.PreparedTrackSource{ReleaseID: ps.Source.ReleaseID(), Revision: core.SourceRevision(ps), Size: ps.Source.Size()}}
+}
+
+// awaitOffers waits until the searches for the copy have an offer in each of
+// the languages. It reads them as a title's page does, and as a page it starts
+// those that are missing.
+func (v *subtitleViewer) awaitOffers(copy playedCopy, wanted []string, languages ...string) {
+	v.t.Helper()
+	title, err := v.a.catalog.Get(v.ctx, v.item)
+	if err != nil {
+		v.t.Fatal(err)
+	}
+	p := subtitles.AutomaticPlayback{Title: title, Viewer: v.viewer.ID, Playing: true, Languages: wanted, Release: copy.release,
+		Preferences: subtitles.Preferences{Mode: "always", Style: trackprefs.Default().SubtitleStyle}, Streams: copy.streams}
+	budget := subtitles.NewAutomaticBudget(v.a.db)
+	for {
+		offers := v.a.subtitles.PrepareTracks(v.ctx, v.a.background.Start, budget, p, copy.source, time.Time{})
+		missing := ""
+		for _, language := range languages {
+			if !slices.ContainsFunc(offers, func(offer core.StreamInfo) bool { return strings.HasPrefix(offer.Language, language) }) {
+				missing = language
+			}
+		}
+		if missing == "" {
+			return
+		}
+		select {
+		case <-v.ctx.Done():
+			v.t.Fatalf("no offer in %s: %+v", missing, offers)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
 // openPage opens the title's page, which searches every wanted language of a
 // copy it knows, and waits until each of them has its offer. The copy is known
 // from an earlier play that looked nothing up.
@@ -44,34 +92,11 @@ func (v *subtitleViewer) openPage(wanted []string, languages ...string) {
 	v.t.Helper()
 	wantSubtitles(v.t, v.a, v.viewer, "en")
 	earlier := v.app.play(v.item, `{"IsPlayback":true}`)
-	ps, ok := v.a.playback.Session(v.a.frontends.broker.PlayIDFor(earlier.play))
-	if !ok || ps.Resolution == nil {
-		v.t.Fatal("the earlier play has no source")
-	}
-	title, err := v.a.catalog.Get(v.ctx, v.item)
-	if err != nil {
-		v.t.Fatal(err)
-	}
-	rules := trackprefs.Default()
-	p := subtitles.AutomaticPlayback{Title: title, Viewer: v.viewer.ID, Playing: true, Languages: wanted, Release: ps.Resolution.Release.Name,
-		Preferences: subtitles.Preferences{Mode: "always", Style: rules.SubtitleStyle}, Streams: ps.Info.Streams}
-	src := subtitles.PreparedTrackSource{ReleaseID: ps.Source.ReleaseID(), Revision: core.SourceRevision(ps), Size: ps.Source.Size()}
+	copy := v.copyOf(earlier)
 	v.report(earlier, "stopped")
 	wantSubtitles(v.t, v.a, v.viewer, wanted...)
 	v.page.call(http.MethodGet, "/Items/"+ids.RatingKeyGUID(v.item), "")
-	budget := subtitles.NewAutomaticBudget(v.a.db)
-	for {
-		// What the page does: read the searches, and start those that are missing.
-		offers := v.a.subtitles.PrepareTracks(v.ctx, v.a.background.Start, budget, p, src, time.Time{})
-		if len(offers) == len(languages) {
-			return
-		}
-		select {
-		case <-v.ctx.Done():
-			v.t.Fatalf("the page offers %+v, want %v", offers, languages)
-		case <-time.After(10 * time.Millisecond):
-		}
-	}
+	v.awaitOffers(copy, wanted, languages...)
 }
 
 func (v *subtitleViewer) report(play playAnswer, state string) {

@@ -93,7 +93,8 @@ type Outbox[K comparable, V any] struct {
 	closed   bool
 	seq      uint64 // orders Write calls
 	direct   map[K]*outboxDirect
-	idle     []chan struct{} // closed when the queue empties
+	idle     []chan struct{}       // closed when the queue empties
+	settled  map[K][]chan struct{} // closed when the key leaves the queue
 
 	kick      chan struct{}
 	stop      chan struct{}
@@ -296,6 +297,7 @@ func (ob *Outbox[K, V]) enqueueLocked(key K, v V, seq uint64, held bool) []V {
 		e := front.Value.(*outboxEntry[K, V])
 		ob.order.Remove(front)
 		delete(ob.entries, e.key)
+		ob.releaseSettledLocked(e.key)
 		if e.seq != 0 {
 			discarded = append(discarded, ob.deferDiscardLocked(e, e.val)...)
 		}
@@ -353,6 +355,7 @@ func (ob *Outbox[K, V]) commitLocked(key K, seq uint64) []V {
 	if len(e.waiting) == 0 && e.seq < seq {
 		ob.order.Remove(el)
 		delete(ob.entries, key)
+		ob.releaseSettledLocked(key)
 		if e.seq != 0 {
 			discarded = append(discarded, ob.deferDiscardLocked(e, e.val)...)
 		}
@@ -573,6 +576,7 @@ func (ob *Outbox[K, V]) flush(ctx context.Context, closing bool) (result outboxF
 			}
 			ob.order.Remove(front)
 			delete(ob.entries, key)
+			ob.releaseSettledLocked(key)
 			ob.releaseIdleLocked()
 		} else if ok && el == front {
 			// Merged with a newer value while writing: move it to the back
@@ -610,6 +614,30 @@ func (ob *Outbox[K, V]) Pending(key K) (V, bool) {
 	}
 	var zero V
 	return zero, false
+}
+
+// Settled returns a channel that closes once key has left the queue: its
+// write was written or dropped. It is nil when nothing is queued for key. As
+// with Pending, call it before reading the rows the write lands in.
+func (ob *Outbox[K, V]) Settled(key K) <-chan struct{} {
+	ob.mu.Lock()
+	defer ob.mu.Unlock()
+	if ob.entries[key] == nil {
+		return nil
+	}
+	if ob.settled == nil {
+		ob.settled = map[K][]chan struct{}{}
+	}
+	ch := make(chan struct{})
+	ob.settled[key] = append(ob.settled[key], ch)
+	return ch
+}
+
+func (ob *Outbox[K, V]) releaseSettledLocked(key K) {
+	for _, ch := range ob.settled[key] {
+		close(ch)
+	}
+	delete(ob.settled, key)
 }
 
 // PendingValues returns a snapshot in replay order, including the active write.

@@ -43,7 +43,8 @@ func TestOfferedSubtitlesAtStartFollowsTheStartupChecks(t *testing.T) {
 		{name: "no subtitle reader", started: true, deps: func(b *Broker) { b.deps.OpenSubtitle = nil }},
 		{name: "stream not started"},
 		{name: "another viewer", started: true, access: func(a *frontend.SessionAccess) { a.Viewer = &core.Viewer{ID: 8} }},
-		{name: "manual choice", started: true, mutate: func(s *brokerSession) { s.manualSubtitle = true }},
+		{name: "named track", started: true, mutate: func(s *brokerSession) { s.manualSubtitle, s.opts.SubtitleStream = true, 2 }, listed: 1},
+		{name: "subtitles turned off", started: true, mutate: func(s *brokerSession) { s.manualSubtitle = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, revision, _ := listedFixture(t, tc.mutate)
@@ -73,7 +74,8 @@ func TestOfferedSubtitlesAtStartFollowsTheStartupChecks(t *testing.T) {
 
 // The file of a listed offer is fetched only where the first language's track
 // would have been: the app takes a text file beside the video, the delivery
-// allows one, nothing is burned in, and the viewer made no choice by hand.
+// allows one, and nothing is burned in. Beside a choice the viewer made by hand
+// it is fetched while a subtitle is on, and not once subtitles are turned off.
 func TestListedSubtitleIsFetchedOnlyWhereTheAppCanUseIt(t *testing.T) {
 	external := func(method string) *core.ClientCapabilityProfiles {
 		return &core.ClientCapabilityProfiles{Subtitles: []core.ClientSubtitleProfile{{Format: "srt", Method: method}}}
@@ -83,7 +85,9 @@ func TestListedSubtitleIsFetchedOnlyWhereTheAppCanUseIt(t *testing.T) {
 		mutate  func(*brokerSession)
 		context func(context.Context) context.Context
 		noWait  bool
+		manual  bool // the viewer's stored choice was made by hand
 		fetched bool
+		usable  bool // the app could use the file, were a subtitle on
 	}{
 		{name: "fetched", fetched: true},
 		{name: "app with text files", mutate: func(s *brokerSession) { s.caps.Profiles = external("External") }, fetched: true},
@@ -93,6 +97,8 @@ func TestListedSubtitleIsFetchedOnlyWhereTheAppCanUseIt(t *testing.T) {
 		}},
 		{name: "burned in", mutate: func(s *brokerSession) { s.decision.BurnSubtitles = true }},
 		{name: "answer never asked", noWait: true},
+		{name: "beside a stored choice by hand", manual: true, mutate: func(s *brokerSession) { s.opts.SubtitleStream = 2 }, fetched: true},
+		{name: "subtitles off after a choice by hand", manual: true, usable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, revision, fetched := listedFixture(t, tc.mutate)
@@ -106,17 +112,21 @@ func TestListedSubtitleIsFetchedOnlyWhereTheAppCanUseIt(t *testing.T) {
 				f.waitIdle(t)
 			}
 			start := PlayingSubtitleSession{Access: f.access, ID: "play", SourceID: "play-play", SourceRevision: revision}
-			if got := f.b.StartListedSubtitle(start, listedOffer.ExternalURL); got != tc.fetched || (len(*fetched) == 1) != tc.fetched {
+			if got := f.b.StartListedSubtitle(start, listedOffer.ExternalURL, tc.manual); got != tc.fetched || (len(*fetched) == 1) != tc.fetched {
 				t.Fatalf("fetch = %t %v, want %t", got, *fetched, tc.fetched)
 			}
-			if f.b.StartListedSubtitle(start, "ether-subtitle:stored-file") {
+			if f.b.StartListedSubtitle(start, "ether-subtitle:stored-file", tc.manual) {
 				t.Fatal("a stored file was fetched")
 			}
-			f.b.mu.Lock()
-			f.b.sessions["play"].manualSubtitle = true
-			f.b.mu.Unlock()
-			if f.b.StartListedSubtitle(start, listedOffer.ExternalURL) {
-				t.Fatal("fetched beside a choice by hand")
+			// The play named its track: fetched while that track is on, and no
+			// more once the viewer has turned subtitles off.
+			for _, named := range []int{2, -1} {
+				f.b.mu.Lock()
+				f.b.sessions["play"].manualSubtitle, f.b.sessions["play"].opts.SubtitleStream = true, named
+				f.b.mu.Unlock()
+				if got := f.b.StartListedSubtitle(start, listedOffer.ExternalURL, false); got != ((tc.fetched || tc.usable) && named >= 0) {
+					t.Fatalf("beside named track %d: fetch = %t", named, got)
+				}
 			}
 		})
 	}

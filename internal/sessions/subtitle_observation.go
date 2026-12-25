@@ -113,6 +113,9 @@ func (b *Broker) observeSubtitleSelection(ctx context.Context, s *brokerSession,
 		// Explicit subtitle commands already record the
 		// durable veto. Their later telemetry must not repeatedly write it.
 		veto := subtitleOK && subtitleChanged && !s.manualSubtitle
+		// Turned off by hand: the look-up beside a named track is not wanted
+		// any more either.
+		off := subtitleOK && subtitleChanged && *t.SubtitleStreamIndex < 0
 		if veto {
 			if err := b.RecordAuthorizedSubtitleIntent(ctx, s.public.ViewerID, s.public.Item, true); err != nil {
 				return err
@@ -139,7 +142,7 @@ func (b *Broker) observeSubtitleSelection(ctx context.Context, s *brokerSession,
 		}
 		live.opts, live.manualSubtitle = s.opts, s.manualSubtitle
 		live.observedSourceRevision = revision
-		if veto && live.autoSubtitleCancel != nil {
+		if (veto || off) && live.autoSubtitleCancel != nil {
 			live.autoSubtitleCancel()
 		}
 		return nil

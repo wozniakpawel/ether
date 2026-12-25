@@ -642,3 +642,46 @@ func TestOutboxCloseWhileReplayWaitsForSlot(t *testing.T) {
 		t.Fatal("close changed the queued write or the held slot")
 	}
 }
+
+// Settled signals when one key's queued write has left the queue.
+func TestOutboxSettledSignalsTheKeysWrite(t *testing.T) {
+	writing, release := make(chan string), make(chan struct{})
+	ob := NewOutbox(OutboxOptions[string, int]{Name: "settled", Apply: func(_ context.Context, key string, _ int) error {
+		writing <- key
+		<-release
+		return nil
+	}})
+	t.Cleanup(func() { _ = ob.Close(context.Background()) })
+	if ob.Settled("a") != nil {
+		t.Fatal("a signal for a key without a write")
+	}
+	ob.Enqueue("a", 1)
+	ob.Enqueue("b", 2)
+	if key := <-writing; key != "a" {
+		t.Fatalf("writing %q first", key)
+	}
+	a, b := ob.Settled("a"), ob.Settled("b")
+	if a == nil || b == nil {
+		t.Fatal("no signal for a queued write")
+	}
+	select {
+	case <-a:
+		t.Fatal("signalled while the write was still running")
+	default:
+	}
+	release <- struct{}{}
+	<-a
+	select {
+	case <-b:
+		t.Fatal("another key's write signalled this one")
+	default:
+	}
+	if key := <-writing; key != "b" {
+		t.Fatalf("writing %q second", key)
+	}
+	release <- struct{}{}
+	<-b
+	if ob.Settled("a") != nil || ob.Settled("b") != nil {
+		t.Fatal("a signal for a written key")
+	}
+}

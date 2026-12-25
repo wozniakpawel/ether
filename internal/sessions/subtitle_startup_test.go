@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -662,5 +663,84 @@ func TestStartupSubtitleParkedEarlyWorkersLeaveSlotsFree(t *testing.T) {
 	f.waitIdle(t)
 	if _, published, aborted := f.worker.counts(); published != 3 || aborted != 0 {
 		t.Fatalf("published=%d aborted=%d", published, aborted)
+	}
+}
+
+// An app that named its track gets its answer without waiting for a look-up.
+// What the early worker holds at that moment is listed, never selected; a
+// worker that is still looking, or starts only now, is not waited for. An app
+// that turned subtitles off starts nothing.
+func TestStartListsBesideANamedTrack(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		named        int
+		early, found bool
+		started      bool
+		listed       int
+	}{
+		{"found before the answer", 2, true, true, true, 1},
+		{"look-up still running", 2, true, false, true, 0},
+		{"worker started at the answer", 2, false, false, true, 0},
+		{"off", -1, true, true, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStartupFixture(t, &startupSubtitleWorker{}, time.Hour)
+			revision := f.open(t, "named", func(s *brokerSession) { s.manualSubtitle, s.opts.SubtitleStream = true, tc.named })
+			fp := f.b.deps.Playback.(*fakePlayback)
+			running, found := make(chan struct{}, 4), make(chan struct{})
+			f.b.deps.OnActualPlaying = func(ctx context.Context, _ *Broker, start PlayingSubtitleSession) {
+				running <- struct{}{}
+				select {
+				case <-found:
+				case <-ctx.Done():
+					return
+				}
+				if start.AwaitPublication != nil && start.AwaitPublication(ctx) != nil {
+					return
+				}
+				fp.mu.Lock()
+				defer fp.mu.Unlock()
+				ps := *fp.sessions["play-named"]
+				ps.Info.Streams = append(slices.Clone(ps.Info.Streams), startupTrack)
+				fp.sessions["play-named"] = &ps
+			}
+			if tc.found {
+				close(found)
+			}
+			if tc.early {
+				if got := f.b.StartPreferredSubtitle(t.Context(), f.access, "named", revision, time.Now()); got != tc.started {
+					t.Fatalf("early start = %t, want %t", got, tc.started)
+				}
+			}
+			for tc.early && tc.started && tc.found {
+				f.b.mu.Lock()
+				parked := f.b.sessions["named"].startupEarly.parked.Load()
+				f.b.mu.Unlock()
+				if parked {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			f.startStream("named")
+			// The fixture's wait is an hour: an answer that waits for a look-up
+			// that is still running never returns.
+			track, ok := f.b.PreferredSubtitleAtStart(t.Context(), f.access, "named", revision)
+			offers := f.b.OfferedSubtitlesAtStart(t.Context(), f.access, "named", revision)
+			if out := f.outcome("named", track, ok); out.ok || out.opts.SubtitleStream != tc.named {
+				t.Errorf("the start replaced the named track: %+v", out)
+			}
+			if len(offers) != tc.listed || (len(offers) == 1 && offers[0].Default) {
+				t.Errorf("listed %+v, want %d", offers, tc.listed)
+			}
+			if tc.started {
+				waitSignal(t, running, "no look-up was started")
+			} else if len(running) != 0 {
+				t.Error("a look-up was started")
+			}
+			if !tc.found {
+				close(found)
+			}
+			f.waitIdle(t)
+		})
 	}
 }

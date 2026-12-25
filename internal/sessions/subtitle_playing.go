@@ -89,6 +89,12 @@ func (b *Broker) enqueueSubtitleWork(s *brokerSession) {
 	b.startSubtitleWork(s, frontend.SessionAccess{Viewer: &core.Viewer{ID: s.public.ViewerID}, Device: s.public.Device, Protocol: s.public.Protocol}, "", nil, nil)
 }
 
+// listsSubtitlesAtStart reports whether the start looks for missing languages. A
+// request that turned subtitles off wants none; one that named a track keeps it.
+func (s *brokerSession) listsSubtitlesAtStart() bool {
+	return !s.manualSubtitle || s.opts.SubtitleStream >= 0
+}
+
 const startupSubtitleWait = 300 * time.Millisecond
 
 // PreferredSubtitleAtStart waits briefly for the shared worker. The worker
@@ -106,7 +112,7 @@ func (b *Broker) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 	b.mu.Lock()
 	live := b.sessions[id]
 	var s brokerSession
-	if live != nil && !live.live && !live.queued && !live.manualSubtitle && live.format != "" &&
+	if live != nil && !live.live && !live.queued && live.listsSubtitlesAtStart() && live.format != "" &&
 		live.public.ViewerID == a.Viewer.ID && live.public.Device.ID == a.Device.ID && live.public.Protocol == a.Protocol {
 		live.startupTextAllowed = frontend.StartupSubtitleSelectionAllowed(ctx)
 		s = *live
@@ -124,6 +130,16 @@ func (b *Broker) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 		} else {
 			b.abortEarlyStartup(early)
 		}
+	}
+	if s.manualSubtitle && (result == nil || !early.parked.Load()) {
+		// The app named its track, so the answer waits for no look-up. A worker
+		// that is still looking, or starts only now, lists what it finds on the
+		// source; the next play has it.
+		if result == nil {
+			b.startSubtitleWork(&s, a, revision, make(chan struct{}, 1), nil)
+		}
+		b.logStartupWait(a, waitStarted, result != nil, "named_track")
+		return core.StreamInfo{}, false
 	}
 	if track, ok := b.advertiseStartupSubtitle(ctx, &s, revision); ok {
 		b.logStartupWait(a, waitStarted, result != nil, "track")
@@ -211,7 +227,7 @@ func (b *Broker) OfferedSubtitlesAtStart(ctx context.Context, a frontend.Session
 	}
 	b.mu.Lock()
 	live, playID := b.sessions[id], ""
-	if live != nil && !live.live && !live.queued && !live.manualSubtitle && live.format != "" &&
+	if live != nil && !live.live && !live.queued && live.listsSubtitlesAtStart() && live.format != "" &&
 		live.public.ViewerID == a.Viewer.ID && live.public.Device.ID == a.Device.ID && live.public.Protocol == a.Protocol {
 		playID = live.playID
 	}
@@ -241,13 +257,16 @@ var _ frontend.StartupSubtitleLister = (*Broker)(nil)
 // language than the viewer's first one, so that the next play has the file. It
 // follows the checks of the first language's track: the app takes a subtitle
 // file beside the video, the play's delivery allows one, and none is burned in.
-func (b *Broker) StartListedSubtitle(start PlayingSubtitleSession, id string) bool {
+// manual says that the viewer chose the title's subtitle by hand. With
+// subtitles turned off, nothing is fetched until the viewer picks the track.
+func (b *Broker) StartListedSubtitle(start PlayingSubtitleSession, id string, manual bool) bool {
 	if !subtitles.IsPreparedTrack(id) {
 		return false
 	}
 	b.mu.Lock()
 	live := b.sessions[start.ID]
-	fetch := live != nil && live.playID == start.SourceID && !live.manualSubtitle && live.startupTextAllowed &&
+	fetch := live != nil && live.playID == start.SourceID && live.startupTextAllowed &&
+		!((manual || live.manualSubtitle) && live.opts.SubtitleStream < 0) &&
 		!live.decision.BurnSubtitles && acceptsPreparedSubtitle(live.caps)
 	b.mu.Unlock()
 	if fetch {
@@ -404,6 +423,7 @@ func (b *Broker) startSubtitleWork(s *brokerSession, access frontend.SessionAcce
 				}
 			}()
 		}
+		b.awaitQueuedSubtitleIntent(ctx, s.public.ViewerID, s.public.Item)
 		snapshot, err := b.currentSubtitleSession(ctx, access, s.public.ID, atStart, !atStart && revision != "")
 		if err == nil && snapshot.SourceID == s.playID && (revision == "" || snapshot.SourceRevision == revision) {
 			if atStart {

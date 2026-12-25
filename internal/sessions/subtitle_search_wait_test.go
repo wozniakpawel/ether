@@ -52,3 +52,29 @@ func TestStartupSubtitleWaitsLongerOnlyForASearch(t *testing.T) {
 		})
 	}
 }
+
+// A Play that names its subtitle track leaves at once, as it always did, also
+// while its worker still looks for the missing languages or has not started.
+func TestNamedTrackPlayLeavesAtOnce(t *testing.T) {
+	for _, early := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			requested := time.Now()
+			hold := make(chan struct{})
+			f := newStartupFixture(t, &startupSubtitleWorker{lookupHold: hold}, 0)
+			revision := f.open(t, "play", func(s *brokerSession) { s.manualSubtitle, s.opts.SubtitleStream = true, 2 })
+			time.Sleep(200 * time.Millisecond)
+			opened := time.Now()
+			ctx := frontend.WithStartupTrackDeadline(context.Background(), requested, opened)
+			if early && !f.b.StartPreferredSubtitle(ctx, f.access, "play", revision, requested) {
+				t.Fatal("early start refused")
+			}
+			f.startStream("play")
+			_, listed := f.b.PreferredSubtitleAtStart(ctx, f.access, "play", revision)
+			if took := time.Since(opened); took != 0 || listed {
+				t.Fatalf("early %t: left after %v, listed %t; want at once, with the named track", early, took, listed)
+			}
+			close(hold)
+			f.b.Close(context.Background())
+		})
+	}
+}

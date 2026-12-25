@@ -119,6 +119,7 @@ type playAnswer struct {
 	play     string
 	external map[string]string // language to the text's address
 	selected string
+	number   map[string]int // language to the track's number
 }
 
 func readPlayAnswer(t *testing.T, body string) playAnswer {
@@ -149,7 +150,7 @@ func readSources(t *testing.T, body string) []playAnswer {
 	}
 	var sources []playAnswer
 	for _, src := range doc.MediaSources {
-		out := playAnswer{play: doc.PlaySessionId, external: map[string]string{}}
+		out := playAnswer{play: doc.PlaySessionId, external: map[string]string{}, number: map[string]int{}}
 		for _, st := range src.MediaStreams {
 			if st.Type != "Subtitle" {
 				continue
@@ -158,7 +159,7 @@ func readSources(t *testing.T, body string) []playAnswer {
 			if len(language) > 2 {
 				language = map[string]string{"dut": "nl", "nld": "nl", "ger": "de", "deu": "de", "pol": "pl", "eng": "en", "spa": "es"}[language]
 			}
-			if st.IsExternal {
+			if out.number[language] = st.Index; st.IsExternal {
 				out.external[language] = st.DeliveryUrl
 			}
 			if src.DefaultSubtitleStreamIndex != nil && *src.DefaultSubtitleStreamIndex == st.Index {

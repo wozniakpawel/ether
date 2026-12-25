@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -270,5 +271,27 @@ func TestReportItemProgressObservesTracks(t *testing.T) {
 	report(3, 99)
 	if got := current().Options.SubtitleStream; got != -1 {
 		t.Fatalf("an index the source lacks changed the subtitle to %d", got)
+	}
+}
+
+// A play that named its track still looks for missing languages. Turning
+// subtitles off by hand stops that work, although the play's choice was manual
+// from its start.
+func TestTurningSubtitlesOffStopsTheLookUpBesideANamedTrack(t *testing.T) {
+	ctx := context.Background()
+	b, _, access, sid := subtitleObservationBroker(t, nil)
+	stopped := make(chan struct{})
+	b.mu.Lock()
+	b.sessions[sid].manualSubtitle, b.sessions[sid].opts.SubtitleStream = true, 2
+	b.sessions[sid].autoSubtitleCancel = sync.OnceFunc(func() { close(stopped) })
+	b.mu.Unlock()
+	audio, off := 1, -1
+	if err := b.Report(ctx, access, sid, frontend.Timeline{State: "playing", Position: 10 * time.Second, Duration: time.Hour, AudioStreamIndex: &audio, SubtitleStreamIndex: &off}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stopped:
+	default:
+		t.Fatal("the look-up went on after subtitles were turned off")
 	}
 }

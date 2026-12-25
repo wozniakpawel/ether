@@ -1037,6 +1037,8 @@ Enable **Download a subtitle automatically when playback starts** to have Ether
 look for each missing preferred subtitle language once the video is playing.
 Ether checks enabled subtitle providers for a match to the chosen release.
 Manual subtitle choices and subtitles-off settings take precedence.
+Outside Plex, a play still adds missing languages to the list after a manual
+choice, without selecting them.
 
 - Downloads run in the background. Some players may only show the new external
   tracks after reopening playback. Opening a title page does not trigger a download.
