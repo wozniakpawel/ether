@@ -561,3 +561,74 @@ func TestPageTextIsReadThroughThePageReader(t *testing.T) {
 		t.Fatalf("a page read went past the page reader and found %q", got[0].Title)
 	}
 }
+
+// The most popular titles of one type come out of the index in order: no
+// sort of the catalogue for each pass.
+func TestPopularTitlesAreReadInIndexOrder(t *testing.T) {
+	ctx := context.Background()
+	c, _ := textCatalog(t, "pl-PL")
+	if store.DialectOf(c.db) != store.SQLite {
+		t.Skip("reads SQLite's plan")
+	}
+	seedTextMovies(t, c, 2, 4, 6)
+	for _, kind := range []core.MediaType{core.TypeMovie, core.TypeShow} {
+		rows, err := c.db.QueryContext(ctx, `EXPLAIN QUERY PLAN `+c.titleTextPopularSQL(kind), titleTextPopular)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		rows.Close()
+		if got := strings.Join(plan, "\n"); !strings.Contains(got, "USING INDEX "+titlePopularIndex) || strings.Contains(got, "TEMP B-TREE") {
+			t.Fatalf("the plan for %s sorts or leaves the index:\n%s", kind, got)
+		}
+	}
+}
+
+// Keys that can have no TMDB text are left out before the pass is cut, so
+// they cannot fill it and keep the titles behind them from ever being asked.
+func TestKeysWithoutTextDoNotFillAPass(t *testing.T) {
+	ctx := context.Background()
+	c, _ := textCatalog(t, "pl-PL")
+	if _, err := c.db.Exec(`CREATE TABLE IF NOT EXISTS collections_members (key BIGINT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	var items []upsertItem
+	for seq := int64(1); seq <= 3; seq++ {
+		key, ok := core.AllocatedKey(core.KindMovie, seq)
+		if !ok {
+			t.Fatal(seq)
+		}
+		// More popular than every title TMDB has text for.
+		items = append(items, upsertItem{t: core.Title{Key: key, Type: core.TypeMovie, IDs: core.IDs{TMDB: 900 + seq}, Title: "Allocated",
+			Released: time.Unix(1e9, 0), Popularity: 5000}, o: upsertOpts{browsable: true}})
+		if _, err := c.db.Exec(`INSERT INTO collections_members(key) VALUES(?)`, int64(key)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.upsertItems(ctx, items); err != nil {
+		t.Fatal(err)
+	}
+	seedTextMovies(t, c, 2, 4)
+	if _, err := c.db.Exec(`INSERT INTO collections_members(key) VALUES(?)`, int64(core.MovieKey(4))); err != nil {
+		t.Fatal(err)
+	}
+	// One from the collection, then the most popular of the rest.
+	keys, err := c.missingTitleTexts(ctx, "pl-PL", 2)
+	if err != nil || len(keys) != 2 || keys[0] != core.MovieKey(4) || keys[1] != core.MovieKey(2) {
+		t.Fatal(keys, err)
+	}
+	if n, err := c.backfillTitleTexts(ctx); n != 2 || err != nil {
+		t.Fatal(n, err)
+	}
+	if keys, err := c.missingTitleTexts(ctx, "pl-PL", 2); err != nil || len(keys) != 0 {
+		t.Fatal(keys, err)
+	}
+}

@@ -1,10 +1,10 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -341,7 +341,18 @@ func (c *Catalog) backfillTitleTexts(ctx context.Context) (int, error) {
 	return fetched, nil
 }
 
-// missingTitleTexts lists films and shows without a row in language.
+// titleTextRoots is the SQL for column holding the key of a film or a show
+// TMDB text can belong to, as hasTitleText decides it: of TMDB's own id, not
+// one the server allocated or a plugin's. In the statement, it leaves such
+// keys out before the LIMIT, so they cannot take up a whole pass.
+func titleTextRoots(column string) (string, []any) {
+	movie, show := int64(core.MovieKey(0)), int64(core.ShowKey(0))
+	return "((" + column + ">? AND " + column + "<=?) OR (" + column + ">? AND " + column + "<=?))",
+		[]any{movie, movie + core.AllocatedTitleBase, show, show + core.AllocatedTitleBase}
+}
+
+// missingTitleTexts lists films and shows without a row in language: those
+// with local files or in a collection first, then the most popular.
 func (c *Catalog) missingTitleTexts(ctx context.Context, language string, limit int) ([]core.RatingKey, error) {
 	tables, err := existingTables(ctx, c.db, store.DialectOf(c.db))
 	if err != nil {
@@ -354,38 +365,130 @@ func (c *Catalog) missingTitleTexts(ctx context.Context, language string, limit 
 	if tables["collections_members"] {
 		sources = append(sources, `SELECT key FROM collections_members`)
 	}
-	// Selecting the most popular first, then the missing among them, is what
-	// keeps the cap a cap: the next pass does not move on to the next 5000.
-	sources = append(sources, fmt.Sprintf(`SELECT key FROM (SELECT key FROM catalog_titles
-		WHERE browsable=1 AND type IN ('movie','show') AND tmdb_id>0 ORDER BY popularity DESC,key LIMIT %d) p`, titleTextPopular))
+	db := store.WorkDB(ctx, c.db)
 	var out []core.RatingKey
+	seen := map[core.RatingKey]bool{}
+	add := func(key core.RatingKey) {
+		if hasTitleText(key) && !seen[key] && len(out) < limit {
+			seen[key] = true
+			out = append(out, key)
+		}
+	}
+	roots, rootArgs := titleTextRoots("t.key")
 	for _, source := range sources {
+		if len(out) >= limit {
+			return out, nil
+		}
+		keys, err := queryKeys(ctx, db, `SELECT t.key FROM catalog_titles t
+			WHERE t.key IN (`+source+`) AND `+roots+` AND t.tmdb_id>0
+			AND NOT EXISTS (SELECT 1 FROM title_text x WHERE x.language=? AND x.key=t.key)
+			ORDER BY t.popularity DESC,t.key LIMIT ?`, append(slices.Clone(rootArgs), language, limit)...)
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range keys {
+			add(key)
+		}
+	}
+	if len(out) >= limit {
+		return out, nil
+	}
+	// The most popular are chosen first and the missing among them after,
+	// which keeps the cap a cap: the next pass does not move on to the
+	// next 5000.
+	popular, err := c.popularTitleTextKeys(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	for part := range slices.Chunk(popular, 400) {
 		if len(out) >= limit {
 			break
 		}
-		rows, err := store.WorkDB(ctx, c.db).QueryContext(ctx, `SELECT t.key FROM catalog_titles t
-			WHERE t.key IN (`+source+`) AND t.type IN ('movie','show') AND t.tmdb_id>0
-			AND NOT EXISTS (SELECT 1 FROM title_text x WHERE x.language=? AND x.key=t.key)
-			ORDER BY t.popularity DESC,t.key LIMIT ?`, language, limit)
+		args := make([]any, 0, len(part)+1)
+		args = append(args, language)
+		for _, key := range part {
+			args = append(args, int64(key))
+		}
+		stored, err := queryKeys(ctx, db, `SELECT key FROM title_text WHERE language=? AND key IN (`+marks(len(part))+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range part {
+			if !slices.Contains(stored, key) {
+				add(key)
+			}
+		}
+	}
+	return out, nil
+}
+
+// titleTextPopularSQL reads the most popular browsable titles of one type.
+// A statement for both types has to sort the whole catalogue; with one type
+// catalog_titles_popular (type, popularity, key) is already in this order.
+// The second condition on the type is the index's own, which SQLite asks for
+// by its letter.
+func (c *Catalog) titleTextPopularSQL(kind core.MediaType) string {
+	return `SELECT t.key,t.popularity FROM catalog_titles t` + c.indexedBy(titlePopularIndex) + `
+		WHERE t.type='` + string(kind) + `' AND t.type IN ('movie','show') AND t.browsable=1 AND t.tmdb_id>0 ORDER BY t.popularity DESC,t.key LIMIT ?`
+}
+
+// popularTitleTextKeys is the films and shows fetched ahead of time, most
+// popular first: titleTextPopular of both together.
+func (c *Catalog) popularTitleTextKeys(ctx context.Context, db store.Querier) ([]core.RatingKey, error) {
+	type ranked struct {
+		key        core.RatingKey
+		popularity float64
+	}
+	var all []ranked
+	for _, kind := range []core.MediaType{core.TypeMovie, core.TypeShow} {
+		rows, err := db.QueryContext(ctx, c.titleTextPopularSQL(kind), titleTextPopular)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var key int64
-			if err := rows.Scan(&key); err != nil {
+			var r ranked
+			if err := rows.Scan(&key, &r.popularity); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			if k := core.RatingKey(key); hasTitleText(k) && !slices.Contains(out, k) {
-				out = append(out, k)
+			// A key without TMDB text is left out here, before the cut.
+			if r.key = core.RatingKey(key); hasTitleText(r.key) {
+				all = append(all, r)
 			}
 		}
-		err = errors.Join(rows.Err(), rows.Close())
-		if err != nil {
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 			return nil, err
 		}
 	}
-	return out[:min(len(out), limit)], nil
+	slices.SortFunc(all, func(a, b ranked) int {
+		if a.popularity != b.popularity {
+			return cmp.Compare(b.popularity, a.popularity)
+		}
+		return cmp.Compare(a.key, b.key)
+	})
+	out := make([]core.RatingKey, 0, min(len(all), titleTextPopular))
+	for _, r := range all[:min(len(all), titleTextPopular)] {
+		out = append(out, r.key)
+	}
+	return out, nil
+}
+
+func queryKeys(ctx context.Context, db store.Querier, query string, args ...any) ([]core.RatingKey, error) {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	var out []core.RatingKey
+	for rows.Next() {
+		var key int64
+		if err := rows.Scan(&key); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out = append(out, core.RatingKey(key))
+	}
+	return out, errors.Join(rows.Err(), rows.Close())
 }
 
 var errTitleTextHeld = errors.New("the fill waits")
