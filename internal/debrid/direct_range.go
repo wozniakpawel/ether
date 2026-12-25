@@ -19,6 +19,8 @@ const directPlaybackHeadroom = 1.5
 // A direct HTTP response owns one group of runs at a time. Keep their
 // flights until consumed so a fast later run cannot evict its own bytes
 // before the ordered response reaches them, even with disk caching off.
+// Near the end of a group that has arrived, the next one may be on its way
+// already (see early); groupEnd is then the end of that one.
 type directRange struct {
 	end, groupEnd int64
 	lanes         int64 // connections the group was asked for with
@@ -243,15 +245,61 @@ func (r *directRange) follow(f *remoteFile, ctx context.Context, first, maxRun i
 	f.startRunRecording(ctx, lo, hi-lo, fetchUrgent, false, r.flights)
 }
 
-func (r *directRange) fill(f *remoteFile, ctx context.Context, first, maxRun int64) {
+// early reports that the group after this one is to be asked for now, while
+// the reader still has at most lowWater bytes of this one before him. On a
+// connection clearly faster than the film a group is one request that arrives in
+// a moment, and the connection then rests until the reader is through it. Asked
+// only at the end, the next request leaves him waiting for its first byte at
+// every group. It is the same request, sent sooner: no more of them, and none
+// while one is running, has failed or the server refuses. A connection that just
+// carries the film is kept busy by follow, and whoever already brings the next
+// block is left to it.
+func (r *directRange) early(f *remoteFile, first, lowWater int64) bool {
+	lowWater = min(lowWater, maxReadAheadBytes/2)
+	if r.groupEnd >= r.end || (r.groupEnd-first)*f.e.block > lowWater || f.isRateLimited() {
+		return false
+	}
+	if _, _, fast := f.directLanes(); !fast {
+		return false
+	}
+	f.bmu.Lock()
+	defer f.bmu.Unlock()
+	if f.flights[r.groupEnd] != nil {
+		return false
+	}
+	for idx := first; idx < r.groupEnd; idx++ {
+		fl := r.flights[idx]
+		if fl == nil {
+			continue
+		}
+		select {
+		case <-fl.done:
+			if fl.err != nil {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// fill asks for the group that starts at first when the reader has left the
+// last one, and for the one after it when early says so: at most one group
+// beyond the one being read. lowWater zero never asks early.
+func (r *directRange) fill(f *remoteFile, ctx context.Context, first, maxRun, lowWater int64) {
 	if first >= r.end {
 		return
 	}
+	reader := first
 	hole := r.lost(f, first)
 	if first < r.groupEnd && hole == 0 {
 		r.spread(f, ctx, first, maxRun)
 		r.follow(f, ctx, first, maxRun)
-		return
+		if !r.early(f, first, lowWater) {
+			return
+		}
+		first = r.groupEnd
 	}
 	lanes, limit, fast := f.directLanes()
 	if lanes == 1 && limit > 1 && !fast {
@@ -281,7 +329,9 @@ func (r *directRange) fill(f *remoteFile, ctx context.Context, first, maxRun int
 		lanes = min(lanes, max(1, (group*f.e.block+smallestHoleLane-1)/smallestHoleLane))
 	} else {
 		r.groupEnd, r.lanes = first+group, lanes
-		r.flights = make(map[int64]*blockFlight)
+		if first == reader {
+			r.flights = make(map[int64]*blockFlight)
+		}
 	}
 	stride := (group + lanes - 1) / lanes
 	end := first + group
@@ -307,7 +357,7 @@ func (r *directRange) fill(f *remoteFile, ctx context.Context, first, maxRun int
 		hi := min(lo+stride, end)
 		lane := taking[lo]
 		runCtx := ctx
-		if lo != first {
+		if lo != reader {
 			runCtx = context.WithValue(runCtx, directTailKey{}, true)
 		}
 		if lane != nil {
