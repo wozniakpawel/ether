@@ -51,6 +51,7 @@ type runSpec struct {
 	// KeepSourceRecord drops the in-band parameter set rebuild after the
 	// filter failed to start on this session's source record.
 	KeepSourceRecord    bool
+	StripDVUnits        bool // dovi_rpu refused this session's video packets; strip with filter_units
 	TextSubtitlePaths   map[int]string
 	TextBurnPath        string // standalone local track for the subtitles filter
 	TextBurnFonts       string // local directory containing the track's attached fonts
@@ -949,6 +950,15 @@ func buildCodecArgs(s runSpec) []string {
 					// RPU handled by older dovi_rpu implementations. The
 					// HDR10 base NALs remain byte-for-byte unchanged.
 					filter += ",filter_units=remove_types=62|63"
+				}
+				if s.StripDVUnits {
+					// dovi_rpu parses every NAL of the access unit and refuses
+					// the packet when one cannot be read. filter_units drops
+					// the same NALs by type alone.
+					filter = "filter_units=remove_types=62"
+					if v.DolbyVisionProfile == 7 {
+						filter += "|63"
+					}
 				}
 				if ps := matroskaCopyParameterSets(d, v); ps != "" {
 					filter += "," + ps

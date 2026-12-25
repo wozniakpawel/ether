@@ -112,6 +112,7 @@ type Session struct {
 	qsvRetries              map[hardwareRoute]qsvRetry
 	normalizeNegativeDTS    bool
 	keepSourceRecord        bool // the in-band parameter set filter failed to start; copy without it
+	stripDVUnits            bool // dovi_rpu refused the video packets; strip with filter_units
 	encoder                 *encoderLifetime
 	mediaGeneration         string // immutable HLS resource namespace for this session instance
 	id                      string
