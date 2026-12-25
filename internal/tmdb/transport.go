@@ -576,7 +576,7 @@ func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg cl
 				// Validate before caching: a gateway's malformed 200 response
 				// must not keep failing metadata reads for the entire cache TTL.
 				if len(b) > 32<<20 || !json.Valid(b) {
-					err := errors.New("tmdb: invalid or oversized JSON response")
+					err := ErrInvalidResponse
 					c.logAttempt(ctx, start, "tmdb: invalid response", path, attempt+1, resp.StatusCode, 0, err)
 					return nil, "", false, err
 				}

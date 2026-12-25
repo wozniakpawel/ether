@@ -41,6 +41,10 @@ func EffectiveBaseURL() string {
 // ErrNoKey is returned when no TMDB key is configured or bundled.
 var ErrNoKey = errors.New("tmdb: no API key configured")
 
+// ErrInvalidResponse reports a successful reply whose body is not JSON, or
+// is too large to be one title's. It can concern that one request alone.
+var ErrInvalidResponse = errors.New("tmdb: invalid or oversized JSON response")
+
 // HTTPError is a non-2xx TMDB response.
 type HTTPError struct {
 	StatusCode int

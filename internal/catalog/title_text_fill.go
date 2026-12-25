@@ -4,7 +4,9 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -32,7 +34,10 @@ import (
 //
 // A request that fails (a key TMDB refuses, its limit, no network) rests both:
 // a minute, then twice as long after each further failure, up to an hour.
-// Nothing is asked or queued meanwhile.
+// Nothing is asked or queued meanwhile. A failure that is about one title, a
+// server error or a reply that cannot be read for that id, rests nothing: the
+// title is passed over for a day and the next is asked. Three of those in a
+// row without an answer between them are taken for TMDB itself and rest both.
 const (
 	titleTextQueue    = 512
 	titleTextGap      = 250 * time.Millisecond // at most four requests a second, the fill and the queue together
@@ -43,6 +48,8 @@ const (
 	titleTextIdle     = time.Hour
 	titleTextRetry    = time.Minute
 	titleTextRestMax  = time.Hour
+	titleTextSkip     = 24 * time.Hour // before a title with an unusable reply is asked again
+	titleTextUnusable = 3              // unusable replies in a row that mean TMDB, not the titles
 	titleTextStale    = 30 * 24 * time.Hour
 	titleTextNewStale = 24 * time.Hour // a season or episode without a translation yet
 )
@@ -64,9 +71,11 @@ type titleTextState struct {
 	wake      chan struct{}
 	mu        sync.Mutex
 	pending   map[titleTextJob]bool
-	failures  int       // requests that failed in a row
-	restUntil time.Time // nothing is asked or queued before
-	next      time.Time // when the next request may start
+	failures  int                        // requests that failed in a row
+	unusable  int                        // replies in a row that were about one title
+	skipped   map[titleTextJob]time.Time // titles passed over, and until when
+	restUntil time.Time                  // nothing is asked or queued before
+	next      time.Time                  // when the next request may start
 	watched   atomic.Pointer[func() bool]
 
 	bus *clusterbus.Invalidator // SetTitleTextBus
@@ -150,8 +159,75 @@ func titleTextRestAfter(failures int) time.Duration {
 func (c *Catalog) titleTextAnswered() {
 	s := &c.titleText
 	s.mu.Lock()
-	s.failures, s.restUntil = 0, time.Time{}
+	s.failures, s.unusable, s.restUntil = 0, 0, time.Time{}
 	s.mu.Unlock()
+}
+
+// errTitleTextSkipped reports a request whose failure was about its title.
+// The title is passed over; the caller goes on to the next.
+var errTitleTextSkipped = errors.New("unusable reply for this title")
+
+// titleTextUnusableReply reports a failure that can concern one title alone:
+// TMDB answered, with a server error or a client error for this id, or with
+// a body that cannot be read. A refused key, a spent limit and a failed
+// connection concern every title. The ratings task draws the same line.
+func titleTextUnusableReply(err error) bool {
+	var status *tmdb.HTTPError
+	if errors.As(err, &status) {
+		switch status.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusTooManyRequests:
+			return false
+		}
+		return true
+	}
+	var syntax *json.SyntaxError
+	var kind *json.UnmarshalTypeError
+	return errors.Is(err, tmdb.ErrInvalidResponse) || errors.As(err, &syntax) || errors.As(err, &kind)
+}
+
+// titleTextPassedOver notes an unusable reply for job and reports whether
+// the job is passed over. It is not after too many in a row: then TMDB is
+// taken to be failing, which the caller treats as a refusal.
+func (c *Catalog) titleTextPassedOver(job titleTextJob) bool {
+	s := &c.titleText
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unusable++
+	if s.unusable >= titleTextUnusable {
+		return false
+	}
+	if s.skipped == nil {
+		s.skipped = map[titleTextJob]time.Time{}
+	}
+	s.skipped[job] = c.now().Add(titleTextSkip)
+	return true
+}
+
+// skippedLocked reports a job that is passed over for now. The caller holds
+// the lock.
+func (s *titleTextState) skippedLocked(job titleTextJob, now time.Time) bool {
+	until, ok := s.skipped[job]
+	if ok && !now.Before(until) {
+		delete(s.skipped, job)
+		return false
+	}
+	return ok
+}
+
+// withoutSkipped leaves out the films and shows that are passed over.
+func (c *Catalog) withoutSkipped(keys []core.RatingKey) []core.RatingKey {
+	s := &c.titleText
+	now := c.now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.DeleteFunc(keys, func(key core.RatingKey) bool { return s.skippedLocked(titleTextJob{key: key}, now) })
+}
+
+func (c *Catalog) skippedTitleTexts() int {
+	s := &c.titleText
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.skipped)
 }
 
 // titleTextRest is what is left of the rest after a failure, zero for none.
@@ -201,7 +277,7 @@ func (c *Catalog) queueTitleTexts(language string, keys []core.RatingKey, stored
 			}
 		}
 		job := titleTextJobFor(language, key)
-		if s.pending[job] {
+		if s.pending[job] || s.skippedLocked(job, now) {
 			continue
 		}
 		select {
@@ -244,7 +320,7 @@ func (c *Catalog) titleTextStep(ctx context.Context, job titleTextJob) time.Dura
 	s.mu.Lock()
 	delete(s.pending, job)
 	s.mu.Unlock()
-	if err != nil && ctx.Err() == nil {
+	if err != nil && ctx.Err() == nil && !errors.Is(err, errTitleTextSkipped) {
 		c.log.Debug("catalog: viewer language text", "key", int64(job.key), "err", err)
 	}
 	return c.titleTextRest()
@@ -309,10 +385,13 @@ func (c *Catalog) titleTextBackfillWait(ctx context.Context) time.Duration {
 func (c *Catalog) backfillTitleTexts(ctx context.Context) (int, error) {
 	fetched := 0
 	for _, language := range c.viewerLanguages(ctx) {
-		keys, err := c.missingTitleTexts(ctx, language, titleTextPass)
+		// Titles passed over still have no row: read past them.
+		keys, err := c.missingTitleTexts(ctx, language, titleTextPass+c.skippedTitleTexts())
 		if err != nil {
 			return fetched, err
 		}
+		keys = c.withoutSkipped(keys)
+		keys = keys[:min(len(keys), titleTextPass)]
 		// Store in batches: each one that changes text drops cached pages.
 		for batch := range slices.Chunk(keys, titleTextStore) {
 			var rows []titleTextRow
@@ -323,6 +402,10 @@ func (c *Catalog) backfillTitleTexts(ctx context.Context) (int, error) {
 					break
 				}
 				got, err := c.readTitleText(ctx, titleTextJob{key: key})
+				if errors.Is(err, errTitleTextSkipped) {
+					fetched++ // asked; the pass goes on behind it
+					continue
+				}
 				if err != nil {
 					stop = err
 					break
@@ -512,7 +595,11 @@ func (c *Catalog) readTitleText(ctx context.Context, job titleTextJob) ([]titleT
 	switch {
 	case err == nil:
 		c.titleTextAnswered()
-	case ctx.Err() == nil:
+	case ctx.Err() != nil:
+	case titleTextUnusableReply(err) && c.titleTextPassedOver(job):
+		c.log.Warn("catalog: text in a viewer's language", "key", int64(job.key), "language", job.language, "err", err)
+		return nil, errTitleTextSkipped
+	default:
 		c.titleTextRefused()
 	}
 	return rows, err
