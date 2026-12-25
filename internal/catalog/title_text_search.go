@@ -2,10 +2,15 @@ package catalog
 
 import (
 	"context"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/schedule"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // A viewer finds a film or show by the name they read. Search takes that
@@ -13,144 +18,211 @@ import (
 // the check that a file is the right film and the Usenet search read those
 // names too, and a viewer's language must not change which release is taken.
 //
-//   - The title index reads the names beside each record's alternative titles
-//     (readSearchRecords).
-//   - The stored search has no rows for them. translatedSearchRoots finds the
-//     titles in a small index of the translated names alone, and the page
-//     takes them as live rows, as it takes a provider's answer.
+// The names are kept in one small title index a language, of the names that
+// differ from the stored ones. A search asks only the index of the language
+// its viewer reads, so nobody is shown a title for a name they cannot see,
+// and a viewer who reads the server's language asks none. Both searches use
+// it: the title index's answer takes its keys (addTranslatedKeys) and the
+// stored search takes its titles as live rows, as it takes a provider's
+// answer (translatedSearchRoots).
 //
-// Only the languages viewers read now are searched, so a name stops matching
-// when the last viewer leaves its language.
+// A search never reads the names itself. When the name of a film or show
+// changed, or the languages viewers read did, the next search starts one read
+// in the background and answers from the index it has. The read goes through
+// title_text in short statements, and reads are spaced by ten times what the
+// last one took, so a long fill does not keep one running.
 type translatedNames struct {
 	mu        sync.Mutex
-	ix        *titleIndex
-	gen       uint64 // title text generation the index was read at
-	languages string
-	reading   bool // a search reads the names; the others use the index they have
+	indexes   map[string]*titleIndex // by language; replaced, never written
+	languages string                 // the languages of indexes
+	stale     bool                   // a name changed since the last read began
+	reading   chan struct{}          // closed when the running read ends
+	next      time.Time              // no read starts before
 }
+
+const (
+	// translatedNameChunk is the rows of title_text one statement reads.
+	translatedNameChunk = 2000
+	// translatedNameRefresh is the least time between two reads.
+	translatedNameRefresh = 15 * time.Second
+)
 
 // translatedNameRange holds the keys of every film and show.
 var translatedNameRange = [2]int64{int64(core.MovieKey(0)), int64(core.SeasonKey(0, 0))}
 
-// addTranslatedSearchNames gives records the names of their titles in
-// viewers' languages. where selects the same keys the records were read by.
-func (c *Catalog) addTranslatedSearchNames(ctx context.Context, byKey map[int64]*searchRecord, where string, args ...any) error {
-	for _, language := range c.viewerLanguages(ctx) {
-		rows, err := c.db.QueryContext(ctx, `SELECT key,title FROM title_text WHERE language=? AND title<>'' AND `+where+` ORDER BY key`,
-			append([]any{language}, args...)...)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var key int64
-			var name string
-			if err := rows.Scan(&key, &name); err != nil {
-				rows.Close()
-				return err
-			}
-			if r := byKey[key]; r != nil && len(r.names) < searchMaxNames {
-				r.names = appendSearchName(r.names, name)
-			}
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+// SetViewerLanguage names the language the viewer of a request reads titles
+// in beyond the server's: "" for the server's own, and for no viewer.
+func (c *Catalog) SetViewerLanguage(language func(context.Context) string) {
+	c.titleText.language.Store(&language)
 }
 
-// noteTranslatedNames republishes the films and shows of rows in the title
-// index, which reads their stored names again.
-func (c *Catalog) noteTranslatedNames(ctx context.Context, rows []titleTextRow) {
-	var titles []core.Title
-	for _, row := range rows {
-		switch row.key.Kind() {
-		case core.KindMovie:
-			titles = append(titles, core.Title{Key: row.key, Type: core.TypeMovie})
-		case core.KindShow:
-			titles = append(titles, core.Title{Key: row.key, Type: core.TypeShow})
-		}
+func (c *Catalog) viewerLanguage(ctx context.Context) string {
+	if fn := c.titleText.language.Load(); fn != nil && *fn != nil {
+		return (*fn)(ctx)
 	}
-	c.noteSearchWrites(ctx, titles)
+	return ""
 }
 
-// translatedNameIndex returns the index of films' and shows' names in the
-// languages viewers read, or nil when there is none. After stored text or
-// the set of languages changed, one search reads the names again, without
-// the lock; searches that arrive meanwhile use the index from before.
-func (c *Catalog) translatedNameIndex(ctx context.Context) (*titleIndex, error) {
-	languages := c.viewerLanguages(ctx)
-	if len(languages) == 0 {
-		return nil, nil
-	}
+// translatedNamesChanged makes the next search read the names again.
+func (c *Catalog) translatedNamesChanged() {
 	s := &c.titleText.names
-	gen, joined := c.titleText.gen.Load(), strings.Join(languages, ",")
 	s.mu.Lock()
-	if current := s.ix != nil && s.gen == gen && s.languages == joined; current || s.reading {
-		defer s.mu.Unlock()
-		if !current && s.languages != joined {
-			return nil, nil // names of a language nobody reads any more
-		}
-		return s.ix, nil
-	}
-	s.reading = true
+	s.stale = true
 	s.mu.Unlock()
-	ix, err := c.readTranslatedNames(ctx, languages)
+}
+
+// translatedNameIndex returns the index of the names in language, or nil
+// while there is none. It never waits: an index that is out of date answers,
+// and a read in the background brings the next one.
+func (c *Catalog) translatedNameIndex(ctx context.Context, language string) *titleIndex {
+	s := &c.titleText.names
+	languages := strings.Join(c.viewerLanguages(ctx), ",")
+	s.mu.Lock()
+	ix := s.indexes[language]
+	current := s.indexes != nil && !s.stale && s.languages == languages
+	s.mu.Unlock()
+	if !current {
+		c.readTranslatedNames(false)
+	}
+	return ix
+}
+
+// readTranslatedNames starts a read of the names in the background unless one
+// runs, and returns the channel that closes when it ends; nil when none could
+// start. now starts it before the pause after the last read is over.
+func (c *Catalog) readTranslatedNames(now bool) <-chan struct{} {
+	s := &c.titleText.names
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.reading = false
-	if err != nil {
-		return nil, err
+	if s.reading != nil {
+		return s.reading
 	}
-	s.ix, s.gen, s.languages = ix, gen, joined
-	return ix, nil
+	if !now && c.now().Before(s.next) || !c.beginBackground() {
+		return nil
+	}
+	done := make(chan struct{})
+	s.reading, s.stale = done, false
+	go func() {
+		defer c.background.Done()
+		// No request owns this read: one that is cancelled does not end it.
+		ctx, cancel := context.WithTimeout(store.WithBackgroundDB(context.Background()), searchIndexBuildTimeout)
+		defer cancel()
+		started := time.Now()
+		languages := c.viewerLanguages(ctx)
+		indexes, err := c.loadTranslatedNames(ctx, languages)
+		took := time.Since(started)
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.reading = nil
+		s.next = c.now().Add(max(translatedNameRefresh, 10*took))
+		if err != nil {
+			s.stale = true
+			c.log.Warn("catalog: read names in viewers' languages", "err", err)
+		} else {
+			s.indexes, s.languages = indexes, strings.Join(languages, ",")
+		}
+		close(done)
+	}()
+	return done
 }
 
-func (c *Catalog) readTranslatedNames(ctx context.Context, languages []string) (*titleIndex, error) {
-	var records []*searchRecord
-	db := c.metadataReader(ctx)
-	for _, language := range languages {
-		rows, err := db.QueryContext(ctx, `SELECT x.key,t.type,x.title,t.popularity,t.vote_count,t.year
-			FROM title_text x JOIN catalog_titles t ON t.key=x.key
-			WHERE x.language=? AND x.key>? AND x.key<? AND x.title<>'' AND x.title<>t.title AND x.title<>t.original_title
-			AND t.type IN ('movie','show') AND t.adult=0 AND `+searchWithoutAlias("t.key"),
-			language, translatedNameRange[0], translatedNameRange[1])
-		if err != nil {
-			return nil, err
+// awaitTranslatedNames reads the names now if they are out of date and waits
+// for the read, for a caller that needs a complete search (PrepareSearch).
+func (c *Catalog) awaitTranslatedNames(ctx context.Context) {
+	s := &c.titleText.names
+	languages := strings.Join(c.viewerLanguages(ctx), ",")
+	// Twice: a read that was already running may have begun before the
+	// last change.
+	for range 2 {
+		s.mu.Lock()
+		current := s.indexes != nil && !s.stale && s.languages == languages && s.reading == nil
+		s.mu.Unlock()
+		if current {
+			return
 		}
-		for rows.Next() {
-			r := &searchRecord{}
-			var kind, name string
-			if err := rows.Scan(&r.key, &kind, &name, &r.pop, &r.votes, &r.year); err != nil {
-				rows.Close()
+		done := c.readTranslatedNames(true)
+		if done == nil {
+			return
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// loadTranslatedNames builds one index a language. It walks title_text in key
+// order, translatedNameChunk rows a statement, and never holds one statement
+// over the whole table.
+func (c *Catalog) loadTranslatedNames(ctx context.Context, languages []string) (map[string]*titleIndex, error) {
+	indexes := make(map[string]*titleIndex, len(languages))
+	db := store.WorkDB(ctx, c.db)
+	for _, language := range languages {
+		var records []*searchRecord
+		for after := translatedNameRange[0]; ; {
+			rows, err := db.QueryContext(ctx, `SELECT x.key,x.title,t.type,t.title,t.original_title,t.adult,t.popularity,t.vote_count,t.year,
+				CASE WHEN `+searchWithoutAlias("x.key")+` THEN 0 ELSE 1 END
+				FROM title_text x JOIN catalog_titles t ON t.key=x.key
+				WHERE x.language=? AND x.key>? AND x.key<? ORDER BY x.key LIMIT ?`,
+				language, after, translatedNameRange[1], translatedNameChunk)
+			if err != nil {
 				return nil, err
 			}
-			if kind == string(core.TypeShow) {
-				r.kind = titleKindShow
+			read := 0
+			for rows.Next() {
+				r := &searchRecord{}
+				var name, kind, title, original string
+				var adult, alias bool
+				if err := rows.Scan(&r.key, &name, &kind, &title, &original, &adult, &r.pop, &r.votes, &r.year, &alias); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				read++
+				after = r.key
+				// A name the stored search already finds needs no entry.
+				if name == "" || name == title || name == original || adult || alias {
+					continue
+				}
+				switch kind {
+				case string(core.TypeMovie):
+				case string(core.TypeShow):
+					r.kind = titleKindShow
+				default:
+					continue
+				}
+				r.names = []string{name}
+				records = append(records, r)
 			}
-			// One record a name: the first name of a record is scored as
-			// the title, and none of these is.
-			r.names = []string{name}
-			records = append(records, r)
+			err = rows.Err()
+			rows.Close()
+			if err != nil {
+				return nil, err
+			}
+			if read < translatedNameChunk {
+				break
+			}
+			// Release the connection between chunks and leave time for live reads.
+			if !schedule.Wait(ctx, time.Now, 5*time.Millisecond) {
+				return nil, ctx.Err()
+			}
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+		indexes[language] = buildTitleSnapshot(records, true)
 	}
-	return buildTitleIndex(records), nil
+	return indexes, nil
 }
 
-// translatedSearchRoots is the stored films and shows that q names in a
-// language a viewer reads, best first, scored as a match on another name of
+// translatedSearchKeys is the films and shows that q names in the language
+// the viewer of ctx reads, best first, scored as a match on another name of
 // the title. A name typed in full is reported as the exact name.
-func (c *Catalog) translatedSearchRoots(ctx context.Context, q searchQuery, wantMovie, wantShow bool, n int) ([]core.Title, error) {
-	ix, err := c.translatedNameIndex(ctx)
-	if err != nil || ix == nil || len(ix.keys) == 0 {
-		return nil, err
+func (c *Catalog) translatedSearchKeys(ctx context.Context, q searchQuery, wantMovie, wantShow bool, n int) ([]core.RatingKey, map[core.RatingKey]float64, map[core.RatingKey]string) {
+	language := c.viewerLanguage(ctx)
+	if language == "" {
+		return nil, nil, nil
+	}
+	ix := c.translatedNameIndex(ctx, language)
+	if ix == nil || len(ix.keys) == 0 {
+		return nil, nil, nil
 	}
 	// As the title index does for names the library holds.
 	q.literalSequels = true
@@ -159,27 +231,59 @@ func (c *Catalog) translatedSearchRoots(ctx context.Context, q searchQuery, want
 		yearless.literalSequels = true
 		q.yearless = &yearless
 	}
-	var keys []core.RatingKey
-	scores := map[core.RatingKey]float64{}
-	exact := map[core.RatingKey]string{}
-	for _, h := range ix.search(q, wantMovie, wantShow, n) {
+	hits := ix.search(q, wantMovie, wantShow, n)
+	keys := make([]core.RatingKey, 0, len(hits))
+	scores := make(map[core.RatingKey]float64, len(hits))
+	exact := make(map[core.RatingKey]string)
+	for _, h := range hits {
 		key := core.RatingKey(ix.keys[h.title])
-		score := altNameScore(h.score-h.prior()) + h.prior()
-		old, seen := scores[key]
-		if !seen {
+		keys = append(keys, key)
+		scores[key] = altNameScore(h.score-h.prior()) + h.prior()
+		if h.exactName != "" {
+			exact[key] = h.exactName
+		}
+	}
+	return keys, scores, exact
+}
+
+// addTranslatedKeys adds those titles to the title index's answer and keeps
+// it in the order of its scores. It reports whether it added or raised any.
+func (c *Catalog) addTranslatedKeys(ctx context.Context, q searchQuery, wantMovie, wantShow bool, n int, keys []core.RatingKey, scores map[core.RatingKey]float64, exact map[core.RatingKey]string) ([]core.RatingKey, bool) {
+	found, foundScores, foundExact := c.translatedSearchKeys(ctx, q, wantMovie, wantShow, n)
+	changed := false
+	for _, key := range found {
+		old, known := scores[key]
+		if known && old >= foundScores[key] {
+			continue
+		}
+		if !known {
 			keys = append(keys, key)
 		}
-		// The same title can match under its name in a second language.
-		if !seen || score > old {
-			scores[key], exact[key] = score, h.exactName
+		scores[key], changed = foundScores[key], true
+		if name := foundExact[key]; name != "" {
+			exact[key] = name
 		}
+	}
+	if changed {
+		sort.SliceStable(keys, func(i, j int) bool { return scores[keys[i]] > scores[keys[j]] })
+	}
+	return keys, changed
+}
+
+// translatedSearchRoots is translatedSearchKeys as title rows, for the stored
+// search. A failed read leaves them out: the search answers without them.
+func (c *Catalog) translatedSearchRoots(ctx context.Context, q searchQuery, wantMovie, wantShow bool, n int) []core.Title {
+	keys, scores, exact := c.translatedSearchKeys(ctx, q, wantMovie, wantShow, n)
+	if len(keys) == 0 {
+		return nil
 	}
 	rows, err := c.searchCandidateRows(ctx, keys, true, true)
 	if err != nil {
-		return nil, err
+		c.log.Debug("catalog: titles found by a translated name", "err", err)
+		return nil
 	}
 	for i := range rows {
 		rows[i].SearchScore, rows[i].SearchExactName = scores[rows[i].Key], exact[rows[i].Key]
 	}
-	return rows, nil
+	return slices.Clip(rows)
 }

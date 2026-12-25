@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -240,7 +241,7 @@ func TestShownTitlesQueueOnceAndTheQueueIsBounded(t *testing.T) {
 }
 
 func TestEpisodesArriveASeasonAtATime(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	c, requests := textCatalog(t, "pl-PL")
 	episodes := []core.Title{
@@ -261,8 +262,13 @@ func TestEpisodesArriveASeasonAtATime(t *testing.T) {
 	stored := make(chan struct{}, 2)
 	defer hub.Node("listener").Subscribe("invalidate:title_text", func([]byte) { stored <- struct{}{} })()
 	go c.RunTitleTexts(ctx)
-	<-stored // the show
-	<-stored // the season with its episodes
+	for _, job := range []string{"the show", "the season with its episodes"} {
+		select {
+		case <-stored:
+		case <-ctx.Done():
+			t.Fatal("no text stored for", job)
+		}
+	}
 	if got := textRows(t, c); got != 4 {
 		t.Fatal("rows after both jobs:", got)
 	}
@@ -292,14 +298,26 @@ func TestLocalizingAPageIsOneStatement(t *testing.T) {
 	}
 }
 
-// Both searches find a film by its Polish name, read from title_text. The
-// alternative titles, which the resolver and the Usenet search also read,
-// stay as they were.
+// namesRead reports whether a read of the translated names runs, and lets
+// the next one start at once.
+func namesRead(c *Catalog) <-chan struct{} {
+	s := &c.titleText.names
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.next = time.Time{}
+	return s.reading
+}
+
+// Both searches find a film by its Polish name, read from title_text, for
+// the viewer who reads Polish and nobody else. The alternative titles, which
+// the resolver and the Usenet search also read, stay as they were.
 func TestSearchFindsAFilmByItsTranslatedTitle(t *testing.T) {
 	ctx := context.Background()
-	languages := []string{"pl-PL"}
+	languages := []string{"pl-PL", "de-DE"}
+	reads := "pl-PL"
 	c, _ := textCatalog(t)
 	c.SetViewerLanguages(func(context.Context) []string { return languages })
+	c.SetViewerLanguage(func(context.Context) string { return reads })
 	seedTextMovies(t, c, 20, 21)
 	// What the sync stores of a title fetched while a viewer reads Polish.
 	synced := core.Title{Key: core.MovieKey(22), Type: core.TypeMovie, IDs: core.IDs{TMDB: 22}, Title: "Film 22", Released: time.Unix(1e9, 0)}
@@ -319,15 +337,20 @@ func TestSearchFindsAFilmByItsTranslatedTitle(t *testing.T) {
 	if err := c.db.QueryRow(`SELECT COUNT(*) FROM catalog_alt_titles`).Scan(&alternatives); err != nil || alternatives != 0 {
 		t.Fatalf("a viewer's language added %d alternative titles (%v)", alternatives, err)
 	}
-	waitSearchIndex(t, c, ctx)
+	if err := c.PrepareSearch(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stored := func(query string) []core.Title {
+		return c.translatedSearchRoots(ctx, parseSearchQuery(query), true, true, 10)
+	}
 	for _, query := range []string{"Zażółć 20", "zazolc 20"} {
 		if got := searchTitles(t, c, ctx, query); len(got) == 0 || got[0] != "Film 20" {
 			t.Errorf("%q found %v", query, got)
 		}
 		// The stored search takes them as live rows.
-		roots, err := c.translatedSearchRoots(ctx, parseSearchQuery(query), true, true, 10)
-		if err != nil || len(roots) == 0 || roots[0].Title != "Film 20" {
-			t.Errorf("stored search of %q: %d found, %v", query, len(roots), err)
+		roots := stored(query)
+		if len(roots) == 0 || roots[0].Title != "Film 20" {
+			t.Errorf("stored search of %q: %d found", query, len(roots))
 		} else if typed := query == "Zażółć 20"; typed != (roots[0].SearchExactName != "") {
 			t.Errorf("stored search of %q: exact name %q", query, roots[0].SearchExactName)
 		}
@@ -335,14 +358,155 @@ func TestSearchFindsAFilmByItsTranslatedTitle(t *testing.T) {
 	if got := searchTitles(t, c, ctx, "Film 20"); len(got) == 0 || got[0] != "Film 20" {
 		t.Errorf("the stored title stopped matching: %v", got)
 	}
-	if roots, err := c.translatedSearchRoots(ctx, parseSearchQuery("Zażółć 22"), true, true, 10); err != nil || len(roots) != 1 || roots[0].Title != "Film 22" {
-		t.Errorf("a synced title: %d found, %v", len(roots), err)
+	if roots := stored("Zażółć 22"); len(roots) != 1 || roots[0].Title != "Film 22" {
+		t.Errorf("a synced title: %d found", len(roots))
 	}
-	// Nobody reads Polish any more: the names stop matching.
-	languages = nil
-	if roots, err := c.translatedSearchRoots(ctx, parseSearchQuery("Zażółć 20"), true, true, 10); err != nil || len(roots) != 0 {
-		t.Errorf("a language nobody reads still matches: %d found, %v", len(roots), err)
+	// A viewer who reads German, or the server's language, is not shown a
+	// film for a Polish name they cannot see.
+	for _, reads = range []string{"de-DE", ""} {
+		if got := searchTitles(t, c, ctx, "Zażółć 20"); len(got) != 0 {
+			t.Errorf("a viewer who reads %q found %v by the Polish name", reads, got)
+		}
+		if roots := stored("Zażółć 20"); len(roots) != 0 {
+			t.Errorf("the stored search of a viewer who reads %q found %d by the Polish name", reads, len(roots))
+		}
 	}
+	reads = "pl-PL"
+	// Nobody reads Polish any more: the names go with the next read.
+	languages = []string{"de-DE"}
+	c.awaitTranslatedNames(ctx)
+	if roots := stored("Zażółć 20"); len(roots) != 0 {
+		t.Errorf("a language nobody reads still matches: %d found", len(roots))
+	}
+}
+
+// A search never reads the names itself: it answers from the index it has
+// and a read in the background brings the next, also when the request that
+// started it is already over. Only a new name of a film or show starts one.
+func TestSearchNeverWaitsForTranslatedNames(t *testing.T) {
+	ctx := context.Background()
+	c, _ := textCatalog(t, "pl-PL")
+	c.SetViewerLanguage(func(context.Context) string { return "pl-PL" })
+	seedTextMovies(t, c, 20, 22)
+	find := func(ctx context.Context, query string) int {
+		return len(c.translatedSearchRoots(ctx, parseSearchQuery(query), true, true, 10))
+	}
+	// The first search has no index: it finds nothing and starts the read.
+	if n := find(ctx, "Zażółć 20"); n != 0 || namesRead(c) == nil {
+		t.Fatalf("the first search found %d, read running: %v", n, namesRead(c) != nil)
+	}
+	c.awaitTranslatedNames(ctx)
+	namesRead(c)
+	if err := c.fetchTitleText(ctx, titleTextJob{key: core.MovieKey(20)}); err != nil {
+		t.Fatal(err)
+	}
+	// A request that is given up asks next. It gets the old answer, and
+	// the read it started does not end with it.
+	over, cancel := context.WithCancel(ctx)
+	cancel()
+	if n := find(over, "Zażółć 20"); n != 0 {
+		t.Fatalf("a search read the names itself and found %d", n)
+	}
+	read := namesRead(c)
+	if read == nil {
+		t.Fatal("a new name started no read")
+	}
+	<-read
+	if n := find(ctx, "Zażółć 20"); n != 1 {
+		t.Fatalf("after the read the search finds %d", n)
+	}
+
+	// Text that is no film's or show's name starts no read: a description,
+	// and the names of a season and its episodes.
+	gen := c.TitleTextGeneration()
+	described := core.Title{Key: core.MovieKey(20), Type: core.TypeMovie, IDs: core.IDs{TMDB: 20}, Title: "Film 20", Released: time.Unix(1e9, 0),
+		Texts: []core.TitleText{{Language: "pl-PL", Title: "Zażółć 20", Summary: "Nowy opis.", Tagline: "Hasło."}}}
+	if err := c.upsertItems(ctx, []upsertItem{{t: described, o: upsertOpts{browsable: true}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.fetchTitleText(ctx, titleTextJob{language: "pl-PL", key: core.SeasonKey(20, 1)}); err != nil {
+		t.Fatal(err)
+	}
+	if c.TitleTextGeneration() == gen {
+		t.Fatal("the new description changed no page")
+	}
+	if n := find(ctx, "Zażółć 20"); n != 1 || namesRead(c) != nil {
+		t.Fatalf("a description or an episode started a read of the names (found %d)", n)
+	}
+
+	// Right after a read the next one waits, however many names change
+	// meanwhile: a long fill does not keep one running.
+	if err := c.fetchTitleText(ctx, titleTextJob{key: core.MovieKey(22)}); err != nil {
+		t.Fatal(err)
+	}
+	c.titleText.names.mu.Lock()
+	c.titleText.names.next = c.now().Add(time.Hour)
+	c.titleText.names.mu.Unlock()
+	find(ctx, "Zażółć 22")
+	c.titleText.names.mu.Lock()
+	running := c.titleText.names.reading != nil
+	c.titleText.names.mu.Unlock()
+	if running {
+		t.Fatal("a read started during the pause after the last one")
+	}
+
+	// A read that fails leaves the search without translated titles; the
+	// search itself answers.
+	if read := namesRead(c); read != nil {
+		<-read
+	}
+	if _, err := c.db.Exec(`ALTER TABLE title_text RENAME TO title_text_away`); err != nil {
+		t.Fatal(err)
+	}
+	find(ctx, "Zażółć 22")
+	if read := namesRead(c); read != nil {
+		<-read
+	}
+	if n := find(ctx, "Zażółć 20"); n != 1 {
+		t.Fatalf("a failed read lost the index: %d found", n)
+	}
+	if got := searchTitles(t, c, ctx, "Film 22"); len(got) == 0 || got[0] != "Film 22" {
+		t.Fatalf("the search failed with the read: %v", got)
+	}
+	if _, err := c.db.Exec(`ALTER TABLE title_text_away RENAME TO title_text`); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// How much memory the index of translated names takes a name.
+func TestTranslatedNameIndexSize(t *testing.T) {
+	const names = 200_000
+	syllables := []string{"za", "żół", "ć", "gę", "ślą", "ja", "źń", "mi", "ko", "ra", "ne", "ti", "so", "lu", "pa", "wy", "dro", "bie", "czy", "szo"}
+	word := func(n int) string {
+		var b strings.Builder
+		for range 2 + n%3 {
+			b.WriteString(syllables[n%len(syllables)])
+			n = n/len(syllables) + 7
+		}
+		return b.String()
+	}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	records := make([]*searchRecord, names)
+	for i := range records {
+		// Two to four words out of some 8,000, as titles have.
+		name := word(i*31%8000) + " " + word(i*17%8000)
+		for extra := range i % 3 {
+			name += " " + word((i*13+extra*101)%8000)
+		}
+		records[i] = &searchRecord{key: int64(core.MovieKey(int64(i + 1))), pop: float64(i % 1000), votes: i % 5000, year: 1950 + i%75, names: []string{name}}
+	}
+	ix := buildTitleSnapshot(records, true)
+	records = nil
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	perName := float64(after.HeapAlloc-before.HeapAlloc) / names
+	t.Logf("index of %d translated names: %.0f bytes a name kept", names, perName)
+	if len(ix.keys) != names {
+		t.Fatal(len(ix.keys))
+	}
+	runtime.KeepAlive(ix)
 }
 
 // refusingCatalog is a catalogue whose TMDB refuses the key until answers is
@@ -445,9 +609,10 @@ func TestRefusedQueueWaitsInsteadOfAskingPerPageView(t *testing.T) {
 }
 
 // Text the leader stores changes the generation of the other nodes, which
-// drops the pages they cached, and their search finds the new name.
+// drops the pages they cached, and their search reads the new name.
 func TestStoredTextReachesTheOtherNodes(t *testing.T) {
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
 	leader, _ := textCatalog(t, "pl-PL")
 	seedTextMovies(t, leader, 20)
 	other, err := New(leader.db, nil, config.Catalog{Language: "en-GB", Region: "GB"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
@@ -455,28 +620,41 @@ func TestStoredTextReachesTheOtherNodes(t *testing.T) {
 		t.Fatal(err)
 	}
 	other.SetViewerLanguages(func(context.Context) []string { return []string{"pl-PL"} })
+	other.SetViewerLanguage(func(context.Context) string { return "pl-PL" })
 	hub := clusterbus.NewHub()
 	leader.SetTitleTextBus(hub.Node("leader"))
 	defer leader.SetTitleTextBus(nil)
-	followed := make(chan struct{}, 1)
-	other.titleText.followed = func() { followed <- struct{}{} }
 	other.SetTitleTextBus(hub.Node("other"))
 	defer other.SetTitleTextBus(nil)
-
+	find := func() int {
+		return len(other.translatedSearchRoots(ctx, parseSearchQuery("Zażółć 20"), true, true, 10))
+	}
 	// The other node has searched before: it holds an index without the name.
-	if roots, err := other.translatedSearchRoots(ctx, parseSearchQuery("Zażółć 20"), true, true, 10); err != nil || len(roots) != 0 {
-		t.Fatal(len(roots), err)
+	other.awaitTranslatedNames(ctx)
+	namesRead(other)
+	if n := find(); n != 0 {
+		t.Fatal(n)
 	}
 	gen := other.TitleTextGeneration()
 	if err := leader.fetchTitleText(ctx, titleTextJob{key: core.MovieKey(20)}); err != nil {
 		t.Fatal(err)
 	}
-	<-followed
+	for other.titleText.bus.Applied() == 0 {
+		if ctx.Err() != nil {
+			t.Fatal("the other node never heard of the stored text")
+		}
+		runtime.Gosched()
+	}
 	if other.TitleTextGeneration() == gen {
 		t.Fatal("the other node kept its generation, and with it its cached pages")
 	}
-	if roots, err := other.translatedSearchRoots(ctx, parseSearchQuery("Zażółć 20"), true, true, 10); err != nil || len(roots) != 1 {
-		t.Fatalf("the other node's search finds %d, %v", len(roots), err)
+	// Its next search starts the read of the names.
+	find()
+	if read := namesRead(other); read != nil {
+		<-read
+	}
+	if n := find(); n != 1 {
+		t.Fatalf("the other node's search finds %d", n)
 	}
 	if got := other.LocalizeTitles(ctx, "pl-PL", []core.Title{{Key: core.MovieKey(20), Type: core.TypeMovie, Title: "Film 20"}}); got[0].Title != "Zażółć 20" {
 		t.Fatalf("the other node shows %q", got[0].Title)
