@@ -26,12 +26,17 @@ import (
 //     time: members of collections and local files first, then the most
 //     popular. Seasons and episodes come only on demand, a season a request.
 //
+// The two share one limit on a node: together they start at most four
+// requests a second there. The fill also rests while somebody is watching,
+// as the first sync of a library does.
+//
 // A request that fails (a key TMDB refuses, its limit, no network) rests both:
 // a minute, then twice as long after each further failure, up to an hour.
 // Nothing is asked or queued meanwhile.
 const (
 	titleTextQueue    = 512
-	titleTextGap      = 250 * time.Millisecond // at most four requests a second
+	titleTextGap      = 250 * time.Millisecond // at most four requests a second, the fill and the queue together
+	titleTextQuiet    = 5 * time.Minute        // the fill looks again this long after it saw somebody watching
 	titleTextPopular  = 5000                   // films and shows fetched ahead per language
 	titleTextPass     = 200
 	titleTextStore    = 50
@@ -61,6 +66,8 @@ type titleTextState struct {
 	pending   map[titleTextJob]bool
 	failures  int       // requests that failed in a row
 	restUntil time.Time // nothing is asked or queued before
+	next      time.Time // when the next request may start
+	watched   atomic.Pointer[func() bool]
 
 	bus      *clusterbus.Invalidator // SetTitleTextBus
 	followed func()                  // tests only: another node's change was applied
@@ -85,6 +92,41 @@ func (c *Catalog) WakeTitleTexts() {
 	case c.titleText.wake <- struct{}{}:
 	default:
 	}
+}
+
+// SetTitleTextYield names the question the fill asks before each request:
+// is somebody watching? While the answer is yes it asks TMDB for nothing.
+func (c *Catalog) SetTitleTextYield(watched func() bool) {
+	c.titleText.watched.Store(&watched)
+}
+
+// titleTextHold is how long the fill has to wait before its next request:
+// while somebody watches, and for the rest after a failure.
+func (c *Catalog) titleTextHold() time.Duration {
+	if fn := c.titleText.watched.Load(); fn != nil && *fn != nil && (*fn)() {
+		return titleTextQuiet
+	}
+	return c.titleTextRest()
+}
+
+// reserve takes the next request slot and returns how long its request
+// waits for it. Slots are gap apart, whoever takes them.
+func (s *titleTextState) reserve(now time.Time, gap time.Duration) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	at := now
+	if s.next.After(at) {
+		at = s.next
+	}
+	s.next = at.Add(gap)
+	return at.Sub(now)
+}
+
+// titleTextTurn waits for the slot of the next request, the fill's or the
+// queue's.
+func (c *Catalog) titleTextTurn(ctx context.Context) bool {
+	wait := c.titleText.reserve(time.Now(), c.titleTextPause())
+	return wait <= 0 || sleepCtx(ctx, wait)
 }
 
 // titleTextRefused notes a failed request and starts the rest after it.
@@ -195,7 +237,7 @@ func (c *Catalog) RunTitleTexts(ctx context.Context) {
 }
 
 // titleTextStep fetches one queued job and returns how long the queue waits
-// before the next: the gap between requests, or the rest after a failure.
+// before the next: the rest after a failure, else nothing.
 func (c *Catalog) titleTextStep(ctx context.Context, job titleTextJob) time.Duration {
 	s := &c.titleText
 	err := c.fetchTitleText(ctx, job)
@@ -205,7 +247,7 @@ func (c *Catalog) titleTextStep(ctx context.Context, job titleTextJob) time.Dura
 	if err != nil && ctx.Err() == nil {
 		c.log.Debug("catalog: viewer language text", "key", int64(job.key), "err", err)
 	}
-	return max(c.titleTextPause(), c.titleTextRest())
+	return c.titleTextRest()
 }
 
 func (c *Catalog) titleTextPause() time.Duration {
@@ -237,25 +279,33 @@ func (c *Catalog) titleTextBackfillWait(ctx context.Context) time.Duration {
 	case c.syncing.Load():
 		return titleTextRetry
 	}
-	if rest := c.titleTextRest(); rest > 0 {
-		return rest
+	if hold := c.titleTextHold(); hold > 0 {
+		return hold
 	}
 	fetched, err := c.backfillTitleTexts(ctx)
-	switch {
-	case err != nil && ctx.Err() == nil:
+	held := errors.Is(err, errTitleTextHeld)
+	if err != nil && !held && ctx.Err() == nil {
 		// A failed request began a rest; a failed write is tried again soon.
 		wait := max(c.titleTextRest(), titleTextRetry)
 		c.log.Warn("catalog: titles in viewers' languages", "fetched", fetched, "retry_in", wait, "err", err)
 		return wait
-	case fetched > 0:
+	}
+	if fetched > 0 {
 		c.log.Info("catalog: titles in viewers' languages", "fetched", fetched)
+	}
+	switch {
+	case held:
+		// Somebody began to watch, or the queue was refused.
+		return max(c.titleTextHold(), titleTextRetry)
+	case fetched > 0:
 		return 0
 	}
 	return titleTextIdle
 }
 
 // backfillTitleTexts fetches one bounded pass and reports how many titles it
-// asked TMDB for. Zero means nothing is left.
+// asked TMDB for. Zero means nothing is left. It stops with errTitleTextHeld
+// when it has to wait (titleTextHold), having stored what it fetched.
 func (c *Catalog) backfillTitleTexts(ctx context.Context) (int, error) {
 	fetched := 0
 	for _, language := range c.viewerLanguages(ctx) {
@@ -268,8 +318,8 @@ func (c *Catalog) backfillTitleTexts(ctx context.Context) (int, error) {
 			var rows []titleTextRow
 			var stop error
 			for _, key := range batch {
-				if c.titleTextRest() > 0 {
-					stop = errTitleTextRests // the queue was refused meanwhile
+				if c.titleTextHold() > 0 {
+					stop = errTitleTextHeld
 					break
 				}
 				got, err := c.readTitleText(ctx, titleTextJob{key: key})
@@ -279,12 +329,12 @@ func (c *Catalog) backfillTitleTexts(ctx context.Context) (int, error) {
 				}
 				rows = append(rows, got...)
 				fetched++
-				if !sleepCtx(ctx, c.titleTextPause()) {
-					break
-				}
 			}
-			if err := errors.Join(stop, c.storeTitleTexts(ctx, rows), ctx.Err()); err != nil {
+			if err := errors.Join(c.storeTitleTexts(ctx, rows), ctx.Err()); err != nil {
 				return fetched, err
+			}
+			if stop != nil {
+				return fetched, stop
 			}
 		}
 	}
@@ -338,7 +388,7 @@ func (c *Catalog) missingTitleTexts(ctx context.Context, language string, limit 
 	return out[:min(len(out), limit)], nil
 }
 
-var errTitleTextRests = errors.New("resting after a failed request")
+var errTitleTextHeld = errors.New("the fill waits")
 
 type seasonTextSource interface {
 	SeasonDetailsInLanguage(ctx context.Context, tvID int64, season int, language string) (*tmdb.SeasonDetails, error)
@@ -368,6 +418,9 @@ func (c *Catalog) readTitleText(ctx context.Context, job titleTextJob) ([]titleT
 func (c *Catalog) requestTitleText(ctx context.Context, job titleTextJob) ([]titleTextRow, error) {
 	if !c.TMDBConfigured() {
 		return nil, tmdb.ErrNoKey
+	}
+	if !c.titleTextTurn(ctx) {
+		return nil, ctx.Err()
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
