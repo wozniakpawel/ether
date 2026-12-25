@@ -53,6 +53,8 @@ type titleTextState struct {
 	wake    chan struct{}
 	mu      sync.Mutex
 	pending map[titleTextJob]bool
+
+	names translatedNames // title_text_search.go
 }
 
 func (s *titleTextState) init() {
@@ -324,46 +326,22 @@ func (c *Catalog) readSeasonText(ctx context.Context, job titleTextJob) ([]title
 	return rows, nil
 }
 
-// storeTitleTexts writes fetched text and makes the translated name of a film
-// or show searchable beside its other names.
+// storeTitleTexts writes fetched text. Search reads the names from here
+// (title_text_search.go); catalog_alt_titles is left as TMDB filled it.
 func (c *Catalog) storeTitleTexts(ctx context.Context, rows []titleTextRow) error {
 	if len(rows) == 0 {
 		return nil
 	}
 	var changed bool
-	var names int64
 	err := c.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		var err error
-		names = 0
-		if changed, err = writeTitleTexts(ctx, tx, rows, c.now().Unix()); err != nil {
-			return err
-		}
-		for _, row := range rows {
-			if kind := row.key.Kind(); row.Title == "" || (kind != core.KindMovie && kind != core.KindShow) {
-				continue
-			}
-			result, err := tx.ExecContext(ctx, `INSERT INTO catalog_alt_titles(key,title)
-				SELECT key,CAST(? AS TEXT) FROM catalog_titles WHERE key=? AND title<>? AND original_title<>?
-				ON CONFLICT(key,title) DO NOTHING`, row.Title, int64(row.key), row.Title, row.Title)
-			if err != nil {
-				return err
-			}
-			n, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
-			names += n
-		}
-		return nil
+		changed, err = writeTitleTexts(ctx, tx, rows, c.now().Unix())
+		return err
 	})
-	if err != nil {
+	if err != nil || !changed {
 		return err
 	}
-	if names > 0 {
-		c.writeGen.Add(1) // the search index reads the new names
-	}
-	if changed {
-		c.titleText.gen.Add(1)
-	}
+	c.titleText.gen.Add(1)
+	c.noteTranslatedNames(ctx, rows)
 	return nil
 }
