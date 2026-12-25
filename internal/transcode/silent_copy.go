@@ -2,7 +2,6 @@ package transcode
 
 import (
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -49,45 +48,12 @@ func (s *Session) reportSilentCopy() {
 		!r.copyInput.delivered(r.spec.Info, s.m.opts.segmentPadLimit) {
 		return
 	}
-	s.failCopyLocked(r, errSilentCopy, "copy published no segment; changing source")
-}
-
-// failCopyLocked reports the input of a copy that ffmpeg is still running.
-// The run is replaced, not failed, so nothing else would log what ffmpeg said.
-func (s *Session) failCopyLocked(r *run, cause error, msg string) {
-	s.failErr = cause
+	s.failErr = errSilentCopy
+	// The run is replaced, not failed, so nothing else would log what ffmpeg said.
 	stderr := ""
 	if r.stderr != nil {
 		stderr = tail(logredact.Source(r.stderr.String()), 1500)
 	}
-	s.log.Warn(msg, "run", r.seq, "segment", r.startSeg, "stderr", stderr)
+	s.log.Warn("copy published no segment; changing source", "run", r.seq, "segment", r.startSeg, "stderr", stderr)
 	s.notifyInputFailureLocked(r)
-}
-
-var errRejectedCopy = errors.New("ffmpeg could not convert the video packets for this player")
-
-// rejectedCopyPackets is how many refused video packets end a copy that has
-// published nothing: about one second of film. A few can be a damaged opening.
-const rejectedCopyPackets = 24
-
-// rejectedVideoPacket reports ffmpeg's line for one video packet that a
-// bitstream filter refused. ffmpeg drops the packet and keeps running.
-func rejectedVideoPacket(line string) bool {
-	return strings.Contains(line, "[vost#") && strings.Contains(line, "Error applying bitstream filters to a packet")
-}
-
-// reportRejectedCopyLocked moves the play to another source while ffmpeg is
-// still running, when its bitstream filter refuses the video packets and no
-// segment was published. The file causes this, so playback also remembers not
-// to open the release again. H.264 copies are encoded instead (recoverCopyLocked).
-func (s *Session) reportRejectedCopyLocked(r *run) {
-	if r.rejectedPackets.Load() < rejectedCopyPackets || s.cur != r ||
-		s.closed || s.liveInput || s.inputFailed || r.finished || r.stopped || r.stalled ||
-		r.produced > 0 || !r.spec.Decision.VideoCopy {
-		return
-	}
-	if v := r.spec.Info.Video(); v == nil || v.Codec != "hevc" {
-		return
-	}
-	s.failCopyLocked(r, &core.PlaybackFileError{Cause: errRejectedCopy}, "copy rejects its video packets; changing source")
 }
