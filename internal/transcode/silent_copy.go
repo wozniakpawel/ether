@@ -94,11 +94,14 @@ func (s *Session) reportRejectedCopyLocked(r *run) {
 	}
 	if r.spec.stripsWithDoviRPU() {
 		s.stripDVUnits = true
-		s.log.Warn("dovi_rpu rejects the video packets; stripping Dolby Vision with filter_units", "run", r.seq, "segment", r.startSeg, "stderr", r.stderrTail())
-		if err := s.startRunForLocked(r.startSeg, r.spec.BigProbe, "Dolby Vision strip fallback"); err != nil {
-			s.failErr = err
+		s.log.Warn("copy rejects its video packets; stripping Dolby Vision with filter_units", "run", r.seq, "segment", r.startSeg, "stderr", r.stderrTail())
+		err := s.startRunForLocked(r.startSeg, r.spec.BigProbe, "Dolby Vision strip fallback")
+		if err == nil || errors.Is(err, errStartInterrupted) || errors.Is(err, errStartSuperseded) {
+			return
 		}
-		return
+		// The refused run is already stopped. Without a source change the
+		// waiting request would only see the start error.
+		s.log.Warn("could not start the Dolby Vision strip fallback", "segment", r.startSeg, "err", err)
 	}
 	s.failCopyLocked(r, &core.PlaybackFileError{Cause: errRejectedCopy}, "copy rejects its video packets; changing source")
 }
@@ -107,7 +110,9 @@ func (s *Session) reportRejectedCopyLocked(r *run) {
 // and may be tried once more with filter_units. Only dovi_rpu removes the
 // Dolby Vision configuration record. FFmpeg's Matroska muxer writes that
 // record whenever it is present, so a Matroska copy changes source instead.
+// hevc_metadata reads every NAL as dovi_rpu does, so a copy that rebuilds its
+// parameter sets with it would be refused again.
 func (s runSpec) stripsWithDoviRPU() bool {
 	return s.Decision.VideoCopy && s.Decision.StripDolbyVision && !s.StripDVUnits &&
-		s.Decision.Container != ContainerMatroska
+		s.Decision.Container != ContainerMatroska && s.rebuildParameterSets() != "hevc_metadata"
 }

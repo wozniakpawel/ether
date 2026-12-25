@@ -245,6 +245,10 @@ func TestOnlyADoviRPUCopyFallsBackToFilterUnits(t *testing.T) {
 		{name: "MPEG-TS", want: true},
 		{name: "fMP4", set: func(s *runSpec) { s.Decision.Container = ContainerFMP4 }, want: true},
 		{name: "Matroska", set: func(s *runSpec) { s.Decision.Container = ContainerMatroska }},
+		{name: "fMP4 that rebuilds its sets with hevc_metadata", set: func(s *runSpec) {
+			s.Decision.Container = ContainerFMP4
+			s.Info = core.MediaInfo{Streams: []core.StreamInfo{{Index: 0, Type: "video", Codec: "hevc", InBandParameterSets: true}}}
+		}},
 		{name: "already filter_units", set: func(s *runSpec) { s.StripDVUnits = true }},
 		{name: "Dolby Vision kept", set: func(s *runSpec) { s.Decision.StripDolbyVision = false }},
 		{name: "encode", set: func(s *runSpec) { s.Decision.VideoCopy = false }},
