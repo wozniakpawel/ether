@@ -24,7 +24,11 @@ type PlayingSubtitleSession struct {
 	// AwaitPublication, when set, must return nil before a startup track is
 	// published. A worker begun at Open waits here for StartStream to finish.
 	AwaitPublication func(context.Context) error
-	requireCurrent   bool
+	// AwaitAnswer, when set, returns nil once the play answer waits for the
+	// startup worker. Until then the worker's time is free: what it still
+	// expects can be in the answer without holding it.
+	AwaitAnswer    func(context.Context) error
+	requireCurrent bool
 }
 
 // CurrentSubtitleSession revalidates viewer/session policy and gets the current
@@ -104,6 +108,7 @@ func (b *Broker) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 	var s brokerSession
 	if live != nil && !live.live && !live.queued && !live.manualSubtitle && live.format != "" &&
 		live.public.ViewerID == a.Viewer.ID && live.public.Device.ID == a.Device.ID && live.public.Protocol == a.Protocol {
+		live.startupTextAllowed = frontend.StartupSubtitleSelectionAllowed(ctx)
 		s = *live
 	}
 	b.mu.Unlock()
@@ -196,6 +201,59 @@ func (b *Broker) PreferredSubtitleAtStart(ctx context.Context, a frontend.Sessio
 	track, ok := b.advertiseStartupSubtitle(ctx, &s, revision)
 	b.logStartupWait(a, waitStarted, early != nil, startupWaitOutcome(ok))
 	return track, ok
+}
+
+// OfferedSubtitlesAtStart lists the provider subtitles on the session's current
+// source. The play response adds those its plan lacks, never as the default.
+func (b *Broker) OfferedSubtitlesAtStart(ctx context.Context, a frontend.SessionAccess, id, revision string) []core.StreamInfo {
+	if ctx.Err() != nil || a.Viewer == nil || a.Device.ID == "" || revision == "" || b.deps.OpenSubtitle == nil {
+		return nil
+	}
+	b.mu.Lock()
+	live, playID := b.sessions[id], ""
+	if live != nil && !live.live && !live.queued && !live.manualSubtitle && live.format != "" &&
+		live.public.ViewerID == a.Viewer.ID && live.public.Device.ID == a.Device.ID && live.public.Protocol == a.Protocol {
+		playID = live.playID
+	}
+	b.mu.Unlock()
+	if playID == "" {
+		return nil
+	}
+	ps, ok := b.deps.Playback.Session(playID)
+	if !ok || ps == nil || core.SourceRevision(ps) != revision {
+		return nil
+	}
+	var offers []core.StreamInfo
+	for _, st := range ps.Info.Streams {
+		if st.Type != "subtitle" || !st.External || !strings.HasPrefix(st.ExternalURL, subtitles.URLPrefix) {
+			continue
+		}
+		offer := copyStream(st)
+		offer.ExternalURL, offer.Default = "", false
+		offers = append(offers, offer)
+	}
+	return offers
+}
+
+var _ frontend.StartupSubtitleLister = (*Broker)(nil)
+
+// StartListedSubtitle begins the fetch of an offer that is listed in another
+// language than the viewer's first one, so that the next play has the file. It
+// follows the checks of the first language's track: the app takes a subtitle
+// file beside the video, the play's delivery allows one, and none is burned in.
+func (b *Broker) StartListedSubtitle(start PlayingSubtitleSession, id string) bool {
+	if !subtitles.IsPreparedTrack(id) {
+		return false
+	}
+	b.mu.Lock()
+	live := b.sessions[start.ID]
+	fetch := live != nil && live.playID == start.SourceID && !live.manualSubtitle && live.startupTextAllowed &&
+		!live.decision.BurnSubtitles && acceptsPreparedSubtitle(live.caps)
+	b.mu.Unlock()
+	if fetch {
+		b.startPreparedSubtitle(start.SourceID, start.SourceRevision, id)
+	}
+	return fetch
 }
 
 type startupSubtitle struct {
@@ -362,7 +420,8 @@ func (b *Broker) startSubtitleWork(s *brokerSession, access frontend.SessionAcce
 				}
 				if early != nil {
 					snapshot.OnStartSearch = func(began time.Time) { early.searching.Store(&began) }
-					snapshot.AwaitPublication = early.awaitPublication(b)
+					snapshot.AwaitPublication = early.awaitGate(b, "track_ready")
+					snapshot.AwaitAnswer = early.awaitGate(b, "answer_pending")
 				}
 			}
 			b.deps.OnActualPlaying(ctx, b, snapshot)

@@ -97,12 +97,13 @@ func (b *Broker) StartPreferredSubtitle(ctx context.Context, a frontend.SessionA
 	return true
 }
 
-// awaitPublication holds a found track until the wait point opens the gate.
+// awaitGate holds the worker until the wait point opens the gate: with a found
+// track, or with something that may still come while the stream starts.
 // A parked worker does no I/O, so it gives its worker slot back meanwhile:
 // other sessions' workers start as they did before early starts existed.
-func (e *earlyStartupSubtitle) awaitPublication(b *Broker) func(context.Context) error {
+func (e *earlyStartupSubtitle) awaitGate(b *Broker, outcome string) func(context.Context) error {
 	return func(ctx context.Context) error {
-		e.finished(b, "track_ready")
+		e.finished(b, outcome)
 		select {
 		case <-e.gate:
 			return nil

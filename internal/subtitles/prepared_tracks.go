@@ -19,6 +19,9 @@ type preparedSourceLifetimeKey struct{}
 const preparedTrackRetryDelay = 15 * time.Second
 const preparedTrackFetchTimeout = 15 * time.Second
 
+// preparedSearchSlots is how many searches PrepareTracks runs at once.
+const preparedSearchSlots = 4
+
 // PreparedTrackSource identifies a concrete copy, including the file revision
 // when it has already opened. Neither field is a client-supplied URL.
 type PreparedTrackSource struct {
@@ -147,6 +150,31 @@ func (s *Service) PrepareTracks(ctx context.Context, start func(func(context.Con
 	return tracks
 }
 
+// PreparedSearchOutcome says why PrepareTracks has no offer in lang.
+func (s *Service) PreparedSearchOutcome(p AutomaticPlayback, src PreparedTrackSource, lang string) string {
+	if s == nil || !s.Enabled() {
+		return "no_provider"
+	}
+	if src.ReleaseID == "" && src.Revision == "" {
+		return "unknown_copy"
+	}
+	key := s.preparedLookupKey(p, src, lang)
+	t := &s.prepared
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	switch lookup := t.lookups[key]; {
+	case lookup == nil && t.workers >= preparedSearchSlots:
+		return "search_slots_full"
+	case lookup == nil:
+		return "not_searched"
+	case lookup.until.IsZero():
+		return "search_still_running"
+	case !lookup.settled:
+		return "search_failed"
+	}
+	return "no_match_at_start"
+}
+
 const (
 	startupSearchTime  = 2 * time.Second
 	startupLongestWait = 5500 * time.Millisecond
@@ -271,7 +299,7 @@ func (s *Service) prepareTrackLookup(start func(func(context.Context)) bool, bud
 		t.mu.Unlock()
 		return lookup
 	}
-	if t.workers >= 4 {
+	if t.workers >= preparedSearchSlots {
 		t.mu.Unlock()
 		return nil
 	}

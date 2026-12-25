@@ -12,6 +12,12 @@ type StartupSubtitleReader interface {
 	PreferredSubtitleAtStart(ctx context.Context, access SessionAccess, sessionID, sourceRevision string) (StreamInfo, bool)
 }
 
+// StartupSubtitleLister lists the subtitles in the viewer's other languages
+// that were on the source when the play response left. None is the default.
+type StartupSubtitleLister interface {
+	OfferedSubtitlesAtStart(ctx context.Context, access SessionAccess, sessionID, sourceRevision string) []StreamInfo
+}
+
 // StartupSubtitleStarter begins the startup subtitle lookup right after Open,
 // beside the stream start. It publishes nothing until the same request reaches
 // PreferredSubtitleAtStart; if the request ends first, the work is abandoned.
@@ -77,6 +83,13 @@ func AddStartupSubtitle(ctx context.Context, sessions Sessions, access SessionAc
 		return
 	}
 	track, ok := reader.PreferredSubtitleAtStart(ctx, access, sessionID, plan.ETag)
+	if lister, lists := sessions.(StartupSubtitleLister); lists {
+		for _, offer := range lister.OfferedSubtitlesAtStart(ctx, access, sessionID, plan.ETag) {
+			if !slices.ContainsFunc(plan.Media.Streams, func(st StreamInfo) bool { return st.Index == offer.Index }) {
+				plan.Media.Streams = append(slices.Clone(plan.Media.Streams), offer)
+			}
+		}
+	}
 	if !ok {
 		return
 	}

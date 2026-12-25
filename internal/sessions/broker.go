@@ -228,6 +228,7 @@ type brokerSession struct {
 	startupSubtitle       *startupSubtitle
 	startupSubtitleID     string
 	startupMissed         bool // the play answer left before its startup track
+	startupTextAllowed    bool // the play answer's delivery takes a subtitle file beside the video
 	startupEarly          *earlyStartupSubtitle
 	autoSubtitleCancel    context.CancelFunc
 	distributed, restored bool

@@ -92,12 +92,16 @@ func withFreeBox(body []byte, size int) []byte {
 // newUnhurriedClient is a Jellyfin app whose play answer has no limit of its
 // own (see unhurriedBroker). An answer that waits for something the test holds
 // back then ends as a timeout in the log, however fast the machine is.
-func newUnhurriedClient(ctx context.Context, t *testing.T, a *App, viewer *core.Viewer) mountedClient {
+func newUnhurriedClient(ctx context.Context, t *testing.T, a *App, viewer *core.Viewer, wrap ...func(unhurriedBroker) frontend.Sessions) mountedClient {
 	t.Helper()
+	var broker frontend.Sessions = unhurriedBroker{a.frontends.broker}
+	if len(wrap) != 0 {
+		broker = wrap[0](unhurriedBroker{a.frontends.broker})
+	}
 	caps := core.ClientCaps{ClientID: "device", Product: "offline", Containers: []string{"mp4"}, VideoCodecs: []string{"h264"}, AudioCodecs: []string{"aac"}, SubtitleCodecs: []string{"srt", "mov_text"}}
 	inst, err := (mediabrowser.Jellyfin{MachineID: "test"}).Mount(ctx, frontend.Host{
 		Identity: frontendtest.Identity{ResolveFunc: func(context.Context, string) (*core.Viewer, error) { return viewer, nil }},
-		Sessions: sessions.BindSurface(unhurriedBroker{a.frontends.broker}, "jellyfin"),
+		Sessions: sessions.BindSurface(broker, "jellyfin"),
 		Capabilities: frontendtest.Capabilities{BuildFunc: func(context.Context, frontend.CapabilityRequest) (frontend.CapabilityResult, error) {
 			return frontend.CapabilityResult{Client: caps}, nil
 		}},
@@ -119,6 +123,16 @@ type playAnswer struct {
 
 func readPlayAnswer(t *testing.T, body string) playAnswer {
 	t.Helper()
+	sources := readSources(t, body)
+	if len(sources) != 1 {
+		t.Fatalf("play answer with %d sources: %s", len(sources), body)
+	}
+	return sources[0]
+}
+
+// readSources reads every copy a play answer or a title's page lists.
+func readSources(t *testing.T, body string) []playAnswer {
+	t.Helper()
 	var doc struct {
 		PlaySessionId string
 		MediaSources  []struct {
@@ -130,27 +144,30 @@ func readPlayAnswer(t *testing.T, body string) playAnswer {
 			}
 		}
 	}
-	if err := json.Unmarshal([]byte(body), &doc); err != nil || len(doc.MediaSources) != 1 {
+	if err := json.Unmarshal([]byte(body), &doc); err != nil {
 		t.Fatalf("play answer: %v %s", err, body)
 	}
-	src := doc.MediaSources[0]
-	out := playAnswer{play: doc.PlaySessionId, external: map[string]string{}}
-	for _, st := range src.MediaStreams {
-		if st.Type != "Subtitle" {
-			continue
+	var sources []playAnswer
+	for _, src := range doc.MediaSources {
+		out := playAnswer{play: doc.PlaySessionId, external: map[string]string{}}
+		for _, st := range src.MediaStreams {
+			if st.Type != "Subtitle" {
+				continue
+			}
+			language := st.Language
+			if len(language) > 2 {
+				language = map[string]string{"dut": "nl", "nld": "nl", "ger": "de", "deu": "de", "pol": "pl", "eng": "en", "spa": "es"}[language]
+			}
+			if st.IsExternal {
+				out.external[language] = st.DeliveryUrl
+			}
+			if src.DefaultSubtitleStreamIndex != nil && *src.DefaultSubtitleStreamIndex == st.Index {
+				out.selected = language
+			}
 		}
-		language := st.Language
-		if len(language) > 2 {
-			language = map[string]string{"dut": "nl", "nld": "nl", "ger": "de", "deu": "de", "pol": "pl", "eng": "en", "spa": "es"}[language]
-		}
-		if st.IsExternal {
-			out.external[language] = st.DeliveryUrl
-		}
-		if src.DefaultSubtitleStreamIndex != nil && *src.DefaultSubtitleStreamIndex == st.Index {
-			out.selected = language
-		}
+		sources = append(sources, out)
 	}
-	return out
+	return sources
 }
 
 func (c mountedClient) play(item core.RatingKey, body string) playAnswer {

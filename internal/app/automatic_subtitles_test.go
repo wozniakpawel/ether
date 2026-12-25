@@ -765,8 +765,10 @@ func assertFirstPlaybackInfoSubtitle(ctx context.Context, t *testing.T, b *sessi
 		if cues.Code != http.StatusOK || !strings.Contains(cues.Body.String(), "Automatische ondertiteling") {
 			t.Fatalf("first sidecar URL = %d %s", cues.Code, cues.Body)
 		}
-		if searches.Load() != 1 || downloads.Load() != 1 {
-			t.Fatalf("first list used %d searches and %d downloads", searches.Load(), downloads.Load())
+		// The second language is searched beside the first, and fetched when
+		// it is found by the time the answer leaves.
+		if s, d := searches.Load(), downloads.Load(); s < 1 || s > 2 || d < 1 || d > 2 {
+			t.Fatalf("first list used %d searches and %d downloads", s, d)
 		}
 		access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: protocol}
 		if err := b.Report(ctx, access, info.PlaySessionId, frontend.Timeline{State: "playing", Position: time.Second, SubtitleStreamIndex: &track.Index}); err != nil {

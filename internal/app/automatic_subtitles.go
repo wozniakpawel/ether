@@ -165,7 +165,9 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 			selectionUnavailable = "frontend_not_mounted"
 		}
 	}
-	target := subtitles.AutomaticTarget{Current: current, Attach: func(ctx context.Context, expected subtitles.AutomaticPlayback, track core.StreamInfo) error {
+	// listed marks a track in another language than the one the start looks
+	// for: it is added to the list, and is never the start's track.
+	attachTrack := func(ctx context.Context, expected subtitles.AutomaticPlayback, track core.StreamInfo, listed bool) error {
 		// A worker begun at Open holds a found track until the stream has
 		// started; every check below then runs as if it had started here.
 		if atStart && start.AwaitPublication != nil {
@@ -182,6 +184,9 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		latest, err := current(ctx)
 		if err != nil {
 			return err
+		}
+		if listed {
+			latest = everyStartLanguage(latest)
 		}
 		if latest.Release != expected.Release || latest.Preferences != expected.Preferences || !slices.Equal(latest.Languages, expected.Languages) || !slices.Contains(subtitles.NeededAutomaticLanguages(latest), track.Language) {
 			return core.ErrSourceChanged
@@ -229,7 +234,7 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		if err != nil {
 			return err
 		}
-		if atStart {
+		if atStart && !listed {
 			start.OnStartTrack(track)
 		}
 		if !isTranslation && !prepared {
@@ -237,6 +242,9 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		}
 		a.log.Info("automatic subtitle attached", "viewer", start.Access.Viewer.ID, "key", start.Item, "protocol", start.Access.Protocol, "stream", track.Index, "selection", selection)
 		return nil
+	}
+	target := subtitles.AutomaticTarget{Current: current, Attach: func(ctx context.Context, expected subtitles.AutomaticPlayback, track core.StreamInfo) error {
+		return attachTrack(ctx, expected, track, false)
 	}, Source: automaticSubtitleSource(lease),
 		PreparedSource: subtitles.PreparedTrackSource{ReleaseID: lease.Session.Source.ReleaseID(), Revision: start.SourceRevision, Size: lease.Session.Source.Size()},
 	}
@@ -254,6 +262,10 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		}
 		if track.Default {
 			a.subtitles.StartPreparedTrack(ctx, a.preparedSubtitleWorker(lease.Context), budget, p.Viewer, p.Title.Key, start.SourceID, target.PreparedSource, track.ExternalURL)
+		} else if start.Access.Protocol != "plex" && !isPrimarySubtitleLanguage(p, track.Language) {
+			// The app read its track list when the play started, so nobody
+			// opens this offer. Fetch the file: the next play lists it.
+			b.StartListedSubtitle(start, track.ExternalURL)
 		}
 		return nil
 	}
@@ -263,11 +275,7 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 			return
 		}
 		p.Searching = start.OnStartSearch
-		tracks := a.subtitles.PrepareTracks(ctx, a.background.Start, budget, p, target.PreparedSource, time.Now().Add(45*time.Second))
-		if len(tracks) != 0 && a.subtitles.CanSelectPreparedTrack(ctx, budget, p.Viewer, p.Title.Key, start.SourceID, target.PreparedSource, tracks[0].ExternalURL) {
-			tracks[0].Default = a.cfg.Read().OpenSubtitles.AutomaticPreferred
-			_ = target.Attach(ctx, p, tracks[0])
-		}
+		a.subtitlesAtStart(ctx, b, budget, start, p, target, attachTrack)
 		return
 	}
 	var missing []string
@@ -313,6 +321,128 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 	if err == nil && a.cfg.Read().Subtitles.TranslateMissing {
 		_ = target.Attach(ctx, p, st)
 	}
+}
+
+// everyStartLanguage lifts the start's limit to the viewer's first language.
+// Only the mode in which the start looks for subtitles at all has more.
+func everyStartLanguage(p subtitles.AutomaticPlayback) subtitles.AutomaticPlayback {
+	p.AtStart = p.Preferences.Mode != "always"
+	p.Searching = nil
+	return p
+}
+
+// subtitlesAtStart looks for the subtitles of a play answer. The answer waits
+// for the viewer's first language only, as it always did: it leaves when that
+// look-up is done, and at once when there is nothing to look up for it. The
+// other wanted languages are searched beside it, because the app reads its
+// tracks from the answer. Those that are found by the time the answer asks are
+// listed in it. The others are fetched once the play has begun, and the next
+// play lists them.
+func (a *App) subtitlesAtStart(ctx context.Context, b *sessions.Broker, budget *subtitles.AutomaticBudget, start sessions.PlayingSubtitleSession, p subtitles.AutomaticPlayback, target subtitles.AutomaticTarget, attach func(context.Context, subtitles.AutomaticPlayback, core.StreamInfo, bool) error) {
+	src := target.PreparedSource
+	offers := func(p subtitles.AutomaticPlayback, until time.Time) []core.StreamInfo {
+		return a.subtitles.PrepareTracks(ctx, a.background.Start, budget, p, src, until)
+	}
+	every := everyStartLanguage(p)
+	first := subtitles.NeededAutomaticLanguages(p)
+	var others []string
+	for _, lang := range subtitles.NeededAutomaticLanguages(every) {
+		if !slices.Contains(first, lang) {
+			others = append(others, lang)
+		}
+	}
+	// Begin every search in the viewer's order: the slots are few.
+	if len(others) != 0 {
+		offers(every, time.Time{})
+	}
+	type found struct {
+		lang   string
+		tracks []core.StreamInfo
+	}
+	results := make(chan found, 1+len(others))
+	only := func(lang string) subtitles.AutomaticPlayback {
+		one := every
+		one.Languages = []string{lang}
+		return one
+	}
+	// list adds another language's offer to the source, once. It returns why
+	// the language is not listed, or "".
+	listed := map[string]bool{}
+	list := func(lang string, tracks []core.StreamInfo) string {
+		switch {
+		case listed[lang]:
+			return ""
+		case len(tracks) == 0:
+			return a.subtitles.PreparedSearchOutcome(p, src, lang)
+		case !a.subtitles.CanSelectPreparedTrack(ctx, budget, p.Viewer, p.Title.Key, start.SourceID, src, tracks[0].ExternalURL):
+			return "download_used_or_backoff"
+		}
+		track := tracks[0]
+		track.Default = false
+		if err := attach(ctx, p, track, true); err != nil {
+			return "play_changed"
+		}
+		listed[lang] = true
+		if a.cfg.Read().OpenSubtitles.AutomaticPreferred {
+			// Fetched now, so the next play lists the file without a provider.
+			b.StartListedSubtitle(start, track.ExternalURL)
+		}
+		return ""
+	}
+	if len(first) != 0 {
+		go func() { results <- found{first[0], offers(p, time.Now().Add(45*time.Second))} }()
+		for _, lang := range others {
+			go func() { results <- found{lang, offers(only(lang), time.Now().Add(45*time.Second))} }()
+		}
+	}
+	var tracks []core.StreamInfo
+	for settled := len(first) == 0; !settled; {
+		select {
+		case result := <-results:
+			if settled = result.lang == first[0]; settled {
+				tracks = result.tracks
+			} else {
+				// Found while the first language is still searched: the
+				// answer lists it also when that search outlasts its wait.
+				list(result.lang, result.tracks)
+			}
+		case <-ctx.Done():
+			return
+		}
+	}
+	// The first language is settled, so the answer leaves as soon as it asks.
+	// While the stream is still starting it does not, and what is found in that
+	// time costs the answer nothing.
+	expected := func(lang string) bool {
+		return !listed[lang] && a.subtitles.PreparedSearchOutcome(p, src, lang) == "search_still_running"
+	}
+	if start.AwaitAnswer != nil && slices.ContainsFunc(others, expected) {
+		if err := start.AwaitAnswer(ctx); err != nil {
+			return
+		}
+	}
+	// Now it lists the other languages that are there. No search is waited for.
+	for _, lang := range others {
+		if reason := list(lang, offers(only(lang), time.Time{})); reason != "" {
+			a.subtitles.LogAutomaticSkip(p, lang, reason)
+		}
+	}
+	if len(tracks) != 0 && a.subtitles.CanSelectPreparedTrack(ctx, budget, p.Viewer, p.Title.Key, start.SourceID, src, tracks[0].ExternalURL) {
+		tracks[0].Default = a.cfg.Read().OpenSubtitles.AutomaticPreferred
+		_ = target.Attach(ctx, p, tracks[0])
+	}
+}
+
+// isPrimarySubtitleLanguage reports whether lang is the language the viewer's
+// track is chosen in. The other preferred languages are only listed.
+func isPrimarySubtitleLanguage(p subtitles.AutomaticPlayback, lang string) bool {
+	primary := ""
+	if p.Remembered != nil {
+		primary = p.Remembered.Language
+	} else if i := slices.IndexFunc(p.Languages, func(lang string) bool { return langtag.Normalize(lang) != "" }); i >= 0 {
+		primary = p.Languages[i]
+	}
+	return langtag.MatchTier(primary, lang) > 0
 }
 
 // automaticSubtitleSource lets NapiProjekt read the leased file's

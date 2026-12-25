@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/trackprefs"
 )
 
 type preparedTrackTransport func(*http.Request) (*http.Response, error)
@@ -439,5 +441,55 @@ func TestPreparedSubtitleSlowSearchDelaysOnePlayOnce(t *testing.T) {
 	case <-lookup.done:
 		t.Fatal("second response waited for the search to end")
 	default:
+	}
+}
+
+// A wanted language that is not listed gets one log line with the reason.
+func TestAutomaticSkipReasons(t *testing.T) {
+	ctx := t.Context()
+	var log strings.Builder
+	f := newOSFake(t)
+	svc := New(Options{Config: config.OpenSubtitles{Enabled: true, APIKey: "k"}, CacheDir: t.TempDir(), BaseURL: f.srv.URL, Logger: slog.New(slog.NewTextHandler(&log, nil))})
+	budget := NewAutomaticBudget(store.OpenTest(t))
+	p, src := automaticFixture(), PreparedTrackSource{ReleaseID: "copy"}
+	off := New(Options{CacheDir: t.TempDir(), Logger: slog.New(slog.DiscardHandler)})
+	if got := off.PreparedSearchOutcome(p, src, "de"); got != "no_provider" {
+		t.Errorf("without a provider: %s", got)
+	}
+	if got := svc.PreparedSearchOutcome(p, PreparedTrackSource{}, "de"); got != "unknown_copy" {
+		t.Errorf("without a copy: %s", got)
+	}
+	if got := svc.PreparedSearchOutcome(p, src, "de"); got != "not_searched" {
+		t.Errorf("before a search: %s", got)
+	}
+	svc.prepared.mu.Lock()
+	svc.prepared.workers = preparedSearchSlots
+	svc.prepared.mu.Unlock()
+	if got := svc.PreparedSearchOutcome(p, src, "de"); got != "search_slots_full" {
+		t.Errorf("with every slot taken: %s", got)
+	}
+	svc.prepared.mu.Lock()
+	svc.prepared.workers = 0
+	svc.prepared.mu.Unlock()
+	release := make(chan struct{})
+	start := func(work func(context.Context)) bool {
+		go func() { <-release; work(ctx) }()
+		return true
+	}
+	svc.PrepareTracks(ctx, start, budget, p, src, time.Time{})
+	if got := svc.PreparedSearchOutcome(p, src, "de"); got != "search_still_running" {
+		t.Errorf("during a search: %s", got)
+	}
+	close(release)
+	svc.PrepareTracks(ctx, start, budget, p, src, time.Now().Add(time.Hour))
+	p.Languages, p.Remembered = []string{"de", "pl"}, &trackprefs.Choice{Language: "de"}
+	if err := svc.RunAutomatic(ctx, budget, AutomaticTarget{
+		Current: func(context.Context) (AutomaticPlayback, error) { return p, nil },
+		Attach:  func(context.Context, AutomaticPlayback, core.StreamInfo) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), "language=pl reason=remembered_other_language") {
+		t.Errorf("no reason for Polish\n%s", log.String())
 	}
 }
