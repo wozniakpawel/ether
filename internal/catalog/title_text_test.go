@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -332,5 +333,104 @@ func TestSearchFindsAFilmByItsTranslatedTitle(t *testing.T) {
 	languages = nil
 	if roots, err := c.translatedSearchRoots(ctx, parseSearchQuery("Zażółć 20"), true, true, 10); err != nil || len(roots) != 0 {
 		t.Errorf("a language nobody reads still matches: %d found, %v", len(roots), err)
+	}
+}
+
+// refusingCatalog is a catalogue whose TMDB refuses the key until answers is
+// set, and whose clock the test moves.
+func refusingCatalog(t *testing.T) (c *Catalog, requests *atomic.Int64, answers *atomic.Bool, forward func(time.Duration)) {
+	t.Helper()
+	requests, answers = new(atomic.Int64), new(atomic.Bool)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if !answers.Load() {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		var id int64
+		fmt.Sscanf(r.URL.Path, "/movie/%d", &id)
+		fmt.Fprintf(w, `{"id":%d,"title":"Film","release_date":"2001-01-01","translations":{"translations":[]}}`, id)
+	}))
+	t.Cleanup(srv.Close)
+	client := tmdb.New("key", slog.New(slog.NewTextHandler(io.Discard, nil)), tmdb.WithBaseURL(srv.URL), tmdb.WithCacheTTL(0))
+	t.Cleanup(client.Close)
+	c, err := New(store.OpenTest(t), client, config.Catalog{Language: "en-GB", Region: "GB"}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.titleText.gap = time.Microsecond
+	c.SetViewerLanguages(func(context.Context) []string { return []string{"pl-PL"} })
+	var mu sync.Mutex
+	now := time.Now()
+	c.clock.Store(func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	})
+	return c, requests, answers, func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+}
+
+// A key TMDB refuses is tried again after a minute, then after twice as long
+// each time, up to an hour, with one request a try.
+func TestRefusedFillRestsLongerEachTime(t *testing.T) {
+	ctx := context.Background()
+	c, requests, answers, forward := refusingCatalog(t)
+	seedTextMovies(t, c, 2, 4, 6)
+	want := []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 32 * time.Minute, time.Hour, time.Hour}
+	for try, rest := range want {
+		if got := c.titleTextBackfillWait(ctx); got != rest {
+			t.Fatalf("try %d rests %v, want %v", try+1, got, rest)
+		}
+		if got := requests.Load(); got != int64(try+1) {
+			t.Fatalf("try %d made %d requests in all", try+1, got)
+		}
+		// Woken early, for a language somebody chose: it still rests.
+		forward(rest / 2)
+		if got := c.titleTextBackfillWait(ctx); got != rest-rest/2 || requests.Load() != int64(try+1) {
+			t.Fatalf("woken halfway through try %d: waits %v after %d requests", try+1, got, requests.Load())
+		}
+		forward(rest - rest/2)
+	}
+	// TMDB answers again: the fill goes on, and the next failure starts small.
+	answers.Store(true)
+	if got := c.titleTextBackfillWait(ctx); got != 0 || textRows(t, c) != 3 {
+		t.Fatalf("after the key was put right: waits %v with %d rows", got, textRows(t, c))
+	}
+	answers.Store(false)
+	seedTextMovies(t, c, 8)
+	if got := c.titleTextBackfillWait(ctx); got != time.Minute {
+		t.Fatalf("the first failure after an answer rests %v", got)
+	}
+}
+
+// While TMDB refuses, a page view queues nothing and the queue asks nothing.
+func TestRefusedQueueWaitsInsteadOfAskingPerPageView(t *testing.T) {
+	ctx := context.Background()
+	c, requests, _, forward := refusingCatalog(t)
+	page := []core.Title{{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Film 2"}, {Key: core.MovieKey(4), Type: core.TypeMovie, Title: "Film 4"}}
+	c.LocalizeTitles(ctx, "pl-PL", page)
+	if got := len(c.titleText.queue); got != 2 {
+		t.Fatal("queued", got)
+	}
+	if wait := c.titleTextStep(ctx, <-c.titleText.queue); wait != time.Minute || requests.Load() != 1 {
+		t.Fatalf("the refused job waits %v after %d requests", wait, requests.Load())
+	}
+	for range 5 {
+		c.LocalizeTitles(ctx, "pl-PL", page)
+	}
+	if got := len(c.titleText.queue); got != 1 {
+		t.Fatalf("page views during the rest left %d jobs queued, want the one from before", got)
+	}
+	forward(time.Minute)
+	c.LocalizeTitles(ctx, "pl-PL", page)
+	if got := len(c.titleText.queue); got != 2 {
+		t.Fatalf("after the rest %d jobs are queued, want both", got)
+	}
+	if wait := c.titleTextStep(ctx, <-c.titleText.queue); wait != 2*time.Minute || requests.Load() != 2 {
+		t.Fatalf("the second refusal waits %v after %d requests", wait, requests.Load())
 	}
 }
