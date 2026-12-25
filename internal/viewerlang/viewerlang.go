@@ -14,6 +14,7 @@ import (
 
 	"golang.org/x/text/language"
 
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -49,6 +50,7 @@ type Store struct {
 	sequence uint64    // reads begun
 	applied  uint64    // the read the choices are from
 	changed  func()
+	bus      *clusterbus.Invalidator
 }
 
 // New returns a store. server is the catalogue language; a viewer who chose
@@ -64,6 +66,23 @@ func (s *Store) OnChange(fn func()) {
 	s.mu.Lock()
 	s.changed = fn
 	s.mu.Unlock()
+}
+
+// SetBus connects the nodes of a cluster: a choice saved on one of them is
+// read by the others at once, where it changes the pages and reaches
+// OnChange, instead of when they next look. Nil disconnects.
+func (s *Store) SetBus(bus clusterbus.Bus) {
+	if s == nil {
+		return
+	}
+	iv := clusterbus.NewInvalidator(bus, "viewer_metadata_language", nil, func(ctx context.Context, _ []string, _ bool) {
+		s.reload(ctx)
+	})
+	s.mu.Lock()
+	old := s.bus
+	s.bus = iv
+	s.mu.Unlock()
+	old.Close()
 }
 
 // Generation changes when a viewer's choice does.
@@ -116,6 +135,10 @@ func (s *Store) Set(ctx context.Context, viewer int64, tag string) (string, erro
 		return "", err
 	}
 	s.reload(ctx)
+	s.mu.Lock()
+	bus := s.bus
+	s.mu.Unlock()
+	bus.Notify("")
 	return tag, nil
 }
 

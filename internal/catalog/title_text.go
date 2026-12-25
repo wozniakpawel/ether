@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
@@ -51,6 +52,38 @@ func (c *Catalog) TitleTextGeneration() uint64 {
 		return 0
 	}
 	return c.titleText.gen.Load()
+}
+
+// SetTitleTextBus connects the nodes of a cluster: text one of them stores
+// changes the generation on all of them, so none keeps the pages it cached
+// or the names it searches from before. Nil disconnects.
+func (c *Catalog) SetTitleTextBus(bus clusterbus.Bus) {
+	if c == nil {
+		return
+	}
+	s := &c.titleText
+	iv := clusterbus.NewInvalidator(bus, "title_text", c.log, func(context.Context, []string, bool) {
+		s.gen.Add(1)
+		if s.followed != nil {
+			s.followed()
+		}
+	})
+	s.mu.Lock()
+	old := s.bus
+	s.bus = iv
+	s.mu.Unlock()
+	old.Close()
+}
+
+// titleTextChanged follows a committed change of stored text, here and on
+// the other nodes.
+func (c *Catalog) titleTextChanged() {
+	s := &c.titleText
+	s.gen.Add(1)
+	s.mu.Lock()
+	bus := s.bus
+	s.mu.Unlock()
+	bus.Notify("")
 }
 
 // translatedText picks one language out of TMDB's translations. The locale's
