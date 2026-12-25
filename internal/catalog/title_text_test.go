@@ -541,3 +541,23 @@ func TestFillRestsWhileSomebodyWatches(t *testing.T) {
 		t.Fatalf("after they stopped: waits %v after %d requests with %d rows", wait, requests.Load(), textRows(t, c))
 	}
 }
+
+// A page's text is read through the reader of the other page reads, not the
+// pool that also writes.
+func TestPageTextIsReadThroughThePageReader(t *testing.T) {
+	ctx := context.Background()
+	c, _ := textCatalog(t, "pl-PL")
+	seedTextMovies(t, c, 2)
+	if err := c.fetchTitleText(ctx, titleTextJob{key: core.MovieKey(2)}); err != nil {
+		t.Fatal(err)
+	}
+	page := []core.Title{{Key: core.MovieKey(2), Type: core.TypeMovie, Title: "Film 2"}}
+	if got := c.LocalizeTitles(ctx, "pl-PL", page); got[0].Title != "Zażółć 2" {
+		t.Fatal(got[0].Title)
+	}
+	// A reader without the text stands in for the page reader.
+	c.catalogueReadDB = store.OpenTest(t)
+	if got := c.LocalizeTitles(store.WithCatalogueRead(ctx), "pl-PL", page); got[0].Title != "Film 2" {
+		t.Fatalf("a page read went past the page reader and found %q", got[0].Title)
+	}
+}
