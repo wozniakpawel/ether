@@ -58,6 +58,11 @@ func (c *Catalog) readSearchRecords(ctx context.Context, where string, args ...a
 		return records, err
 	}
 
+	// Names in the languages viewers read come before the alternative
+	// titles: they are what a viewer sees and types.
+	if err := c.addTranslatedSearchNames(ctx, byKey, where, args...); err != nil {
+		return nil, err
+	}
 	order := " ORDER BY key, title"
 	if store.DialectOf(c.db) != store.Postgres {
 		order = " ORDER BY rowid"

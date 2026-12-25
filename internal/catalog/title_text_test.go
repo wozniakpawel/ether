@@ -282,20 +282,55 @@ func TestLocalizingAPageIsOneStatement(t *testing.T) {
 	}
 }
 
+// Both searches find a film by its Polish name, read from title_text. The
+// alternative titles, which the resolver and the Usenet search also read,
+// stay as they were.
 func TestSearchFindsAFilmByItsTranslatedTitle(t *testing.T) {
 	ctx := context.Background()
-	c, _ := textCatalog(t, "pl-PL")
+	languages := []string{"pl-PL"}
+	c, _ := textCatalog(t)
+	c.SetViewerLanguages(func(context.Context) []string { return languages })
 	seedTextMovies(t, c, 20, 21)
+	// What the sync stores of a title fetched while a viewer reads Polish.
+	synced := core.Title{Key: core.MovieKey(22), Type: core.TypeMovie, IDs: core.IDs{TMDB: 22}, Title: "Film 22", Released: time.Unix(1e9, 0)}
+	polish := tmdb.Translation{Language: "pl", Country: "PL"}
+	polish.Data.Title = "Zażółć 22"
+	c.applyTranslatedNames(&synced, &tmdb.Translations{Translations: []tmdb.Translation{polish}}, nil)
+	if len(synced.AlternativeTitles) != 0 {
+		t.Fatalf("a viewer's language named alternative titles: %v", synced.AlternativeTitles)
+	}
+	if err := c.upsertItems(ctx, []upsertItem{{t: synced, o: upsertOpts{browsable: true}}}); err != nil {
+		t.Fatal(err)
+	}
 	if err := c.fetchTitleText(ctx, titleTextJob{key: core.MovieKey(20)}); err != nil {
 		t.Fatal(err)
+	}
+	var alternatives int
+	if err := c.db.QueryRow(`SELECT COUNT(*) FROM catalog_alt_titles`).Scan(&alternatives); err != nil || alternatives != 0 {
+		t.Fatalf("a viewer's language added %d alternative titles (%v)", alternatives, err)
 	}
 	waitSearchIndex(t, c, ctx)
 	for _, query := range []string{"Zażółć 20", "zazolc 20"} {
 		if got := searchTitles(t, c, ctx, query); len(got) == 0 || got[0] != "Film 20" {
 			t.Errorf("%q found %v", query, got)
 		}
+		// The stored search takes them as live rows.
+		roots, err := c.translatedSearchRoots(ctx, parseSearchQuery(query), true, true, 10)
+		if err != nil || len(roots) == 0 || roots[0].Title != "Film 20" {
+			t.Errorf("stored search of %q: %d found, %v", query, len(roots), err)
+		} else if typed := query == "Zażółć 20"; typed != (roots[0].SearchExactName != "") {
+			t.Errorf("stored search of %q: exact name %q", query, roots[0].SearchExactName)
+		}
 	}
 	if got := searchTitles(t, c, ctx, "Film 20"); len(got) == 0 || got[0] != "Film 20" {
 		t.Errorf("the stored title stopped matching: %v", got)
+	}
+	if roots, err := c.translatedSearchRoots(ctx, parseSearchQuery("Zażółć 22"), true, true, 10); err != nil || len(roots) != 1 || roots[0].Title != "Film 22" {
+		t.Errorf("a synced title: %d found, %v", len(roots), err)
+	}
+	// Nobody reads Polish any more: the names stop matching.
+	languages = nil
+	if roots, err := c.translatedSearchRoots(ctx, parseSearchQuery("Zażółć 20"), true, true, 10); err != nil || len(roots) != 0 {
+		t.Errorf("a language nobody reads still matches: %d found, %v", len(roots), err)
 	}
 }

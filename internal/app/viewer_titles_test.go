@@ -39,11 +39,10 @@ func TestViewerReadsAndSearchesTitlesInTheirLanguage(t *testing.T) {
 	if _, err = a.viewerLanguages.Set(ctx, viewers["polish"], "pl-PL"); err != nil {
 		t.Fatal(err)
 	}
-	// The catalogue builds both of the last two fields from one TMDB answer.
+	// The Polish name is stored as text only, not as an alternative title.
 	film := core.Title{Key: core.MovieKey(913), Type: core.TypeMovie, Title: "The Test Pilot", Summary: "A pilot tests planes.",
 		Popularity: 20, VoteCount: 900, Released: time.Date(2003, 3, 1, 0, 0, 0, 0, time.UTC),
-		AlternativeTitles: []string{"Oblatywacz"},
-		Texts:             []core.TitleText{{Language: "pl-PL", Title: "Oblatywacz", Summary: "Pilot sprawdza samoloty."}}}
+		Texts: []core.TitleText{{Language: "pl-PL", Title: "Oblatywacz", Summary: "Pilot sprawdza samoloty."}}}
 	if err = a.catalog.UpsertTitle(ctx, film, true); err != nil {
 		t.Fatal(err)
 	}

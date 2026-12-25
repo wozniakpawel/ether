@@ -71,8 +71,14 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 		}
 	}
 	rows = c.reloadSearchRows(ctx, rows)
-	keys := make([]core.RatingKey, 0, len(out)+len(rows))
-	for _, group := range [][]core.Title{out, rows} {
+	// Stored titles the query names in a language a viewer reads. The stored
+	// index does not hold those names (title_text_search.go).
+	translated, err := c.translatedSearchRoots(ctx, sq, movie, show, limit)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]core.RatingKey, 0, len(out)+len(rows)+len(translated))
+	for _, group := range [][]core.Title{out, rows, translated} {
 		for _, title := range group {
 			keys = append(keys, title.Key)
 		}
@@ -108,6 +114,25 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 		if remoteCount == limit {
 			break
 		}
+	}
+	at := make(map[core.RatingKey]int, len(out))
+	for i, title := range out {
+		at[title.Key] = i
+	}
+	for _, row := range translated {
+		if !row.IsReleased(c.now()) && !c.upcomingMovie(&row) {
+			continue
+		}
+		if !local[row.Key] {
+			row.SearchScore, row.SearchOutside = outsideScore(row.SearchScore), true
+		}
+		if i, known := at[row.Key]; known {
+			if row.SearchScore > out[i].SearchScore {
+				out[i].SearchScore, out[i].SearchExactName = row.SearchScore, row.SearchExactName
+			}
+			continue
+		}
+		out = append(out, row)
 	}
 	return c.FilterVisibility(ctx, out), nil
 }

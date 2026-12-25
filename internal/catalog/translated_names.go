@@ -62,12 +62,6 @@ func (c *Catalog) applyTranslatedNames(t *core.Title, translations *tmdb.Transla
 			}
 		}
 	}
-	// A viewer finds a title by the name they see.
-	for _, text := range t.Texts {
-		if text.Title != "" {
-			preferred = append(preferred, text.Title)
-		}
-	}
 	t.AlternativeTitles = altTitles(alts, t.Title, t.OriginalTitle, preferred...)
 }
 
