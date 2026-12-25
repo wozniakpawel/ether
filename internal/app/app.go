@@ -1473,7 +1473,7 @@ func (a *App) Run(ctx context.Context) error {
 		background.run(ctx, "catalogue sync", func(ctx context.Context) {
 			a.cluster.RunAsLeader(ctx, "catalogue sync", a.afterSnapshot(a.catalog.RunFeatureWorkers))
 		})
-		background.run(ctx, "titles in viewers' languages", func(ctx context.Context) { a.catalog.RunTitleTexts(ctx) })
+		background.run(ctx, "titles in viewers' languages", a.afterSnapshot(a.catalog.RunTitleTexts))
 	}
 	if a.availability != nil {
 		background.run(ctx, "release availability", func(ctx context.Context) {

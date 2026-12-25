@@ -136,6 +136,7 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 	a.viewerLanguages = viewerlang.New(a.db, func() string { return a.cfg.Read().Catalog.Language })
 	a.viewerLanguages.OnChange(a.catalog.WakeTitleTexts)
 	a.catalog.SetViewerLanguages(a.viewerLanguages.Languages)
+	a.catalog.SetTitleTextYield(a.somebodyWatches)
 	a.catalog.SetTallyPendingHealth(func(problem string) {
 		if problem == "" {
 			a.observeSystemHealth("library_totals", "ok", "library totals are up to date with releases")

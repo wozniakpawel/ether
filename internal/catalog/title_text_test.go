@@ -474,3 +474,70 @@ func TestStoredTextReachesTheOtherNodes(t *testing.T) {
 		t.Fatalf("the other node shows %q", got[0].Title)
 	}
 }
+
+// The fill and the queue take their requests from one row of slots.
+func TestFillAndQueueShareOneRequestLimit(t *testing.T) {
+	var s titleTextState
+	now := time.Unix(1_800_000_000, 0)
+	const gap = 250 * time.Millisecond
+	// Four requests asked for at the same moment, by either worker.
+	for n, want := range []time.Duration{0, gap, 2 * gap, 3 * gap} {
+		if got := s.reserve(now, gap); got != want {
+			t.Fatalf("request %d waits %v, want %v", n+1, got, want)
+		}
+	}
+	// Half a second later two of those slots are still ahead.
+	if got := s.reserve(now.Add(2*gap), gap); got != 2*gap {
+		t.Fatalf("a request half a second later waits %v", got)
+	}
+	// After a pause the first request goes at once.
+	if got := s.reserve(now.Add(time.Minute), gap); got != 0 {
+		t.Fatalf("a request after a pause waits %v", got)
+	}
+
+	// Both workers come through it. A queued job takes the slot, and the
+	// request the fill makes next has to wait for the one after: with a
+	// context that is already over it gives up instead of asking.
+	ctx := context.Background()
+	c, requests := textCatalog(t, "pl-PL")
+	seedTextMovies(t, c, 2, 4)
+	c.titleText.gap = time.Hour
+	if wait := c.titleTextStep(ctx, titleTextJob{key: core.MovieKey(2)}); wait != 0 || requests.Load() != 1 {
+		t.Fatal(wait, requests.Load())
+	}
+	over, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := c.readTitleText(over, titleTextJob{key: core.MovieKey(4)}); err == nil || requests.Load() != 1 {
+		t.Fatalf("the fill asked without waiting for its slot: %d requests, %v", requests.Load(), err)
+	}
+}
+
+// The fill asks for nothing while somebody watches, also when they begin in
+// the middle of a pass. What it had fetched is stored.
+func TestFillRestsWhileSomebodyWatches(t *testing.T) {
+	ctx := context.Background()
+	c, requests := textCatalog(t, "pl-PL")
+	seedTextMovies(t, c, 2, 4, 6, 8)
+	watching := true
+	asked := 0
+	c.SetTitleTextYield(func() bool {
+		asked++
+		return watching
+	})
+	if wait := c.titleTextBackfillWait(ctx); wait != titleTextQuiet || requests.Load() != 0 {
+		t.Fatalf("with somebody watching: waits %v after %d requests", wait, requests.Load())
+	}
+	// Nobody watches until two titles are fetched.
+	watching, asked = false, 0
+	c.SetTitleTextYield(func() bool {
+		asked++
+		return asked > 3 // once before the pass, once before each of two titles
+	})
+	if wait := c.titleTextBackfillWait(ctx); wait != titleTextQuiet || requests.Load() != 2 || textRows(t, c) != 2 {
+		t.Fatalf("somebody began to watch: waits %v after %d requests with %d rows", wait, requests.Load(), textRows(t, c))
+	}
+	c.SetTitleTextYield(func() bool { return false })
+	if wait := c.titleTextBackfillWait(ctx); wait != 0 || requests.Load() != 4 || textRows(t, c) != 4 {
+		t.Fatalf("after they stopped: waits %v after %d requests with %d rows", wait, requests.Load(), textRows(t, c))
+	}
+}
