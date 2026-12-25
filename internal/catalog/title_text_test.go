@@ -253,10 +253,18 @@ func TestEpisodesArriveASeasonAtATime(t *testing.T) {
 	if got := len(c.titleText.queue); got != 2 {
 		t.Fatal("want the show and one season", got)
 	}
+	// Each job that stores text tells the cluster: the test listens there
+	// instead of watching the clock.
+	hub := clusterbus.NewHub()
+	c.SetTitleTextBus(hub.Node("worker"))
+	defer c.SetTitleTextBus(nil)
+	stored := make(chan struct{}, 2)
+	defer hub.Node("listener").Subscribe("invalidate:title_text", func([]byte) { stored <- struct{}{} })()
 	go c.RunTitleTexts(ctx)
-	deadline := time.Now().Add(10 * time.Second)
-	for textRows(t, c) < 4 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	<-stored // the show
+	<-stored // the season with its episodes
+	if got := textRows(t, c); got != 4 {
+		t.Fatal("rows after both jobs:", got)
 	}
 	got := c.LocalizeTitles(ctx, "pl-PL", episodes)
 	if got[0].Title != "Początek" || got[0].Summary != "Zaczyna się." || got[0].ShowTitle != "Zażółć 20" || got[0].SeasonTitle != "Sezon 1" {
