@@ -115,6 +115,7 @@ type Service struct {
 	token                 string // login token, cached
 	flights               flight.Group[string, string]
 	negative              map[string]time.Time // title+lang -> when nothing was found
+	fileMatches           int                  // running FileMatchTrack calls
 	subsourceMovies       map[string]subsourceMovieCacheEntry
 	subsourceBlockedUntil time.Time
 	quotaTill             time.Time // downloads refused until then
@@ -548,6 +549,11 @@ func (s *Service) negativeHit(key string) bool {
 }
 
 func (s *Service) recordNegative(ctx context.Context, cacheKey string) {
+	s.recordNegativeFor(ctx, cacheKey, s.negTTL)
+}
+
+// recordNegativeFor is recordNegative with its own time to the next try.
+func (s *Service) recordNegativeFor(ctx context.Context, cacheKey string, ttl time.Duration) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -568,7 +574,7 @@ func (s *Service) recordNegative(ctx context.Context, cacheKey string) {
 		}
 		delete(s.negative, oldest)
 	}
-	s.negative[cacheKey] = now.Add(s.negTTL)
+	s.negative[cacheKey] = now.Add(ttl)
 	s.mu.Unlock()
 }
 

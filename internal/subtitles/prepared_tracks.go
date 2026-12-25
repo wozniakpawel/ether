@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -150,6 +152,51 @@ func (s *Service) PrepareTracks(ctx context.Context, start func(func(context.Con
 	return tracks
 }
 
+// SearchNeedsFile reports whether a needed language has a provider that
+// PrepareTracks does not ask: NapiProjekt matches a hash of the opened file and
+// answers with the subtitle itself.
+func (s *Service) SearchNeedsFile(p AutomaticPlayback) bool {
+	return slices.ContainsFunc(NeededAutomaticLanguages(p), s.searchNeedsFile)
+}
+
+// searchNeedsFile follows the owner's provider list, as searchProviders does.
+func (s *Service) searchNeedsFile(lang string) bool {
+	return s.NapiProjektEnabled() && matchesSearchLanguages(lang, "pl") && s.fileMatchOrder() >= 0
+}
+
+// fileMatchOrder is NapiProjekt's place in the owner's provider order, as
+// searchProviders numbers it, or -1 when the owner does not list it.
+func (s *Service) fileMatchOrder() int {
+	return slices.IndexFunc(s.providerList(), func(p config.SubtitleProvider) bool { return p.Kind == config.SubtitleProviderNapiProjekt })
+}
+
+// FileMatchBeforeOffer reports whether NapiProjekt's subtitle for the opened
+// file goes before the offer of another provider. The owner's order of the
+// providers decides, as it does in a search that asks them together.
+func (s *Service) FileMatchBeforeOffer(id string) bool {
+	order := s.fileMatchOrder()
+	t := &s.prepared
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	offer, ok := t.offers[id]
+	return order >= 0 && (!ok || order < offer.match.providerOrder)
+}
+
+// offerBeforeFileMatch reports whether the stored selection is the fetched
+// offer of a provider that the owner lists before NapiProjekt.
+func (s *Service) offerBeforeFileMatch(title core.RatingKey, lang string, stored selection) bool {
+	order := s.fileMatchOrder()
+	t := &s.prepared
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, offer := range t.offers {
+		if offer.key.title == title && offer.key.lang == lang && offer.match.FileID == stored.FileID && offer.match.Provider == stored.ProviderTitle {
+			return order < 0 || offer.match.providerOrder < order
+		}
+	}
+	return false
+}
+
 // PreparedSearchOutcome says why PrepareTracks has no offer in lang.
 func (s *Service) PreparedSearchOutcome(p AutomaticPlayback, src PreparedTrackSource, lang string) string {
 	if s == nil || !s.Enabled() {
@@ -220,7 +267,7 @@ func (s *Service) preparedLookupKey(p AutomaticPlayback, src PreparedTrackSource
 }
 
 func (s *Service) preparedTrackMiss(p AutomaticPlayback, src PreparedTrackSource, lang string) bool {
-	if src.ReleaseID == "" && src.Revision == "" || s.NapiProjektEnabled() && matchesSearchLanguages(lang, "pl") {
+	if src.ReleaseID == "" && src.Revision == "" || s.searchNeedsFile(lang) {
 		return false
 	}
 	key := s.preparedLookupKey(p, src, lang)
@@ -576,6 +623,13 @@ func (t *preparedTracks) matchOffer(viewer int64, title core.RatingKey, src Prep
 
 func (s *Service) recordPreparedSelection(entry preparedTrackOffer, fileID string) {
 	hash, _ := s.lookupVideoHash(&entry.title, entry.key.release)
+	// NapiProjekt's subtitle for this very file may have arrived meanwhile. It
+	// stays the title's subtitle when the owner lists NapiProjekt first.
+	if order := s.fileMatchOrder(); order >= 0 && order < entry.match.providerOrder {
+		if sel, ok := s.loadSelection(&entry.title, entry.key.lang, subtitleCacheRelease(entry.key.release, hash), entry.key.prefs); ok && sel.ProviderTitle == napiprojektTitle {
+			return
+		}
+	}
 	if _, err := s.recordAutomaticSelection(&entry.title, entry.key.lang, subtitleCacheRelease(entry.key.release, hash), entry.key.prefs, entry.match, fileID); err != nil {
 		s.log.Warn("subtitle selection not stored", "key", entry.key.title, "error", err)
 	}

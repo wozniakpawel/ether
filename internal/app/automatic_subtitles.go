@@ -275,7 +275,12 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 			return
 		}
 		p.Searching = start.OnStartSearch
-		a.subtitlesAtStart(ctx, b, budget, start, p, target, attachTrack)
+		a.subtitlesAtStart(ctx, b, budget, start, p, target, attachTrack, func(p subtitles.AutomaticPlayback, lang string) <-chan core.StreamInfo {
+			if !lookup || !a.subtitles.SearchNeedsFile(p) {
+				return nil
+			}
+			return a.matchSubtitleFile(lease, budget, p, target.Source, lang)
+		})
 		return
 	}
 	var missing []string
@@ -338,7 +343,13 @@ func everyStartLanguage(p subtitles.AutomaticPlayback) subtitles.AutomaticPlayba
 // tracks from the answer. Those that are found by the time the answer asks are
 // listed in it. The others are fetched once the play has begun, and the next
 // play lists them.
-func (a *App) subtitlesAtStart(ctx context.Context, b *sessions.Broker, budget *subtitles.AutomaticBudget, start sessions.PlayingSubtitleSession, p subtitles.AutomaticPlayback, target subtitles.AutomaticTarget, attach func(context.Context, subtitles.AutomaticPlayback, core.StreamInfo, bool) error) {
+//
+// NapiProjekt matches the opened file, so no search finds its subtitle. It is
+// asked beside the searches and takes no time of the answer: its subtitle is in
+// the answer when it is there by the answer's own moment, and is stored for the
+// next play when it comes later. Where a search has an offer as well, the
+// owner's order of the providers decides between the two.
+func (a *App) subtitlesAtStart(ctx context.Context, b *sessions.Broker, budget *subtitles.AutomaticBudget, start sessions.PlayingSubtitleSession, p subtitles.AutomaticPlayback, target subtitles.AutomaticTarget, attach func(context.Context, subtitles.AutomaticPlayback, core.StreamInfo, bool) error, matchFile func(subtitles.AutomaticPlayback, string) <-chan core.StreamInfo) {
 	src := target.PreparedSource
 	offers := func(p subtitles.AutomaticPlayback, until time.Time) []core.StreamInfo {
 		return a.subtitles.PrepareTracks(ctx, a.background.Start, budget, p, src, until)
@@ -365,17 +376,40 @@ func (a *App) subtitlesAtStart(ctx context.Context, b *sessions.Broker, budget *
 		one.Languages = []string{lang}
 		return one
 	}
-	// list adds another language's offer to the source, once. It returns why
-	// the language is not listed, or "".
+	// The file's own subtitle is asked for from now on, for each language that
+	// has one. files[lang] delivers it, or is closed without one.
+	files := map[string]<-chan core.StreamInfo{}
+	for _, lang := range slices.Concat(first, others) {
+		files[lang] = matchFile(only(lang), lang)
+	}
+	// choose is the track to use at this moment: the file's own subtitle when
+	// it is there and the owner's order puts it before the search's offer.
+	choose := func(lang string, tracks []core.StreamInfo) []core.StreamInfo {
+		if len(tracks) != 0 && !a.subtitles.CanSelectPreparedTrack(ctx, budget, p.Viewer, p.Title.Key, start.SourceID, src, tracks[0].ExternalURL) {
+			tracks = nil
+		}
+		select {
+		case file, ok := <-files[lang]:
+			if files[lang] = nil; ok && (len(tracks) == 0 || a.subtitles.FileMatchBeforeOffer(tracks[0].ExternalURL)) {
+				return []core.StreamInfo{file}
+			}
+		default:
+		}
+		return tracks
+	}
+	// list adds another language's subtitle to the source, once. It returns
+	// why the language is not listed, or "".
 	listed := map[string]bool{}
 	list := func(lang string, tracks []core.StreamInfo) string {
-		switch {
-		case listed[lang]:
+		if listed[lang] {
 			return ""
+		}
+		offered := len(tracks) != 0
+		switch tracks = choose(lang, tracks); {
+		case len(tracks) == 0 && offered:
+			return "download_used_or_backoff"
 		case len(tracks) == 0:
 			return a.subtitles.PreparedSearchOutcome(p, src, lang)
-		case !a.subtitles.CanSelectPreparedTrack(ctx, budget, p.Viewer, p.Title.Key, start.SourceID, src, tracks[0].ExternalURL):
-			return "download_used_or_backoff"
 		}
 		track := tracks[0]
 		track.Default = false
@@ -414,9 +448,9 @@ func (a *App) subtitlesAtStart(ctx context.Context, b *sessions.Broker, budget *
 	// While the stream is still starting it does not, and what is found in that
 	// time costs the answer nothing.
 	expected := func(lang string) bool {
-		return !listed[lang] && a.subtitles.PreparedSearchOutcome(p, src, lang) == "search_still_running"
+		return files[lang] != nil || !listed[lang] && a.subtitles.PreparedSearchOutcome(p, src, lang) == "search_still_running"
 	}
-	if start.AwaitAnswer != nil && slices.ContainsFunc(others, expected) {
+	if start.AwaitAnswer != nil && (slices.ContainsFunc(others, expected) || len(first) != 0 && files[first[0]] != nil) {
 		if err := start.AwaitAnswer(ctx); err != nil {
 			return
 		}
@@ -427,10 +461,42 @@ func (a *App) subtitlesAtStart(ctx context.Context, b *sessions.Broker, budget *
 			a.subtitles.LogAutomaticSkip(p, lang, reason)
 		}
 	}
-	if len(tracks) != 0 && a.subtitles.CanSelectPreparedTrack(ctx, budget, p.Viewer, p.Title.Key, start.SourceID, src, tracks[0].ExternalURL) {
+	if len(first) != 0 {
+		tracks = choose(first[0], tracks)
+	}
+	if len(tracks) != 0 {
 		tracks[0].Default = a.cfg.Read().OpenSubtitles.AutomaticPreferred
 		_ = target.Attach(ctx, p, tracks[0])
 	}
+}
+
+// fileMatchLimit bounds the look-up of the opened file's own subtitle: the
+// read of its start, NapiProjekt's answer and the write of the file.
+const fileMatchLimit = 30 * time.Second
+
+// matchSubtitleFile asks NapiProjekt for the leased file's subtitle and stores
+// it. It outlives the start worker, but not the source.
+func (a *App) matchSubtitleFile(lease *playback.SubtitleSource, budget *subtitles.AutomaticBudget, p subtitles.AutomaticPlayback, source *subtitles.AutomaticSource, lang string) <-chan core.StreamInfo {
+	_, _, release, ok := lease.Hold()
+	if !ok {
+		return nil
+	}
+	found := make(chan core.StreamInfo, 1)
+	if !a.background.Start(func(ctx context.Context) {
+		defer release()
+		defer close(found)
+		ctx, cancel := context.WithTimeout(ctx, fileMatchLimit)
+		defer cancel()
+		defer context.AfterFunc(lease.Context, cancel)()
+		if track, ok := a.subtitles.FileMatchTrack(ctx, budget, p, source, lang); ok {
+			found <- track
+			a.log.Info("automatic subtitle matched by file", "viewer", p.Viewer, "key", p.Title.Key, "language", lang)
+		}
+	}) {
+		release()
+		return nil
+	}
+	return found
 }
 
 // isPrimarySubtitleLanguage reports whether lang is the language the viewer's

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -238,16 +239,23 @@ func (b signalledBroker) PreferredSubtitleAtStart(ctx context.Context, a fronten
 	return b.unhurriedBroker.PreferredSubtitleAtStart(wait, a, id, revision)
 }
 
-// attachedLog signals the first time a track in another language than the
-// viewer's first one is attached.
-type attachedLog struct {
-	*syncLog
-	listed func()
+// logSignal is a log line to wait for: one that has every one of the words.
+type logSignal struct {
+	words  []string
+	signal func()
 }
 
-func (l attachedLog) Write(p []byte) (int, error) {
-	if strings.Contains(string(p), "automatic subtitle attached") && strings.Contains(string(p), "selection=additional_language") {
-		l.listed()
+// signalLog signals the log lines a test waits for.
+type signalLog struct {
+	*syncLog
+	signals []logSignal
+}
+
+func (l signalLog) Write(p []byte) (int, error) {
+	for _, line := range l.signals {
+		if !slices.ContainsFunc(line.words, func(word string) bool { return !strings.Contains(string(p), word) }) {
+			line.signal()
+		}
 	}
 	return l.syncLog.Write(p)
 }
@@ -257,7 +265,8 @@ func (l attachedLog) Write(p []byte) (int, error) {
 func TestSecondLanguageIsListedWhenTheFirstIsLate(t *testing.T) {
 	held, listed := newHeldBack(), newHeldBack()
 	defer held.release()
-	log := attachedLog{&syncLog{}, listed.release}
+	// A track in another language than the viewer's first one is attached.
+	log := signalLog{&syncLog{}, []logSignal{{[]string{"automatic subtitle attached", "selection=additional_language"}, listed.release}}}
 	automaticSubtitleBrokerFlow(t, "jellyfin", automaticSubtitleFixture{log: log, onSearchLanguage: func(ctx context.Context, language string) {
 		if language == "nl" {
 			_ = held.wait(ctx)
