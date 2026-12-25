@@ -50,6 +50,10 @@ func textTMDB(t *testing.T) (*tmdb.Client, *atomic.Int64) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		if id >= 7000 {
+			fmt.Fprint(w, "<html>not for this title</html>")
+			return
+		}
 		translations := []any{}
 		if id%2 == 0 {
 			translations = append(translations, map[string]any{"iso_639_1": "pl", "iso_3166_1": "PL", "data": map[string]string{
@@ -816,5 +820,67 @@ func TestKeysWithoutTextDoNotFillAPass(t *testing.T) {
 	}
 	if keys, err := c.missingTitleTexts(ctx, "pl-PL", 2); err != nil || len(keys) != 0 {
 		t.Fatal(keys, err)
+	}
+}
+
+// A reply that is unusable for one title does not stop the fill: the title
+// is passed over for a day and the ones behind it are asked. Three in a row
+// are taken for TMDB itself.
+func TestOneTitlesBadReplyDoesNotRestTheFill(t *testing.T) {
+	ctx := context.Background()
+	c, requests := textCatalog(t, "pl-PL")
+	var mu sync.Mutex
+	now := time.Now()
+	c.clock.Store(func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	})
+	forward := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+	// The most popular title is the one TMDB cannot answer for.
+	seedTextMovies(t, c, 7000, 2, 4)
+	if wait := c.titleTextBackfillWait(ctx); wait != 0 || requests.Load() != 3 || textRows(t, c) != 2 || c.titleTextRest() != 0 {
+		t.Fatalf("waits %v after %d requests with %d rows, resting %v", wait, requests.Load(), textRows(t, c), c.titleTextRest())
+	}
+	// It is not asked again by the next pass, nor by a page that shows it.
+	if wait := c.titleTextBackfillWait(ctx); wait != titleTextIdle || requests.Load() != 3 {
+		t.Fatalf("the next pass waits %v after %d requests", wait, requests.Load())
+	}
+	c.LocalizeTitles(ctx, "pl-PL", []core.Title{{Key: core.MovieKey(7000), Type: core.TypeMovie, Title: "Film 7000"}})
+	if got := len(c.titleText.queue); got != 0 {
+		t.Fatal("a page view queued the title again:", got)
+	}
+	// A day later it gets another try.
+	forward(titleTextSkip)
+	if wait := c.titleTextBackfillWait(ctx); wait != 0 || requests.Load() != 4 {
+		t.Fatalf("a day later: waits %v after %d requests", wait, requests.Load())
+	}
+
+	// Three such replies in a row, with no answer between them, are TMDB's
+	// failure: the fill rests.
+	seedTextMovies(t, c, 7001, 7002, 7003, 6)
+	forward(titleTextSkip)
+	if wait := c.titleTextBackfillWait(ctx); wait != time.Minute || textRows(t, c) != 2 {
+		t.Fatalf("with every reply unusable: waits %v with %d rows", wait, textRows(t, c))
+	}
+
+	for err, want := range map[error]bool{
+		&tmdb.HTTPError{StatusCode: http.StatusInternalServerError}: true,
+		&tmdb.HTTPError{StatusCode: http.StatusUnprocessableEntity}: true,
+		&tmdb.HTTPError{StatusCode: http.StatusUnauthorized}:        false,
+		&tmdb.HTTPError{StatusCode: http.StatusTooManyRequests}:     false,
+		tmdb.ErrNoKey:               false,
+		tmdb.ErrUnavailable:         false,
+		tmdb.ErrInvalidResponse:     true,
+		context.DeadlineExceeded:    false,
+		fmt.Errorf("dial: refused"): false,
+	} {
+		if got := titleTextUnusableReply(err); got != want {
+			t.Errorf("%v: about one title = %v, want %v", err, got, want)
+		}
 	}
 }
