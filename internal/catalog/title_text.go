@@ -216,8 +216,9 @@ type storedTitleText struct {
 	checked int64
 }
 
-// titleTexts reads one language for many keys: one statement per 400 keys.
-// A field the owner edited is left out, so the owner's wording stands for
+// titleTexts reads one language for many keys: one statement per 400 keys,
+// through the reader the other page reads use, not the writer's pool. A
+// field the owner edited is left out, so the owner's wording stands for
 // every viewer.
 func (c *Catalog) titleTexts(ctx context.Context, language string, keys []core.RatingKey) (map[core.RatingKey]storedTitleText, error) {
 	out := make(map[core.RatingKey]storedTitleText, len(keys))
@@ -231,7 +232,7 @@ func (c *Catalog) titleTexts(ctx context.Context, language string, keys []core.R
 			return `CASE WHEN EXISTS (SELECT 1 FROM catalog_title_overrides o WHERE o.key=x.key AND o.field='` + name + `') THEN '' ELSE x.` + name + ` END`
 		}
 		err := func() error {
-			rows, err := c.db.QueryContext(ctx, `SELECT x.key,`+column("title")+`,`+column("summary")+`,`+column("tagline")+`,x.checked_at
+			rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT x.key,`+column("title")+`,`+column("summary")+`,`+column("tagline")+`,x.checked_at
 				FROM title_text x WHERE x.language=? AND x.key IN (`+marks(len(part))+`)`, args...)
 			if err != nil {
 				return err
