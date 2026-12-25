@@ -1470,7 +1470,7 @@ func (a *App) Run(ctx context.Context) error {
 	background.run(ctx, "deferred postgres indexes", func(ctx context.Context) { a.runDeferredPostgresIndexes(ctx) })
 	background.run(ctx, "vault postgres search indexes", func(ctx context.Context) { vault.RunPostgresSearchIndexes(ctx, a.db, a.log) })
 	if parityRunCatalogueWorkers() {
-		background.run(ctx, "titles in viewers' languages", func(ctx context.Context) { a.catalog.RunTitleTexts(ctx) })
+		background.run(ctx, "titles in viewers' languages", a.afterSnapshot(a.catalog.RunTitleTexts))
 		background.run(ctx, "catalogue sync", func(ctx context.Context) {
 			a.cluster.RunAsLeader(ctx, "catalogue sync", a.afterSnapshot(a.catalog.RunFeatureWorkers))
 		})
