@@ -156,8 +156,27 @@ func (s *Store) Languages(ctx context.Context) []string {
 	if s == nil {
 		return nil
 	}
+	return s.others(s.load(ctx))
+}
+
+// ReadLanguages is Languages read from the database now, and it reports a
+// read that failed. It is for the caller that removes what no viewer reads:
+// the choices in memory may be older than a choice saved on another node, and
+// are empty after a failed read, which is not nobody.
+func (s *Store) ReadLanguages(ctx context.Context) ([]string, error) {
+	if s == nil {
+		return nil, errors.New("viewerlang: no store")
+	}
+	choices, err := s.query(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.others(choices), nil
+}
+
+func (s *Store) others(choices map[int64]string) []string {
 	var out []string
-	for _, tag := range s.load(ctx) {
+	for _, tag := range choices {
 		if tag = s.other(tag); tag != "" && !slices.Contains(out, tag) {
 			out = append(out, tag)
 		}

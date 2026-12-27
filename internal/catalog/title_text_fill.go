@@ -28,6 +28,9 @@ import (
 //     time: members of collections and local files first, then the most
 //     popular. Seasons and episodes come only on demand, a season a request.
 //
+// A third, titleTextRemovalLoop in title_text_remove.go, also on the leader,
+// removes the text of a language no viewer reads any more.
+//
 // The two share one limit on a node: together they start at most four
 // requests a second there. The fill also rests while somebody is watching,
 // as the first sync of a library does.
@@ -69,6 +72,7 @@ type titleTextState struct {
 	once      sync.Once
 	queue     chan titleTextJob
 	wake      chan struct{}
+	unread    chan struct{} // wakes the removal (title_text_remove.go)
 	mu        sync.Mutex
 	pending   map[titleTextJob]bool
 	failures  int                        // requests that failed in a row
@@ -81,25 +85,33 @@ type titleTextState struct {
 	bus *clusterbus.Invalidator // SetTitleTextBus
 
 	language atomic.Pointer[func(context.Context) string] // SetViewerLanguage
-	names    translatedNames                              // title_text_search.go
+
+	read        atomic.Pointer[func(context.Context) ([]string, error)] // SetViewerLanguagesRead
+	removeChunk int                                                     // tests only; zero means titleTextRemoveChunk
+	removePause func(context.Context, time.Duration) bool               // tests only; nil means sleepCtx
+	names       translatedNames                                         // title_text_search.go
 }
 
 func (s *titleTextState) init() {
 	s.once.Do(func() {
 		s.queue = make(chan titleTextJob, titleTextQueue)
 		s.wake = make(chan struct{}, 1)
+		s.unread = make(chan struct{}, 1)
 		s.pending = map[titleTextJob]bool{}
 	})
 }
 
-// WakeTitleTexts starts a backfill pass, for a language just chosen. The
-// fill runs on the leader: the store of the choices calls this on every node
-// when any of them saved one (viewerlang.Store.SetBus).
+// WakeTitleTexts starts a backfill pass, for a language just chosen, and a
+// pass of the removal, for one just left. Both run on the leader: the store
+// of the choices calls this on every node when any of them saved one
+// (viewerlang.Store.SetBus).
 func (c *Catalog) WakeTitleTexts() {
 	c.titleText.init()
-	select {
-	case c.titleText.wake <- struct{}{}:
-	default:
+	for _, wake := range []chan struct{}{c.titleText.wake, c.titleText.unread} {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
 	}
 }
 

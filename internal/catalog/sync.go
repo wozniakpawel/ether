@@ -260,6 +260,7 @@ func (c *Catalog) startFeatureWorkers(ctx context.Context, workers *sync.WaitGro
 	workers.Go(func() { c.correctMovieYears(ctx) })
 	workers.Go(func() { c.fillLoop(ctx) })
 	workers.Go(func() { c.titleTextBackfillLoop(ctx) })
+	workers.Go(func() { c.titleTextRemovalLoop(ctx) })
 	workers.Go(func() { c.runTierMigration(ctx) })
 }
 

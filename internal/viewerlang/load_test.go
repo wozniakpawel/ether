@@ -61,3 +61,27 @@ func TestPagesDoNotWaitForTheDatabase(t *testing.T) {
 		t.Fatalf("a failed read lost the choices: %q", got)
 	}
 }
+
+// The read for the removal of unread text reports a failure, where Languages
+// answers with what it had: an empty answer there would mean "nobody".
+func TestReadLanguagesReportsAFailedRead(t *testing.T) {
+	ctx := context.Background()
+	s := New(nil, func() string { return "en-GB" })
+	failed := errors.New("no database")
+	answer := map[int64]string{1: "pl-PL", 2: "en-GB", 3: "pl-PL", 4: "de-DE"}
+	var err error
+	s.query = func(context.Context) (map[int64]string, error) { return answer, err }
+	got, readErr := s.ReadLanguages(ctx)
+	if readErr != nil || len(got) != 2 || got[0] != "de-DE" || got[1] != "pl-PL" {
+		t.Fatal(got, readErr)
+	}
+	err = failed
+	if got, readErr := s.ReadLanguages(ctx); !errors.Is(readErr, failed) || got != nil {
+		t.Fatal(got, readErr)
+	}
+	// It reads the database each time, not the choices kept for pages.
+	err, answer = nil, map[int64]string{}
+	if got, readErr := s.ReadLanguages(ctx); readErr != nil || len(got) != 0 {
+		t.Fatal(got, readErr)
+	}
+}
