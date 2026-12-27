@@ -1786,7 +1786,11 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 			}
 		}
 		if len(texts) > 0 {
-			if textWrote, err = writeTitleTexts(ctx, tx, texts, now); err != nil {
+			kept, err := syncedTitleTexts(ctx, tx, texts)
+			if err != nil {
+				return err
+			}
+			if textWrote, err = writeTitleTexts(ctx, tx, kept, now); err != nil {
 				return err
 			}
 		}

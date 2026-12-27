@@ -166,11 +166,77 @@ func TestSyncedTitlesBringTheirTranslations(t *testing.T) {
 	if stored[0].Title != "Film 2" {
 		t.Fatal("the caller's titles were changed")
 	}
-	if len(c.titleText.queue) != 0 || requests.Load() != before {
-		t.Fatal("stored rows, translated or not, need no fetch")
+	// The sync left no row for the film without a translation: the queue asks.
+	if len(c.titleText.queue) != 1 || requests.Load() != before {
+		t.Fatal("only the untranslated film is queued", len(c.titleText.queue))
 	}
 	if same := c.LocalizeTitles(ctx, "", stored); &same[0] != &stored[0] {
 		t.Fatal("a viewer on the server's language should cost nothing")
+	}
+}
+
+func titleTextOf(t *testing.T, c *Catalog, key core.RatingKey) (title string, found bool) {
+	t.Helper()
+	rows, err := c.titleTexts(context.Background(), "pl-PL", []core.RatingKey{key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text, found := rows[key]
+	return text.Title, found
+}
+
+// A sync touches every title. It stores text for those somebody can browse
+// and for rows that exist, and never a row that only says "no translation".
+func TestSyncStoresTextOnlyForBrowsableTitles(t *testing.T) {
+	ctx := context.Background()
+	c, _ := textCatalog(t, "pl-PL")
+	synced := func(id int64, browsable bool) {
+		t.Helper()
+		title, err := c.fetchSummary(ctx, false, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(title.Texts) != 1 {
+			t.Fatalf("film %d came with %d texts", id, len(title.Texts))
+		}
+		if err := c.upsertItems(ctx, []upsertItem{{t: title, o: upsertOpts{browsable: browsable}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	synced(2, false)
+	if n := textRows(t, c); n != 0 {
+		t.Fatal("a title nobody can browse got a row", n)
+	}
+	synced(2, true)
+	if name, ok := titleTextOf(t, c, core.MovieKey(2)); !ok || name != "Zażółć 2" {
+		t.Fatalf("a browsable title: %q %v", name, ok)
+	}
+
+	// A row that exists is kept up to date, browsable or not.
+	old := titleTextRow{core.MovieKey(4), core.TitleText{Language: "pl-PL", Title: "Stara nazwa"}}
+	if err := c.storeTitleTexts(ctx, []titleTextRow{old}); err != nil {
+		t.Fatal(err)
+	}
+	synced(4, false)
+	if name, _ := titleTextOf(t, c, core.MovieKey(4)); name != "Zażółć 4" {
+		t.Fatalf("the stored row was not updated: %q", name)
+	}
+
+	// No translation: nothing from the sync, a row from the fill.
+	synced(3, true)
+	if _, ok := titleTextOf(t, c, core.MovieKey(3)); ok || textRows(t, c) != 2 {
+		t.Fatal("the sync stored a row without text", textRows(t, c))
+	}
+	if err := c.fetchTitleText(ctx, titleTextJob{key: core.MovieKey(3)}); err != nil {
+		t.Fatal(err)
+	}
+	if name, ok := titleTextOf(t, c, core.MovieKey(3)); !ok || name != "" {
+		t.Fatalf("the fill did not record the missing translation: %q %v", name, ok)
+	}
+	// The row is there now, so the sync refreshes it and the fill is not asked.
+	synced(3, true)
+	if keys, err := c.missingTitleTexts(ctx, "pl-PL", 10); err != nil || len(keys) != 0 {
+		t.Fatal(keys, err)
 	}
 }
 

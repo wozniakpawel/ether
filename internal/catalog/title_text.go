@@ -18,8 +18,9 @@ import (
 // title and language. A row with empty text records that TMDB has no
 // translation, so the title is not asked for again until the row is old.
 //
-// Movies and shows get their rows from the translations block every sync and
-// detail fetch already downloads. title_text_fill.go fetches the rest.
+// Browsable movies and shows get their rows from the translations block every
+// sync and detail fetch already downloads (syncedTitleTexts).
+// title_text_fill.go fetches the rest, and records what has no translation.
 func init() {
 	store.RegisterAfter("title_text", "catalog")
 	store.Register("title_text", 1, `CREATE TABLE title_text (
@@ -160,6 +161,57 @@ func titleTextRows(titles []core.Title) []titleTextRow {
 		}
 	}
 	return rows
+}
+
+// syncedTitleTexts is what a sync stores of the text it brought. A sync
+// touches every title of the catalogue, so it adds a row only for a title
+// that is browsable (catalog_titles.browsable, read after the sync's own
+// write of the title), and only one with text in it. A row that is already
+// there is kept up to date whatever it holds. The rows without text, which
+// say that TMDB has no translation, come from the fill and the queue: they
+// are the ones that would ask again.
+func syncedTitleTexts(ctx context.Context, tx *sql.Tx, rows []titleTextRow) ([]titleTextRow, error) {
+	var keys []any
+	seen := map[core.RatingKey]bool{}
+	languages := map[string]bool{}
+	for _, row := range rows {
+		languages[row.Language] = true
+		if !seen[row.key] {
+			seen[row.key] = true
+			keys = append(keys, int64(row.key))
+		}
+	}
+	browsable := map[core.RatingKey]bool{}
+	stored := map[string]map[core.RatingKey]bool{}
+	for part := range slices.Chunk(keys, 400) {
+		found, err := queryKeys(ctx, tx, `SELECT key FROM catalog_titles WHERE browsable=1 AND key IN (`+marks(len(part))+`)`, part...)
+		if err != nil {
+			return nil, err
+		}
+		for _, key := range found {
+			browsable[key] = true
+		}
+		for language := range languages {
+			found, err := queryKeys(ctx, tx, `SELECT key FROM title_text WHERE language=? AND key IN (`+marks(len(part))+`)`, append([]any{language}, part...)...)
+			if err != nil {
+				return nil, err
+			}
+			if stored[language] == nil {
+				stored[language] = map[core.RatingKey]bool{}
+			}
+			for _, key := range found {
+				stored[language][key] = true
+			}
+		}
+	}
+	var kept []titleTextRow
+	for _, row := range rows {
+		empty := row.Title == "" && row.Summary == "" && row.Tagline == ""
+		if stored[row.Language][row.key] || (browsable[row.key] && !empty) {
+			kept = append(kept, row)
+		}
+	}
+	return kept, nil
 }
 
 // titleTextBatch keeps one statement well under every driver's parameter cap.
