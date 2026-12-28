@@ -223,3 +223,68 @@ func TestViewerSearchPageCutsAfterLeavingOutUnnamedTitles(t *testing.T) {
 		}
 	}
 }
+
+// Where the search counts nothing, a viewer's pages are still one list and say
+// only whether more follows; a caller that wants the count alone gets it.
+func TestViewerSearchPagesWithoutATotal(t *testing.T) {
+	c, err := New(store.OpenTest(t), nil, config.Catalog{MinPopularity: 5, MinVotes: 100}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Every tenth of the judged titles does not hold the word.
+	const all = searchCutTitles + 30
+	title := func(i int) core.Title {
+		name := "The Matrix Part"
+		if i < searchCutTitles && i%10 == 9 {
+			name = "Armitage III"
+		}
+		return core.Title{Key: core.MovieKey(int64(i + 1)), Type: core.TypeMovie, Title: name, VoteCount: 1000 - i}
+	}
+	read := func(offset, limit int) (core.CanonicalSearchPage, error) {
+		if limit == 0 {
+			return core.CanonicalSearchPage{Total: all}, nil
+		}
+		var page core.CanonicalSearchPage
+		for i := offset; i < min(all, offset+limit); i++ {
+			page.Items = append(page.Items, title(i))
+		}
+		if len(page.Items) == 0 {
+			page.NoTotal = offset > 0
+			return page, nil
+		}
+		page.Total = offset + len(page.Items)
+		if page.Total < all {
+			page.Total, page.NoTotal = page.Total+1, true
+		}
+		return page, nil
+	}
+	viewer := core.WithViewerSearch(context.Background())
+	order := core.SearchPageOrder{NoTotal: true}
+	const kept = all - searchCutTitles/10
+	seen := map[core.RatingKey]bool{}
+	for offset := 0; offset < kept; offset += 25 {
+		page, err := c.viewerSearchPage(viewer, "matrix", order, offset, 25, read)
+		if err != nil {
+			t.Fatal(err)
+		}
+		end := min(offset+25, kept)
+		if len(page.Items) != end-offset {
+			t.Fatalf("page at %d holds %d titles, want %d", offset, len(page.Items), end-offset)
+		}
+		if want := min(end+1, kept); page.Total != want || page.NoTotal != (end < kept) {
+			t.Fatalf("page at %d says total %d, more %t, want %d, %t", offset, page.Total, page.NoTotal, want, end < kept)
+		}
+		for _, item := range page.Items {
+			if seen[item.Key] || item.Title == "Armitage III" {
+				t.Fatalf("page at %d lists %q (%d) again or without its name", offset, item.Title, item.Key)
+			}
+			seen[item.Key] = true
+		}
+	}
+	if page, err := c.viewerSearchPage(viewer, "matrix", order, kept+25, 25, read); err != nil || len(page.Items) != 0 || page.Total != 0 {
+		t.Fatalf("past the end: %d titles, total %d, %v", len(page.Items), page.Total, err)
+	}
+	if page, err := c.viewerSearchPage(viewer, "matrix", core.SearchPageOrder{}, 0, 0, read); err != nil || page.Total != kept || page.NoTotal {
+		t.Fatalf("count alone: total %d, open %t, %v, want %d", page.Total, page.NoTotal, err, kept)
+	}
+}

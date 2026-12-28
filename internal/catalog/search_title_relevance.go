@@ -3,6 +3,7 @@ package catalog
 import (
 	"cmp"
 	"context"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -150,7 +151,7 @@ func dropLeadingArticle(words []string) []string {
 // (originalTier). A collection name, and the name of an episode's show, count
 // as at most tierWords. The translated name, the title's name in the language
 // the viewer reads, counts as the display title does: it is the one they see.
-func titleTier(q relevanceQuery, t *core.Title, translated ...string) relevanceTier {
+func titleTier(q relevanceQuery, t *core.Title, translated string) relevanceTier {
 	tier := namesTier(q.words, t, translated)
 	if q.year != 0 && t.Year == q.year {
 		tier = max(tier, namesTier(q.yearless, t, translated))
@@ -158,7 +159,7 @@ func titleTier(q relevanceQuery, t *core.Title, translated ...string) relevanceT
 	return tier
 }
 
-func namesTier(q []string, t *core.Title, translated []string) relevanceTier {
+func namesTier(q []string, t *core.Title, translated string) relevanceTier {
 	if len(q) == 0 {
 		return tierOther
 	}
@@ -183,9 +184,7 @@ func namesTier(q []string, t *core.Title, translated []string) relevanceTier {
 	}
 	display(t.Title)
 	display(t.EnglishTitle)
-	for _, name := range translated {
-		display(name)
-	}
+	display(translated)
 	if t.Type == core.TypeEpisode {
 		// The search matches episodes through their show's name too
 		// (Plezy's "loudermilk" lists the series, then its episodes).
@@ -322,7 +321,7 @@ func (c *Catalog) viewerSearchCut(ctx context.Context, query string, items []cor
 			tiers[i] = tierExact
 			continue
 		}
-		tiers[i] = titleTier(q, t, translated[t.Key]...)
+		tiers[i] = titleTier(q, t, translated[t.Key])
 		switch {
 		case t.Type == core.TypeEpisode:
 			episodes = max(episodes, tiers[i])
@@ -641,7 +640,9 @@ func (c *Catalog) cutViewerSearch(ctx context.Context, query string, items []cor
 // viewerSearchPage reads one page of a stored search through read (offset,
 // limit). A viewer's relevance-ordered search is one list, whatever pages it
 // is read in: what cutViewerSearch keeps of the first searchCutTitles, in its
-// order, then every later title as ranked. Total counts that list.
+// order, then every later title as ranked. Total counts that list; where the
+// search counts nothing it ends one past the page if more follows, as
+// SearchPageOrder.NoTotal says.
 func (c *Catalog) viewerSearchPage(ctx context.Context, query string, order core.SearchPageOrder, offset, limit int,
 	read func(offset, limit int) (core.CanonicalSearchPage, error)) (core.CanonicalSearchPage, error) {
 	if !core.ViewerSearch(ctx) || order.Sort != "" || order.StartAt != 0 || order.AdjacentTo != 0 {
@@ -651,21 +652,37 @@ func (c *Catalog) viewerSearchPage(ctx context.Context, query string, order core
 	if err != nil {
 		return page, err
 	}
+	offset, limit = max(0, offset), max(0, limit)
+	if limit == 0 && page.NoTotal {
+		// The caller asks for the count alone, which a page does not wait for.
+		counted, err := read(0, 0)
+		if err != nil {
+			return page, err
+		}
+		page.Total, page.NoTotal = counted.Total, counted.NoTotal
+	}
 	judged := min(searchCutTitles, page.Total)
 	rest := page.Total - judged
 	exact := min(page.ExactTitlePrefix, len(page.Items))
 	kept, keptExact := c.cutViewerSearch(ctx, query, page.Items, exact)
 	page.ExactTitlePrefix += keptExact - exact
 	page.Total = len(kept) + rest
-	offset, limit = max(0, offset), max(0, limit)
 	start := min(offset, len(kept))
 	page.Items = kept[start : start+min(limit, len(kept)-start)]
-	if limit -= len(page.Items); limit > 0 && rest > 0 && offset < page.Total {
-		more, err := read(judged+max(0, offset-len(kept)), limit)
+	if limit -= len(page.Items); limit > 0 && rest > 0 && (page.NoTotal || offset < page.Total) {
+		more, err := read(judged+min(max(0, offset-len(kept)), math.MaxInt-judged), limit)
 		if err != nil {
 			return page, err
 		}
 		page.Items = append(page.Items, more.Items...)
+		if page.NoTotal {
+			page.Total, page.NoTotal = 0, more.NoTotal
+			if len(page.Items) > 0 {
+				page.Total = max(offset+len(page.Items), len(kept)+more.Total-judged)
+			}
+		}
+	} else if page.NoTotal {
+		page.Total = offset + len(page.Items) + 1
 	}
 	return page, nil
 }

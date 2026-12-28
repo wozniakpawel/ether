@@ -33,12 +33,14 @@ func TestViewerSearchKnownAndTranslatedTitlesTogether(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.SetViewerLanguages(func(context.Context) []string { return []string{"pl-PL"} })
+	c.SetViewerLanguage(func(context.Context) string { return "pl-PL" })
 	if err := c.storeTitleTexts(t.Context(), []titleTextRow{
 		{core.MovieKey(shawshank), core.TitleText{Language: "pl-PL", Title: "Skazani na Shawshank"}},
 		{core.MovieKey(dune), core.TitleText{Language: "pl-PL", Title: "Diuna"}},
 	}); err != nil {
 		t.Fatal(err)
 	}
+	c.awaitTranslatedNames(t.Context())
 	// Corrections of the typed words, from outside the library.
 	var near []core.Title
 	for i, title := range []string{"Kazan", "Kahani", "Kazan", "Diana", "Kean", "Keane", "Keanu Rising"} {

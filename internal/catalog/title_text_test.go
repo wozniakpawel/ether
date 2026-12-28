@@ -571,7 +571,10 @@ func TestTranslatedNameIndexSize(t *testing.T) {
 		}
 		records[i] = &searchRecord{key: int64(core.MovieKey(int64(i + 1))), pop: float64(i % 1000), votes: i % 5000, year: 1950 + i%75, names: []string{name}}
 	}
-	ix := buildTitleSnapshot(records, true)
+	ix, err := buildTitleSnapshot(t.Context(), records, true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	records = nil
 	runtime.GC()
 	runtime.ReadMemStats(&after)

@@ -207,7 +207,11 @@ func (c *Catalog) loadTranslatedNames(ctx context.Context, languages []string) (
 				return nil, ctx.Err()
 			}
 		}
-		indexes[language] = buildTitleSnapshot(records, true)
+		ix, err := buildTitleSnapshot(ctx, records, true)
+		if err != nil {
+			return nil, err
+		}
+		indexes[language] = ix
 	}
 	return indexes, nil
 }
