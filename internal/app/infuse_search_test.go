@@ -254,7 +254,7 @@ func TestInfuseSearchFindsOriginalTitlesPeopleAndPages(t *testing.T) {
 	}
 }
 
-// While the stored index is still being built, pages read without a total
+// While the file of names is still being made, pages read without a total
 // skip and repeat nothing either.
 func TestInfuseSearchPagesWhileTheIndexIsBuilt(t *testing.T) {
 	a := setupTestApp(t, true)
@@ -280,11 +280,9 @@ func TestInfuseSearchPagesWhileTheIndexIsBuilt(t *testing.T) {
 	if err := a.catalog.PrepareSearch(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.db.Exec(`UPDATE catalog_search_lexicon_progress SET pending=1 WHERE id=1`); err != nil {
-		t.Fatal(err)
-	}
+	defer a.catalog.HoldSearchFile()()
 	if ready, err := a.catalog.StoredSearchReady(ctx); err != nil || ready {
-		t.Fatalf("the stored index still answers: %t, %v", ready, err)
+		t.Fatalf("the file of names still answers: %t, %v", ready, err)
 	}
 	call, userID := infuseViewer(t, a)
 	seen := map[string]bool{}
