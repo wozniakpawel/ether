@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
 // AutomaticSource is the playing file as the automatic worker may read it:
@@ -28,8 +29,17 @@ type AutomaticSource struct {
 	ReadAt func(context.Context, []byte, int64) (int, error)
 }
 
-// One 10 MiB range from the start, which playback reads first.
-var automaticNapiHashTimeout = 20 * time.Second
+// One 10 MiB range from the start, which playback reads first. The other
+// providers wait behind this read, so a slow source gives up the hash.
+var automaticNapiHashTimeout = 5 * time.Second
+
+// automaticFileMatchKey marks FileMatchTrack, behind which nobody waits: its
+// read may take as long as its context allows.
+type automaticFileMatchKey struct{}
+
+// automaticUnreadableFor is how long a file whose start could not be read is
+// left alone.
+const automaticUnreadableFor = 10 * time.Minute
 
 type automaticSourceKey struct{}
 
@@ -90,13 +100,20 @@ func (s *Service) automaticNapiHash(ctx context.Context, title *core.Title, rele
 		}
 	}
 	key := "autohash:napi:" + strconv.FormatInt(int64(title.Key), 10) + ":" + strings.ToLower(release) + ":" + strconv.FormatInt(src.Size, 10)
+	if s.negativeHit(key) {
+		return ""
+	}
+	alone := ctx.Value(automaticFileMatchKey{}) != nil
+	if !alone {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, automaticNapiHashTimeout)
+		defer cancel()
+	}
 	hash, err := s.flights.Do(ctx, key, func(ctx context.Context) (string, error) {
 		if hash := s.lookupNapiHash(title, release); hash != "" {
 			return hash, nil
 		}
-		ctx, cancel := context.WithTimeout(core.WithSubtitleRead(ctx), automaticNapiHashTimeout)
-		defer cancel()
-		hash, err := NapiHash(sourceReader{ctx: ctx, read: src.ReadAt}, src.Size)
+		hash, err := NapiHash(sourceReader{ctx: core.WithSubtitleRead(ctx), read: src.ReadAt}, src.Size)
 		if err != nil {
 			return "", err
 		}
@@ -107,7 +124,13 @@ func (s *Service) automaticNapiHash(ctx context.Context, title *core.Title, rele
 		return hash, nil
 	})
 	if err != nil {
-		s.log.Debug("automatic napiprojekt hash unavailable", "key", title.Key, "error", err)
+		// A stopped play says nothing about the file.
+		if alone && !errors.Is(err, context.Canceled) {
+			s.mu.Lock()
+			s.negative[key] = s.now().Add(automaticUnreadableFor)
+			s.mu.Unlock()
+		}
+		s.log.Info("automatic napiprojekt hash unavailable", "key", title.Key, "error", logredact.SourceError(err))
 		return ""
 	}
 	return hash

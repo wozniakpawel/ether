@@ -188,6 +188,8 @@ func (s *Service) askNapiProjekt(ctx context.Context, hash string) ([]byte, erro
 	return []byte(srt), nil
 }
 
+const napiprojektTitle = "NapiProjekt"
+
 func napiprojektKey(hash string) string { return config.SubtitleProviderNapiProjekt + ":" + hash }
 
 func (s *Service) searchNapiProjekt(ctx context.Context, title *core.Title, lang, releaseName string) ([]Candidate, error) {
@@ -228,7 +230,7 @@ func (s *Service) searchNapiProjekt(ctx context.Context, title *core.Title, lang
 		// The hash matches the playing file, so the subtitle is for this release.
 		Release:     releaseName,
 		HashMatch:   true,
-		Provider:    "NapiProjekt",
+		Provider:    napiprojektTitle,
 		ProviderID:  config.SubtitleProviderNapiProjekt,
 		providerKey: key,
 	}}, nil

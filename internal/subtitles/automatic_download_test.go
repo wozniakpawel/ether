@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/trackprefs"
 )
 
 const (
@@ -479,5 +480,76 @@ func TestPlayEndedAfterAStoredFileKeepsTheDownload(t *testing.T) {
 	f.open(f.service(), episode.Key)
 	if f.downloads.Load() != 1 {
 		t.Fatalf("%d requests", f.downloads.Load())
+	}
+}
+
+// The detail page offers a subtitle for every wanted language. After a failed
+// download that offer is refused, which ended the look-up without a log line.
+func TestAutomaticSaysWhyARefusedOfferIsNotUsed(t *testing.T) {
+	ctx := t.Context()
+	var log strings.Builder
+	f := newOSFake(t)
+	svc := New(Options{
+		Config: config.OpenSubtitles{Enabled: true, APIKey: "k"}, CacheDir: t.TempDir(), BaseURL: f.srv.URL,
+		Logger: slog.New(slog.NewTextHandler(&log, nil)),
+	})
+	budget := NewAutomaticBudget(store.OpenTest(t))
+	p, src := automaticFixture(), PreparedTrackSource{ReleaseID: "copy"}
+	start := func(work func(context.Context)) bool { go work(ctx); return true }
+	if offers := svc.PrepareTracks(ctx, start, budget, p, src, time.Now().Add(10*time.Second)); len(offers) != 1 {
+		t.Fatalf("offers %+v", offers)
+	}
+	attempt, ok, err := budget.Begin(ctx, p.Viewer, p.Title.Key, "de", automaticReleaseOf(p.Release, ""), time.Now())
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if ok, err = budget.Spend(ctx, attempt, time.Now(), true); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	refused := 0
+	err = svc.RunAutomatic(ctx, budget, AutomaticTarget{
+		Current:        func(context.Context) (AutomaticPlayback, error) { return p, nil },
+		Attach:         func(context.Context, AutomaticPlayback, core.StreamInfo) error { t.Fatal("attached"); return nil },
+		PreparedSource: src,
+		UsePrepared: func(context.Context, AutomaticPlayback, core.StreamInfo) error {
+			refused++
+			return ErrPreparedUnavailable
+		},
+	})
+	if err != nil || refused != 1 || f.downloads.Load() != 0 || !strings.Contains(log.String(), "status=reservation_or_backoff") {
+		t.Fatalf("refused %d, downloads %d, err %v\n%s", refused, f.downloads.Load(), err, log.String())
+	}
+}
+
+func TestAutomaticSkipReasons(t *testing.T) {
+	ctx := t.Context()
+	var log strings.Builder
+	f := newOSFake(t)
+	svc := New(Options{Config: config.OpenSubtitles{Enabled: true, APIKey: "k"}, CacheDir: t.TempDir(), BaseURL: f.srv.URL, Logger: slog.New(slog.NewTextHandler(&log, nil))})
+	budget := NewAutomaticBudget(store.OpenTest(t))
+	p, src := automaticFixture(), PreparedTrackSource{ReleaseID: "copy"}
+	if got := svc.PreparedSearchOutcome(p, src, "de"); got != "search_slots_full" {
+		t.Errorf("before a search: %s", got)
+	}
+	release := make(chan struct{})
+	start := func(work func(context.Context)) bool {
+		go func() { <-release; work(ctx) }()
+		return true
+	}
+	svc.PrepareTracks(ctx, start, budget, p, src, time.Time{})
+	if got := svc.PreparedSearchOutcome(p, src, "de"); got != "search_still_running" {
+		t.Errorf("during a search: %s", got)
+	}
+	close(release)
+	svc.PrepareTracks(ctx, start, budget, p, src, time.Now().Add(10*time.Second))
+	p.Languages, p.Remembered = []string{"de", "pl"}, &trackprefs.Choice{Language: "de"}
+	if err := svc.RunAutomatic(ctx, budget, AutomaticTarget{
+		Current: func(context.Context) (AutomaticPlayback, error) { return p, nil },
+		Attach:  func(context.Context, AutomaticPlayback, core.StreamInfo) error { return nil },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(log.String(), "language=pl reason=remembered_other_language") {
+		t.Errorf("no reason for Polish\n%s", log.String())
 	}
 }

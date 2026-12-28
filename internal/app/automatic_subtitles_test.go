@@ -80,6 +80,17 @@ type automaticSubtitleFixture struct {
 	mounted func(ctx context.Context, a *App, viewer *core.Viewer, item core.RatingKey, stopProvider func() (searches, downloads int32))
 	// onSearch runs before the provider answers a search.
 	onSearch func()
+	// onSearchLanguage does so for one language.
+	onSearchLanguage func(ctx context.Context, language string)
+	// answerLimit replaces the longest wait of a play answer. By default an
+	// answer does not leave early because the machine is busy.
+	answerLimit time.Duration
+	// hashable plays a file large enough for NapiProjekt, with readable ranges.
+	hashable bool
+	// onRead runs before NapiProjekt's read of the opened file.
+	onRead func(context.Context) error
+	// log receives the app's and the subtitle service's log.
+	log io.Writer
 }
 
 type subtitleHLSTranscoder struct{ *operabilityTranscoder }
@@ -104,7 +115,7 @@ func (t trackDecisionTranscoder) Decide(info core.MediaInfo, caps core.ClientCap
 type subtitlePublicationLog chan struct{}
 
 func (l subtitlePublicationLog) Write(p []byte) (int, error) {
-	if strings.Contains(string(p), "automatic subtitle attached") {
+	if strings.Contains(string(p), "automatic subtitle attached") && !strings.Contains(string(p), "additional_language") {
 		select {
 		case l <- struct{}{}:
 		default:
@@ -223,6 +234,14 @@ func assertVelaLateProviderSubtitle(t *testing.T, ctx context.Context, a *App, e
 
 func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture automaticSubtitleFixture) {
 	translate := fixture.translate
+	if fixture.answerLimit == 0 && !fixture.lateSidecar && fixture.onSearch == nil {
+		fixture.answerLimit = time.Minute
+	}
+	if fixture.answerLimit != 0 {
+		limit := frontend.StartupTrackLimit
+		frontend.StartupTrackLimit = fixture.answerLimit
+		t.Cleanup(func() { frontend.StartupTrackLimit = limit })
+	}
 	body, err := os.ReadFile("../transcode/testdata/nativeprobe/h264_aac_movtext_faststart.mp4")
 	if err != nil {
 		t.Fatal(err)
@@ -248,6 +267,11 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 		t.Fatal(err)
 	}
 	media := &operabilityMedia{tmdb: 999, relID: "automatic-fixture", body: body}
+	opts := Options{FixtureMedia: media}
+	if fixture.hashable {
+		media.body = withFreeBox(body, 2<<20)
+		opts.FixtureMedia = rangeMedia{media, fixture.onRead}
+	}
 	encoder := &operabilityTranscoder{max: 1}
 	var transcoder core.Transcoder = encoder
 	if fixture.velaTransport == "hls" {
@@ -262,6 +286,10 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 	releaseSearch := make(chan struct{})
 	unblockSearch := sync.OnceFunc(func() { close(releaseSearch) })
 	var waitForLateSidecar func()
+	subtitleLog := io.Discard
+	if fixture.log != nil {
+		logOutput, subtitleLog = fixture.log, fixture.log
+	}
 	if fixture.lateSidecar {
 		logOutput = published
 	} else {
@@ -270,7 +298,7 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 	}
 	// Give the shared SQLite image the test's full setup time. Cancelling its
 	// first migration forces the next subtest to start it from scratch.
-	a, err := New(t.Context(), Options{DataDir: dir, Logger: slog.New(slog.NewTextHandler(logOutput, nil)), FixtureMedia: media, FixtureTranscoder: transcoder, fixtureStartupSubtitleWait: startupWait, plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}, diskUsage: func() (int64, int64, error) { return 1 << 40, 1 << 39, nil }})
+	a, err := New(t.Context(), Options{DataDir: dir, Logger: slog.New(slog.NewTextHandler(logOutput, nil)), FixtureMedia: opts.FixtureMedia, FixtureTranscoder: transcoder, fixtureStartupSubtitleWait: startupWait, plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}, diskUsage: func() (int64, int64, error) { return 1 << 40, 1 << 39, nil }})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -294,6 +322,9 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 				return
 			}
 			language := r.URL.Query().Get("languages")
+			if fixture.onSearchLanguage != nil {
+				fixture.onSearchLanguage(r.Context(), language)
+			}
 			if translate {
 				_, _ = io.WriteString(w, `{"data":[]}`)
 				return
@@ -314,7 +345,7 @@ func automaticSubtitleBrokerFlow(t *testing.T, protocol core.Protocol, fixture a
 	}))
 	defer provider.Close()
 	defer unblockSearch()
-	a.subtitles = subtitles.New(subtitles.Options{Config: cfg.Read().OpenSubtitles, CacheDir: filepath.Join(dir, "subtitles"), BaseURL: provider.URL, Now: fixture.now, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	a.subtitles = subtitles.New(subtitles.Options{Config: cfg.Read().OpenSubtitles, CacheDir: filepath.Join(dir, "subtitles"), BaseURL: provider.URL, Now: fixture.now, Logger: slog.New(slog.NewTextHandler(subtitleLog, nil))})
 	if err = a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "fixture-owner"}, "test-owner"); err != nil {
 		t.Fatal(err)
 	}
@@ -745,7 +776,8 @@ func assertFirstPlaybackInfoSubtitle(ctx context.Context, t *testing.T, b *sessi
 		if cues.Code != http.StatusOK || !strings.Contains(cues.Body.String(), "Automatische ondertiteling") {
 			t.Fatalf("first sidecar URL = %d %s", cues.Code, cues.Body)
 		}
-		if searches.Load() != 1 || downloads.Load() != 1 {
+		// The second language is searched and fetched beside the first.
+		if n := downloads.Load(); searches.Load() != 2 || n < 1 || n > 2 {
 			t.Fatalf("first list used %d searches and %d downloads", searches.Load(), downloads.Load())
 		}
 		access := frontend.SessionAccess{Viewer: viewer, Device: device, Protocol: protocol}
