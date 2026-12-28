@@ -133,8 +133,11 @@ func (m *manualViewer) pickDutch() int {
 	}
 	m.report(play, -1)
 	m.report(play, play.selected)
-	if !m.intent().Manual {
-		m.t.Fatal("the pick was not stored")
+	// While another write holds the database the pick waits in memory.
+	for deadline := time.Now().Add(20 * time.Second); !m.intent().Manual; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			m.t.Fatal("the pick was not stored")
+		}
 	}
 	m.stopStored(play, "nl")
 	return play.selected
