@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -73,7 +74,7 @@ func (c *Catalog) seekPage(ctx context.Context, q core.BrowseQuery, where string
 	indexHint := c.browseIndexHint(q.Filter)
 	if indexHint == "" && q.Filter.IncludeKeys == nil {
 		switch q.Sort {
-		case core.SortYear, core.SortDuration, core.SortUpdated:
+		case core.SortYear, core.SortRating, core.SortDuration, core.SortUpdated:
 			indexHint = c.indexedBy(plexClientCoverIndex(q))
 		}
 	}
@@ -85,7 +86,13 @@ func (c *Catalog) seekPage(ctx context.Context, q core.BrowseQuery, where string
 		if len(items) >= want {
 			break
 		}
-		page, err := c.queryPagedTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t`+indexHint+` WHERE `+where+r.pred+` ORDER BY `+order+` LIMIT ?`, append(append(append([]any{}, args...), r.args...), want-len(items))...)
+		pageOrder := order
+		if q.Sort == core.SortRating && strings.HasPrefix(r.pred, " AND "+col+"=") {
+			// All have the same value. SQLite sees that of a column, but not of the
+			// weighted rating, and would read and sort every title that has it.
+			pageOrder = "t.key ASC"
+		}
+		page, err := c.queryPagedTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t`+indexHint+` WHERE `+where+r.pred+` ORDER BY `+pageOrder+` LIMIT ?`, append(append(append([]any{}, args...), r.args...), want-len(items))...)
 		if err != nil {
 			return nil, err
 		}

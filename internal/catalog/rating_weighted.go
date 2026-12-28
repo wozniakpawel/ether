@@ -31,6 +31,14 @@ CREATE INDEX catalog_titles_rating_weighted_desc ON catalog_titles(type,adult,(`
 `)
 }
 
+// weightedRatingIndex is the index in the order of a movie or show rating sort.
+func weightedRatingIndex(desc bool) string {
+	if desc {
+		return "catalog_titles_rating_weighted_desc"
+	}
+	return "catalog_titles_rating_weighted_asc"
+}
+
 // weightedRatingSQL computes core.WeightedRating over the columns of alias
 // (none when alias is empty) with the same floating-point operations, so SQL
 // and in-memory rating sorts agree. Queries must use it unchanged for the

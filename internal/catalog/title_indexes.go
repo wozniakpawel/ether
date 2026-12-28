@@ -374,6 +374,7 @@ var newTitleIndexes = []string{
 	"catalog_plex_cover_sort_title_asc", "catalog_plex_cover_show_added_ts_asc", "catalog_plex_cover_year_asc",
 	"catalog_plex_cover_rating_asc", "catalog_plex_cover_runtime_sec_asc", "catalog_plex_cover_fetched_at_asc",
 	"catalog_plex_release_page_asc", "catalog_titles_rating_order_asc",
+	weightedRatingIndex(false), weightedRatingIndex(true),
 }
 
 // titleIndexReady reports whether one of newTitleIndexes can be read.
