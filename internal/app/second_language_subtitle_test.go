@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -322,7 +324,8 @@ func TestReadyOfferDoesNotWaitForASlowFile(t *testing.T) {
 					t.Errorf("text %q", text)
 				}
 				release()
-				for deadline := time.Now().Add(limit / 2); !strings.Contains(log.String(), "searched by file") && time.Now().Before(deadline); {
+				// The match is logged first and stored after that. The next play needs it stored.
+				for deadline := time.Now().Add(limit / 2); !storedSelection(filepath.Join(a.opts.DataDir, "subtitles", "index"), "NapiProjekt") && time.Now().Before(deadline); {
 					time.Sleep(10 * time.Millisecond)
 				}
 				c.call(http.MethodPost, "/Sessions/Playing/Stopped", `{"ItemId":"`+ids.RatingKeyGUID(item)+`","PlaySessionId":"`+p.play+`","PositionTicks":10000000}`)
@@ -336,6 +339,20 @@ func TestReadyOfferDoesNotWaitForASlowFile(t *testing.T) {
 			}})
 		})
 	}
+}
+
+// storedSelection reports whether an index file below dir names the provider.
+func storedSelection(dir, provider string) bool {
+	found := false
+	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || found {
+			return nil
+		}
+		raw, _ := os.ReadFile(path)
+		found = json.Valid(raw) && strings.Contains(string(raw), `"`+provider+`"`)
+		return nil
+	})
+	return found
 }
 
 func subtitleLines(l *syncLog) string {
