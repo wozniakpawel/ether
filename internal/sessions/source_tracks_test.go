@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func intPtr(n int) *int { return &n }
@@ -175,11 +176,17 @@ func TestStaleTrackIDFallsBackAndStarts(t *testing.T) {
 	}
 }
 
-type burnInTranscoder struct{ fakeBrokerTranscoder }
+type burnInTranscoder struct {
+	fakeBrokerTranscoder
+	always bool // the video is converted without a subtitle too
+}
 
-func (burnInTranscoder) Decide(_ core.MediaInfo, _ core.ClientCaps, opts core.DecideOptions) core.Decision {
+func (b burnInTranscoder) Decide(_ core.MediaInfo, _ core.ClientCaps, opts core.DecideOptions) core.Decision {
 	if opts.SubtitleStream >= 0 {
 		return core.Decision{Kind: core.DecisionTranscode, AudioCopy: true, BurnSubtitles: true, AudioStream: opts.AudioStream, SubtitleStream: opts.SubtitleStream, Container: "mpegts"}
+	}
+	if b.always {
+		return core.Decision{Kind: core.DecisionTranscode, AudioCopy: true, AudioStream: opts.AudioStream, SubtitleStream: -1, Container: "mpegts"}
 	}
 	return core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: true, AudioCopy: true, AudioStream: opts.AudioStream, SubtitleStream: -1, Container: "mkv"}
 }
@@ -214,6 +221,69 @@ func TestRuleChosenBurnInNeverFailsStart(t *testing.T) {
 	request.Intent.SubtitleOrdinal = intPtr(0)
 	if _, err := b.Plan(ctx, request); !errors.Is(err, core.ErrVideoTranscodingDisabled) {
 		t.Fatalf("named image subtitle with transcoding off: %v", err)
+	}
+}
+
+// With video transcoding on, an image subtitle that only the viewer's rules
+// chose does not convert a video that plays as it is. One the viewer picked by
+// hand does, also on a later play of the title, and so does one in a video that
+// has to be converted anyway.
+func TestRuleChosenBurnInKeepsThePicture(t *testing.T) {
+	info := core.MediaInfo{Container: "mkv", Streams: []core.StreamInfo{{Type: "video", Index: 0, Codec: "h264"}, {Type: "audio", Index: 1, Codec: "aac"}, {Type: "subtitle", Index: 2, Codec: "hdmv_pgs_subtitle"}}}
+	for _, tc := range []struct {
+		name            string
+		named, picked   bool
+		encodesAnyway   bool
+		wantsToBeBurned bool
+	}{
+		{name: "rules"},
+		{name: "named", named: true, wantsToBeBurned: true},
+		{name: "picked before", picked: true, wantsToBeBurned: true},
+		{name: "converted anyway", encodesAnyway: true, wantsToBeBurned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			db := store.OpenTest(t)
+			if tc.picked {
+				if err := NewSubtitleIntents(db).Record(ctx, 1, core.MovieKey(1), true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			pb := &sourceTrackPlayback{fakePlayback: &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 2}, source: &revisionSource{Reader: bytes.NewReader(nil), id: "release", name: "video.mkv", size: 100}, info: info}
+			active := func(_ context.Context, id int64) (*core.Viewer, error) { return &core.Viewer{ID: id}, nil }
+			bus := NewEventBus(nil, active)
+			defer bus.Close()
+			b, err := NewBroker(BrokerDeps{DB: db, SurfacePolicy: testSessionPolicy, Events: bus, Playback: pb, Transcoder: burnInTranscoder{always: tc.encodesAnyway}, Progress: &fakeProgress{}, ActiveViewer: active, CanPlay: func(*core.Viewer, bool, time.Time) bool { return true }, BitrateLimit: func(*core.Viewer) int { return 0 }, OnTimeline: func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {}, Lookup: func(_ context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
+				return &core.Title{Key: key}, nil
+			}, SelectScopedTracks: func(_ context.Context, _ *core.Viewer, _ core.Device, _ *core.Title, _ core.MediaInfo, opts core.DecideOptions, _, subtitleSet bool) (core.DecideOptions, error) {
+				if !subtitleSet {
+					opts.SubtitleStream = 2
+				}
+				return opts, nil
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer b.Close(ctx)
+			request := frontend.PlanRequest{Viewer: &core.Viewer{ID: 1}, Device: core.Device{ID: "tv"}, Protocol: "silo", Item: core.MovieKey(1), Intent: frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true, DirectStream: true, AudioStream: -1, SubtitleStream: -1}}}
+			if tc.named {
+				request.Intent.SubtitleOrdinal = intPtr(0)
+			}
+			plan, err := b.Plan(ctx, request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan.Decision.BurnSubtitles != tc.wantsToBeBurned || (plan.Decision.SubtitleStream == 2) != tc.wantsToBeBurned {
+				t.Fatalf("plan: %+v", plan.Decision)
+			}
+			detail, err := b.detailDecision(ctx, request, request.Viewer, &core.Title{Key: request.Item}, &core.PlaySession{Info: info}, frontend.PlayPlan{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.named && detail.Decision.BurnSubtitles != tc.wantsToBeBurned {
+				t.Fatalf("the title's page says %+v", detail.Decision)
+			}
+		})
 	}
 }
 

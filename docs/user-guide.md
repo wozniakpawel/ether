@@ -1153,6 +1153,10 @@ choice, without selecting them.
   rules ask for Polish, once per file.
 - When a stream is converted, text subtitles are sent alongside the video
   rather than burned into it.
+- Picture subtitles (PGS, VobSub) that an app can't show have to be burned into
+  the video. Ether doesn't convert a film only because a viewer's subtitle
+  rules chose such a track: it plays without it. A picture subtitle picked by
+  hand is burned in, also when the title is played again.
 
 ## Release languages and anime numbering
 

@@ -3,6 +3,7 @@ package sessions
 import (
 	"context"
 	"errors"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -20,9 +21,29 @@ func (b *Broker) selectPlanTracks(ctx context.Context, req *frontend.PlanRequest
 			opts.SubtitleStream, subtitleSet = defaults.Subtitle, true
 		}
 	}
-	return selectInPickedLanguage(&req.Intent, ps.Info, audioSet, func(opts core.DecideOptions, audioSet bool) (core.DecideOptions, error) {
+	err := selectInPickedLanguage(&req.Intent, ps.Info, audioSet, func(opts core.DecideOptions, audioSet bool) (core.DecideOptions, error) {
 		return b.selectTracks(ctx, req.Viewer, req.Device, req.Caps, title, ps.Info, opts, audioSet, subtitleSet)
 	})
+	if err == nil {
+		b.notePickedSubtitle(ctx, req, ps.Info)
+	}
+	return err
+}
+
+// notePickedSubtitle marks an image subtitle that came back because the viewer
+// picked a subtitle for this title by hand before. decideTracks converts the
+// video for it, which it does not do for one that only the rules chose.
+func (b *Broker) notePickedSubtitle(ctx context.Context, req *frontend.PlanRequest, info core.MediaInfo) {
+	req.Intent.SubtitlePicked = false
+	index := req.Intent.Options.SubtitleStream
+	if b.deps.DB == nil || req.Viewer == nil || req.Intent.SubtitleSet || index < 0 ||
+		!slices.ContainsFunc(info.Streams, func(s core.StreamInfo) bool {
+			return s.Type == "subtitle" && s.Index == index && !core.IsTextSubtitle(s.Codec)
+		}) {
+		return
+	}
+	// Without a record, or when it can't be read, the rules chose.
+	_ = b.deps.DB.QueryRowContext(ctx, `SELECT manual<>0 FROM sessions_subtitle_intent WHERE viewer_id=? AND rating_key=?`, req.Viewer.ID, int64(req.Item)).Scan(&req.Intent.SubtitlePicked)
 }
 
 // selectTracks applies the viewer's preferences to what the client left open.
@@ -173,7 +194,10 @@ func (b *Broker) restoreRuntimePin(ctx context.Context, s *brokerSession) error 
 // (not one the client named) is what makes the start impossible, such as an
 // image subtitle whose burn-in needs a video encode this server or request
 // does not allow, it decides again without that subtitle and playback starts.
-// A subtitle the client named keeps the clear refusal.
+// The same when such a subtitle is the only reason to convert the video: the
+// film keeps its picture, and the viewer can still pick the subtitle.
+// A subtitle the client named keeps the clear refusal, and is burned in where
+// that is allowed.
 func (b *Broker) decideTracks(ps *core.PlaySession, req *frontend.PlanRequest) (core.Decision, error) {
 	dec, err := b.decideProfile(ps, *req)
 	named := req.Intent.SubtitleSet || (req.Intent.Hints != nil && req.Intent.Hints.ManualSubtitle)
@@ -181,9 +205,10 @@ func (b *Broker) decideTracks(ps *core.PlaySession, req *frontend.PlanRequest) (
 		return dec, err
 	}
 	noEncode := (req.Channel == "" && b.videoOff(req.Caps)) || (req.Intent.AllowTranscoding != nil && !*req.Intent.AllowTranscoding)
+	burns := err == nil && dec.BurnSubtitles && decisionEncodesVideo(dec, ps.Info)
 	var incompatible *frontend.NoCompatiblePathError
 	switch {
-	case err == nil && !(noEncode && dec.BurnSubtitles && decisionEncodesVideo(dec, ps.Info)):
+	case err == nil && (!burns || !noEncode && req.Intent.SubtitlePicked):
 		return dec, nil
 	case err != nil && !errors.Is(err, core.ErrVideoTranscodingDisabled) && !errors.As(err, &incompatible):
 		return dec, err
@@ -192,7 +217,7 @@ func (b *Broker) decideTracks(ps *core.PlaySession, req *frontend.PlanRequest) (
 	retry.Intent.Options.SubtitleStream = -1
 	retry.Intent.Options.BurnSubtitles = false
 	without, retryErr := b.decideProfile(ps, retry)
-	if retryErr != nil {
+	if retryErr != nil || burns && !noEncode && decisionEncodesVideo(without, ps.Info) {
 		return dec, err
 	}
 	*req = retry

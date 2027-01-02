@@ -237,7 +237,8 @@ func (b *Broker) detailDecision(ctx context.Context, req frontend.PlanRequest, v
 	if err != nil {
 		return frontend.PlayPlan{}, err
 	}
-	p.Decision, err = b.decideProfile(source, req)
+	b.notePickedSubtitle(ctx, &req, source.Info)
+	p.Decision, err = b.decideTracks(source, &req)
 	if err != nil {
 		return frontend.PlayPlan{}, err
 	}

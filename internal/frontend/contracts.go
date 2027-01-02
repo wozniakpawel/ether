@@ -1517,6 +1517,9 @@ type PlayIntent struct {
 	// an explicit subtitle-off choice (SubtitleStream == -1).
 	AudioSet    bool
 	SubtitleSet bool
+	// SubtitlePicked is set by the broker: the request left the subtitle open,
+	// and the viewer picked one for this title by hand before.
+	SubtitlePicked bool `json:",omitempty"`
 	// AudioOrdinal and SubtitleOrdinal select a zero-based position among the
 	// opened, probed source's audio or subtitle streams, in source order (the
 	// order a client's track inventory lists them). SubtitleOrdinal -1
